@@ -1,0 +1,24 @@
+# E2E instance "sso": mock OIDC login with allow-lists, audit log, webhooks, metrics.
+addr: "127.0.0.1:18401"
+public_url: "http://localhost:18401"   # browse via this origin so login cookies match
+database: { driver: sqlite, path: "${E2E_RUN_DIR}/sso.db" }
+files: { enabled: true, min_free_bytes: 0, driver: disk, dir: "${E2E_RUN_DIR}/sso-files" }
+auth:
+  enabled: true
+  mock: true
+  require_for_create: true
+  allowed_domains: [example.com]
+  allowed_emails: [guest@partner.test]
+  session_key: "e2e-session-key-0123456789abcdefghijkl"
+audit: { enabled: true, output: "${E2E_RUN_DIR}/sso-audit.ndjson", log_ip: true }
+webhooks:
+  - url: http://127.0.0.1:18409/hook
+    secret: "${E2E_WEBHOOK_SECRET}"
+  - url: http://127.0.0.1:18409/hook-filtered   # only these events
+    secret: "${E2E_WEBHOOK_SECRET}"
+    events: [secret.viewed, request.cancelled]
+  - url: http://127.0.0.1:18409/hook-flaky      # fails the first attempt: exercises retries
+    secret: "${E2E_WEBHOOK_SECRET}"
+    events: [request.created]
+metrics: { enabled: true }
+rate_limit: { enabled: false }

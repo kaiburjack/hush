@@ -1,0 +1,22 @@
+# Normalise line endings to LF in the repository and in checkouts (also on
+# Windows): shell scripts, Go sources and the crypto test vectors must stay LF.
+* text=auto eol=lf
+
+# Binary files: never touch them.
+*.png  binary
+*.jpg  binary
+*.ico  binary
+*.gz   binary
+*.zip  binary
+*.woff binary
+*.woff2 binary
+
+# Generated / vendored content: hide from diffs and language statistics.
+web/package-lock.json   linguist-generated=true
+go.sum                  linguist-generated=true
+CHANGELOG.md            linguist-generated=true
+
+# Test fixtures (crypto vectors, fuzz corpora, browser exports): not code.
+testdata/**             linguist-vendored=true
+**/testdata/**          linguist-vendored=true
+cmd/hush-cli/testdata/fuzz/** -text

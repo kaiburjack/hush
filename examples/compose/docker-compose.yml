@@ -1,0 +1,224 @@
+# Hush with Valkey (records) and SeaweedFS (S3 for encrypted files), hardened.
+#
+#   cd examples/compose
+#   ./init-secrets.sh                      # generates ./secrets (0700)
+#   docker compose up -d --build           # or: podman-compose up -d --build
+#   open http://localhost:1337
+#
+# Hardening summary:
+# * Images:
+#   - Hush and SeaweedFS run FROM scratch: one static binary, no shell.
+#   - Valkey uses Chainguard's distroless image: no shell, non-root.
+#   - Everything is pinned by multi-arch digest.
+# * Every container:
+#   - non-root numeric UID;
+#   - read-only root filesystem;
+#   - all capabilities dropped and no-new-privileges;
+#   - memory/CPU/PID limits.
+# * Secrets come from compose `secrets:` files, never from environment
+#   variables or command lines (`docker inspect` / `ps` show those).
+# * Networks:
+#   - Valkey and SeaweedFS sit on an internal network with no internet access
+#     and no host ports.
+#   - Only Hush is published, and only on 127.0.0.1.
+#   - SeaweedFS's master/volume/filer listen on loopback inside their
+#     container; only the S3 gateway (with per-bucket credentials) is reachable.
+# Put a TLS reverse proxy in front of Hush (and list it in trusted_proxies),
+# or use Hush's tls.cert / tls.key.
+
+name: hush
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+services:
+  hush:
+    <<: *hardening
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: hush:local
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:${HUSH_PORT:-1337}:1337"
+    environment:
+      HUSH_CONFIG: /etc/hush/hush.yaml   # also used by the health check
+      # Soft heap limit below mem_limit (256m): the Go GC works harder before
+      # the kernel OOM-kills. GOMAXPROCS follows the cgroup CPU limit (Go 1.25+).
+      GOMEMLIMIT: 200MiB
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:1337}
+      S3_BUCKET: ${S3_BUCKET:-hush}
+    volumes:
+      - ./hush.yaml:/etc/hush/hush.yaml:ro
+    secrets: [redis_password, s3_secret_key]
+    networks: [edge, backend]
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 256
+    # Must exceed Hush's http.shutdown_timeout (30s) so the graceful drain is
+    # never cut short by SIGKILL (Docker's default is only 10s).
+    stop_grace_period: 40s
+    ulimits:
+      nofile: {soft: 4096, hard: 4096}
+    # Declared here as well as in the Dockerfile: Podman's default OCI image
+    # format drops the Dockerfile HEALTHCHECK. It also verifies the S3 bucket.
+    healthcheck:
+      test: ["CMD", "/hush", "-health-check"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    depends_on:
+      valkey:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_started
+
+  valkey:
+    <<: *hardening
+    image: cgr.dev/chainguard/valkey:latest@sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d
+    user: "65532:65532"
+    # noeviction + maxmemory: never drop Hush's records silently; refuse writes
+    # instead when full. AOF: survive restarts. Auth via ACL file (hashed
+    # password, least-privilege user); the password never appears in argv.
+    command:
+      - --aclfile
+      - /run/secrets/valkey_acl
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - noeviction
+      - --appendonly
+      - "yes"
+      - --dir
+      - /data
+      # Protected mode refuses all non-local clients while `default` has no
+      # password. Here `default` is password-less on purpose but may only
+      # PING (see valkey_acl), the real user "hush" needs its password, and
+      # Valkey is only reachable on the internal backend network.
+      - --protected-mode
+      - "no"
+      - --enable-debug-command
+      - "no"
+      - --enable-module-command
+      - "no"
+      # Close idle clients after 5 min. Hush's pool drops idle connections
+      # after 4 min (database.conn_max_idle_time): the client side must time
+      # out first, or Hush may reuse a connection Valkey just closed.
+      - --timeout
+      - "300"
+      # Far above Hush's pool size, far below the fd limit.
+      - --maxclients
+      - "256"
+    secrets: [valkey_acl]
+    volumes:
+      - valkey-data:/data
+    networks: [backend]
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 64
+    ulimits:
+      nofile: {soft: 1024, hard: 1024}
+    healthcheck:
+      # The default ACL user may only PING, so no credentials are needed here.
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  seaweedfs:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: seaweedfs.Dockerfile
+    image: hush-seaweedfs:local
+    user: "10001:10001"
+    # Single node. Master/volume/filer bind to loopback inside the container;
+    # only the S3 gateway listens on the (internal) network. Extra gateways
+    # (Iceberg, Lance) are disabled.
+    command:
+      - server
+      - -dir=/data
+      - -ip=127.0.0.1
+      - -ip.bind=127.0.0.1
+      - -s3
+      - -s3.ip.bind=0.0.0.0
+      - -s3.port=8333
+      - -s3.port.iceberg=0
+      - -s3.port.lance=0
+      - -s3.config=/run/secrets/s3_identities
+      - -master.volumeSizeLimitMB=1024
+      # Bound memory for in-flight uploads; over the limit S3 PUTs wait.
+      - -s3.concurrentUploadLimitMB=128
+      - -s3.concurrentFileUploadLimit=64
+      - -volume.concurrentUploadLimitMB=128
+      - -volume.concurrentDownloadLimitMB=256
+      # Go read-only (uploads fail cleanly) before the disk is completely full.
+      - -volume.minFreeSpace=5
+    environment:
+      GOMEMLIMIT: 400MiB   # below mem_limit (512m)
+    secrets: [s3_identities]
+    volumes:
+      - seaweedfs-data:/data
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    networks: [backend]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    ulimits:
+      nofile: {soft: 8192, hard: 8192}
+
+  # One-shot: creates the bucket with the "bootstrap" identity, then exits.
+  s3-bootstrap:
+    image: docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "100:101"
+    # The script retries for ~2 min itself; no restart loop on top of that.
+    # If it gives up, Hush's health check (which verifies the bucket) fails.
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    # The credential is fed to curl via a config on stdin, never via argv.
+    command:
+      - |
+        for i in $$(seq 1 60); do
+          code=$$(printf 'user = "bootstrap:%s"\n' "$$(cat /run/secrets/s3_admin_secret)" |
+            curl -s -o /dev/null -w '%{http_code}' -K - --aws-sigv4 "aws:amz:us-east-1:s3" \
+              -X PUT "http://seaweedfs:8333/$$S3_BUCKET") || code=000
+          case "$$code" in
+            200|409) echo "bucket $$S3_BUCKET ready ($$code)"; exit 0 ;;
+          esac
+          echo "waiting for SeaweedFS S3 ($$code, attempt $$i)"; sleep 2
+        done
+        exit 1
+    environment:
+      S3_BUCKET: ${S3_BUCKET:-hush}
+    secrets: [s3_admin_secret]
+    networks: [backend]
+    mem_limit: 32m
+    cpus: 0.25
+    pids_limit: 16
+    depends_on:
+      seaweedfs:
+        condition: service_started
+
+secrets:
+  redis_password:  {file: ./secrets/redis_password}
+  valkey_acl:      {file: ./secrets/valkey_acl}
+  s3_secret_key:   {file: ./secrets/s3_secret_key}
+  s3_admin_secret: {file: ./secrets/s3_admin_secret}
+  s3_identities:   {file: ./secrets/s3_identities}
+
+networks:
+  edge: {}            # Hush only: published port + outbound (OIDC, SMTP, webhooks)
+  backend:
+    internal: true    # no internet access, no published ports
+
+volumes:
+  valkey-data:
+  seaweedfs-data:

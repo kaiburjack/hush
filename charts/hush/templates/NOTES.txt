@@ -1,0 +1,47 @@
+{{- $mode := include "hush.mode" . | fromYaml }}
+{{- $c := .Values.config | default dict }}
+Hush {{ .Chart.AppVersion }} is installed as {{ include "hush.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+Records: {{ $mode.database }}{{ if .Values.valkey.enabled }} (bundled Valkey {{ include "hush.valkeyName" . }}){{ end }}
+Files:   {{ $mode.files | default "disabled" }}
+
+{{- if .Values.ingress.enabled }}
+
+URL: {{ ternary "https" "http" (not (empty .Values.ingress.tls)) }}://{{ (first .Values.ingress.hosts).host }}
+{{- else if .Values.httpRoute.enabled }}
+
+Exposed through the Gateway(s) {{ range .Values.httpRoute.parentRefs }}{{ .name }} {{ end }}
+{{- end }}
+
+Try it locally:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "hush.fullname" . }} 1337:{{ .Values.service.port }}
+  open http://localhost:1337
+
+Check the release: helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }}
+
+{{- if not (get $c "public_url") }}
+
+NOTE: config.public_url is not set. Set it to the public origin (https://host) for
+OIDC sign-in and for links in mails.
+{{- end }}
+{{- if and (or .Values.ingress.enabled .Values.httpRoute.enabled) (not (get $c "trusted_proxies")) (not (dig "proxy_protocol" "enabled" false $c)) }}
+
+NOTE: Hush sees the ingress controller's address as the client address until you list the
+controller (or its pod CIDR) in config.trusted_proxies; rate limits then count per client.
+{{- end }}
+{{- if and $mode.volume (not .Values.persistence.enabled) }}
+
+WARNING: persistence.enabled is false: the database/files live in an emptyDir and are lost
+whenever the pod is replaced.
+{{- end }}
+{{- if and (dig "auth" "enabled" false $c) (not (include "hush.credentialSet" .Values.secrets.sessionKey)) (not (dig "auth" "session_key_file" "" $c)) }}
+
+NOTE: auth is enabled without secrets.sessionKey: sessions end whenever the pod restarts.
+{{- end }}
+{{- if and .Values.valkey.enabled (not .Values.valkey.auth.existingSecret) }}
+
+The Valkey password was generated into Secret {{ include "hush.valkeyName" . }} and is kept on
+upgrades. GitOps tools that render with `helm template` cannot read it back: use
+valkey.auth.existingSecret there.
+{{- end }}

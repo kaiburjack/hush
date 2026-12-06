@@ -1,0 +1,45 @@
+# Hush config for examples/compose/docker-compose.yml.
+# Secrets are read from compose secret files (/run/secrets/*), never from the
+# environment. ${VARS} below are non-secret settings from .env.
+
+addr: ":1337"
+public_url: ${PUBLIC_URL}
+
+database:
+  driver: redis
+  url: redis://valkey:6379/0
+  username: hush                         # least-privilege Valkey ACL user
+  password_file: /run/secrets/redis_password
+  prefix: "hush:"
+  # Must stay below Valkey's idle `--timeout 300` (docker-compose.yml): the
+  # client side drops idle connections first, so it never reuses one Valkey
+  # just closed.
+  conn_max_idle_time: 4m
+
+files:
+  enabled: true
+  driver: s3
+  s3:
+    endpoint: seaweedfs:8333
+    region: us-east-1
+    bucket: ${S3_BUCKET}
+    access_key: hush
+    secret_key_file: /run/secrets/s3_secret_key
+    use_ssl: false          # internal, non-routable Docker network only; use TLS for remote S3
+    prefix: "files/"
+
+limits:
+  max_file_bytes: 104857600 # 100 MiB (encrypted size)
+
+# Behind a reverse proxy, list it so X-Forwarded-For / -Proto are believed:
+# trusted_proxies: ["172.16.0.0/12"]
+
+# Single sign-on: see examples/production.yaml for the full auth block. Put
+# client_secret / session_key in more compose secrets and use the *_file keys:
+# auth:
+#   enabled: true
+#   issuer: https://login.example.com
+#   client_id: hush
+#   client_secret_file: /run/secrets/oidc_client_secret
+#   session_key_file: /run/secrets/session_key
+#   allowed_domains: [example.com]

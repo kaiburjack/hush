@@ -1,0 +1,58 @@
+name: Bug report
+description: Something in Hush (server, web app, CLI or image) does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report! **Security vulnerabilities do not belong here**: report them
+        privately via [Security → Report a vulnerability](https://github.com/HBTGmbH/hush/security/advisories/new).
+        Never paste secret links, keys, tokens or real configuration secrets into an issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Server (hush)
+        - Web app
+        - CLI (hush-cli)
+        - Container image / Compose example
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `hush -version` / `hush-cli version`, or the image tag/digest.
+      placeholder: hush 0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start hush with ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, browser, storage backend (SQLite/Redis/memory, disk/S3), reverse proxy, relevant config (secrets removed).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines (remove anything sensitive).
+      render: text

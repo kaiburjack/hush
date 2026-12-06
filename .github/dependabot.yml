@@ -1,0 +1,145 @@
+# Dependabot version updates, for every pinned version except the few listed
+# above the docker-compose entry. Commit messages are Conventional Commits, so
+# release-please picks them up: runtime dependencies as fix(deps) (a patch
+# release), tooling as chore(deps) (no release). Every ecosystem waits a
+# cooldown before proposing a new version, so a compromised release has time
+# to be caught and yanked upstream.
+version: 2
+
+multi-ecosystem-groups:
+  compose-and-chart-images:
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: chore
+      include: scope
+
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    commit-message:
+      prefix: fix
+      include: scope
+    # modernc.org/sqlite needs exactly the libc/memory versions in its own
+    # go.mod; they move together with sqlite, never on their own.
+    ignore:
+      - dependency-name: modernc.org/libc
+      - dependency-name: modernc.org/memory
+    groups:
+      go-minor-patch:
+        update-types: [minor, patch]
+
+  # CI tools run with `go tool -modfile=tools/go.mod` (tools/kube-linter has
+  # its own module): never shipped, hence chore(deps).
+  - package-ecosystem: gomod
+    directories: [/tools, /tools/*]
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      go-tools:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    commit-message:
+      prefix: fix
+      prefix-development: chore
+      include: scope
+    groups:
+      npm-runtime:
+        dependency-type: production
+        update-types: [minor, patch]
+      npm-dev:
+        dependency-type: development
+        update-types: [minor, patch]
+
+  # Workflows and the composite actions in .github/actions/.
+  - package-ecosystem: github-actions
+    directories: [/, /.github/actions/*]
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # Base images of the release image: they ship in it, hence fix(deps).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: fix
+      include: scope
+    groups:
+      docker-base-images:
+        patterns: ["*"]
+
+  # The compose example's seaweedfs.Dockerfile, and tools/images.Dockerfile:
+  # the images CI runs (BuildKit, hadolint) and the versions of the tools
+  # that actions download (golangci-lint, GoReleaser, Trivy, zizmor) ...
+  - package-ecosystem: docker
+    directories: [/examples/compose, /tools]
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      tool-images:
+        patterns: ["*"]
+
+  # ... and the images in docker-compose.yml (Valkey, curl), together with
+  # the same images in the Helm chart's values.yaml (and its chart
+  # dependencies, none today): one PR for both (multi-ecosystem group), so
+  # the copies stay equal (scripts/check-version-sync.sh).
+  # Not covered here: .nvmrc (bump it with the node image; the version-sync
+  # check fails until then), go.mod's `go` line (a new Go minor in the
+  # Dockerfile needs it), the kubeconform schema commits in
+  # scripts/chart-lint.sh (bumped with a new Kubernetes minor), and the tools
+  # preinstalled on the runner image (helm, kind, kubectl, yamllint,
+  # shellcheck), which GitHub updates.
+  - package-ecosystem: docker-compose
+    directory: /examples/compose
+    multi-ecosystem-group: compose-and-chart-images
+    patterns: ["*"]
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: helm
+    directory: /charts/hush
+    multi-ecosystem-group: compose-and-chart-images
+    patterns: ["*"]
+    cooldown:
+      default-days: 7

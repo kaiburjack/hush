@@ -1,0 +1,307 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *" # daily, 02:17 UTC
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: "Fuzzing time per target (Go duration)"
+        default: "4m"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+# Caches: scheduled and manual runs run on main and may save. Jobs restore
+# CI's Go caches (.github/actions/setup), the fuzz jobs keep their own.
+
+jobs:
+  # Everything, including the timing-sensitive perf project (Core Web Vitals,
+  # Lighthouse), which PR CI leaves out.
+  e2e-full:
+    name: E2E (all projects incl. perf)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # CI's shared Go cache and npm cache from main (read-only here).
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+          node: "true"
+      # In the runner's preinstalled Google Chrome: no browser download.
+      - name: Build and run the full e2e suite
+        working-directory: web
+        env:
+          PLAYWRIGHT_HTML_OPEN: never
+        run: npm run test:e2e -- --reporter=github,html
+      - name: Upload Playwright report and traces
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report-nightly
+          path: |
+            web/playwright-report/
+            web/test-results/
+          retention-days: 14
+
+  go-race-stress:
+    name: Go tests (race, 5x, shuffled)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Same flags as CI's go job, so the same cache family.
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: race
+          web-stub: "true"
+          save-cache: "true"
+      - name: Test
+        run: go test -race -count=5 -shuffle=on -timeout=45m ./...
+
+  fuzz-targets:
+    name: List fuzz targets
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every func Fuzz* in a _test.go file
+        id: list
+        run: |
+          matrix=$(grep -rHoE --include='*_test.go' '^func Fuzz[A-Za-z0-9_]+\(' . \
+            | awk -F: '{dir=$1; sub(/^\.\//, "", dir); sub(/\/[^\/]+$/, "", dir); name=$2; sub(/^func /, "", name); sub(/\($/, "", name); print dir, name}' \
+            | sort -u \
+            | jq -R -s -c 'split("\n") | map(select(length > 0) | split(" ") | {pkg: .[0], target: .[1]})')
+          echo "$matrix" | jq .
+          [ "$(jq length <<< "$matrix")" -gt 0 ] || { echo "::error::no fuzz targets found"; exit 1; }
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: fuzz-targets
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.fuzz-targets.outputs.matrix) }}
+    env:
+      PKG: ${{ matrix.pkg }}
+      TARGET: ${{ matrix.target }}
+      FUZZTIME: ${{ inputs.fuzztime || '4m' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.pins.outputs.go-version }}
+          cache: false # the fuzz caches below
+      - name: Go cache paths
+        id: paths
+        run: |
+          gocache=$(go env GOCACHE)
+          {
+            echo "gocache=$gocache"
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "corpus=$gocache/fuzz/$(go list "./$PKG")/$TARGET"
+          } >> "$GITHUB_OUTPUT"
+      # Coverage-instrumented fuzz builds (and the modules), shared by all
+      # targets; the corpora under GOCACHE/fuzz are excluded here and cached
+      # per target below. Saved by one matrix job per run (the first wins).
+      - name: Restore the fuzz build cache
+        id: fuzz-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.paths.outputs.gomodcache }}
+            ${{ steps.paths.outputs.gocache }}
+            !${{ steps.paths.outputs.gocache }}/fuzz
+          key: go-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', '**/go.sum') }}-${{ github.run_id }}
+          restore-keys: |
+            go-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', '**/go.sum') }}-
+            go-fuzz-${{ runner.os }}-${{ runner.arch }}-
+      # Rolling corpus: each night starts from the previous night's corpus.
+      - name: Fuzz corpus cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.paths.outputs.corpus }}
+          key: fuzz-corpus-${{ matrix.pkg }}-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.pkg }}-${{ matrix.target }}-
+      - name: Placeholder frontend for go:embed
+        run: make --no-print-directory web-stub
+      - name: Fuzz
+        run: go test -run='^$' -fuzz="^${TARGET}\$" -fuzztime="$FUZZTIME" "./$PKG"
+      - name: Save the fuzz build cache
+        if: ${{ !cancelled() }}
+        continue-on-error: true # another target of this run may have saved it first
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.paths.outputs.gomodcache }}
+            ${{ steps.paths.outputs.gocache }}
+            !${{ steps.paths.outputs.gocache }}/fuzz
+          key: ${{ steps.fuzz-build.outputs.cache-primary-key }}
+      # A failing input is written to <pkg>/testdata/fuzz/<target>/: commit it
+      # with the fix so it becomes a regression test.
+      - name: Upload new crashers
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers-${{ matrix.target }}
+          path: ${{ matrix.pkg }}/testdata/fuzz/${{ matrix.target }}/
+          retention-days: 30
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+          web-stub: "true"
+      - name: govulncheck
+        run: go tool -modfile=tools/go.mod govulncheck ./...
+
+  trivy:
+    name: Trivy (edge image, filesystem)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read # pull the edge image while the package is still private
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pins
+        id: pins
+      # Trivy's vulnerability DB is cached by the action (one key per day);
+      # trivy.yaml adds ignore-unfixed and the exit code.
+      - name: Edge image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ github.token }}
+        with:
+          version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
+          scan-type: image
+          image-ref: ghcr.io/hbtgmbh/hush:edge
+          scanners: vuln
+          severity: HIGH,CRITICAL
+      - name: Filesystem (go.mod, package-lock.json, Dockerfiles, secrets)
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
+          skip-setup-trivy: true
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+
+  npm-audit:
+    name: npm audit (report only)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      # Reads package-lock.json only; nothing is installed.
+      - name: npm audit --omit=dev
+        working-directory: web
+        run: |
+          if npm audit --omit=dev; then
+            echo "npm audit: no findings" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::npm audit reported vulnerabilities in runtime dependencies (see the log)"
+            { echo '### npm audit (runtime dependencies)'; echo '```'; npm audit --omit=dev || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  compose:
+    name: Compose smoke test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      # Own cache scopes, seeded from CI's compose scopes on main.
+      - name: Build hush:local
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          tags: hush:local
+          load: true
+          push: false
+          cache-from: |
+            type=gha,scope=nightly-compose-hush
+            type=gha,scope=compose-hush
+          cache-to: type=gha,scope=nightly-compose-hush,mode=max
+      - name: Build hush-seaweedfs:local
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: examples/compose
+          file: examples/compose/seaweedfs.Dockerfile
+          tags: hush-seaweedfs:local
+          load: true
+          push: false
+          cache-from: |
+            type=gha,scope=nightly-compose-seaweedfs
+            type=gha,scope=compose-seaweedfs
+          cache-to: type=gha,scope=nightly-compose-seaweedfs,mode=max
+      - name: Compose up, CLI round trips, down
+        env:
+          COMPOSE_BUILD: "0"
+        run: scripts/compose-smoke.sh

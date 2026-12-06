@@ -1,0 +1,152 @@
+suite: default mode (SQLite and disk files on a PVC, one pod)
+templates:
+  - deployment.yaml
+  - configmap.yaml
+  - pvc.yaml
+  - service.yaml
+  - secret.yaml
+  - pdb.yaml
+  - hpa.yaml
+  - serviceaccount.yaml
+  - tests/test-connection.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: renders one pod with Recreate rollouts and the hardened pod spec
+    template: deployment.yaml
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: spec.strategy.type, value: Recreate}
+      - equal: {path: spec.template.spec.automountServiceAccountToken, value: false}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 40}
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: {type: RuntimeDefault}
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation', value: false}
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.capabilities.drop', value: [ALL]}
+      - equal: {path: 'spec.template.spec.containers[0].image', value: ghcr.io/hbtgmbh/hush:0.0.0}
+  - it: probes /healthz (startup, liveness) and /readyz (readiness)
+    template: deployment.yaml
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.httpGet.path', value: /healthz}
+      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet.path', value: /healthz}
+      - equal: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet.path', value: /readyz}
+      - notExists: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet.scheme'}
+  - it: switches the probes to HTTPS with tls.cert
+    template: deployment.yaml
+    set:
+      config.tls: {cert: /tls/tls.crt, key: /tls/tls.key}
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet.scheme', value: HTTPS}
+  - it: sets HUSH_CONFIG and GOMEMLIMIT (80% of the memory limit), no secrets in env
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - {name: HUSH_CONFIG, value: /etc/hush/hush.yaml}
+            - {name: GOMEMLIMIT, value: 204MiB}
+  - it: derives GOMEMLIMIT from other limits, or takes it as given
+    template: deployment.yaml
+    set:
+      resources.limits.memory: 1Gi
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: GOMEMLIMIT, value: 819MiB}}
+  - it: takes an explicit GOMEMLIMIT
+    template: deployment.yaml
+    set:
+      goMemLimit: 300MiB
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: GOMEMLIMIT, value: 300MiB}}
+  - it: rolls the pods when the config changes
+    template: deployment.yaml
+    asserts:
+      - matchRegex: {path: 'spec.template.metadata.annotations["checksum/config"]', pattern: "^[a-f0-9]{64}$"}
+  - it: mounts the PVC at /data and has no secrets volume
+    template: deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: data, persistentVolumeClaim: {claimName: rel-hush-data}}
+      - contains: {path: 'spec.template.spec.containers[0].volumeMounts', content: {name: data, mountPath: /data}}
+      - notContains: {path: spec.template.spec.volumes, content: {name: secrets}, any: true}
+  - it: uses an emptyDir without persistence
+    template: deployment.yaml
+    set:
+      persistence.enabled: false
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: data, emptyDir: {}}}
+  - it: pins the image by digest
+    template: deployment.yaml
+    set:
+      image.tag: 1.2.3
+      image.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "ghcr.io/hbtgmbh/hush:1.2.3@sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+  - it: renders hush.yaml with SQLite and the disk store on /data
+    template: configmap.yaml
+    asserts:
+      - equal:
+          path: data["hush.yaml"]
+          value: |
+            addr: :1337
+            database:
+              path: /data/hush.db
+            files:
+              dir: /data/files
+  - it: passes the process sandbox switches through to hush.yaml
+    template: configmap.yaml
+    set:
+      config.security: {landlock: false, seccomp: true}
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "security:\\n  landlock: false\\n  seccomp: true"}
+  - it: creates the PVC (kept on uninstall)
+    template: pvc.yaml
+    asserts:
+      - hasDocuments: {count: 1}
+      - equal: {path: spec.resources.requests.storage, value: 10Gi}
+      - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
+  - it: uses an existing claim instead
+    set:
+      persistence.existingClaim: my-claim
+    asserts:
+      - hasDocuments: {count: 0}
+        template: pvc.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: data, persistentVolumeClaim: {claimName: my-claim}}
+        template: deployment.yaml
+  - it: has no PDB, HPA or chart Secret with one pod
+    asserts:
+      - hasDocuments: {count: 0}
+        template: pdb.yaml
+      - hasDocuments: {count: 0}
+        template: hpa.yaml
+      - hasDocuments: {count: 0}
+        template: secret.yaml
+  - it: exposes port 80 to the http port
+    template: service.yaml
+    asserts:
+      - equal:
+          path: spec.ports
+          value: [{name: http, port: 80, targetPort: http, protocol: TCP}]
+  - it: creates a ServiceAccount without token automount
+    template: serviceaccount.yaml
+    asserts:
+      - equal: {path: automountServiceAccountToken, value: false}
+  - it: has a hardened helm test pod with a pinned image
+    template: tests/test-connection.yaml
+    asserts:
+      - equal: {path: 'metadata.annotations["helm.sh/hook"]', value: test}
+      - matchRegex: {path: 'spec.containers[0].image', pattern: "^docker.io/curlimages/curl:[0-9.]+@sha256:[a-f0-9]{64}$"}
+      - equal: {path: 'spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
+      - equal: {path: spec.automountServiceAccountToken, value: false}
+      - matchRegex: {path: 'spec.containers[0].args[0]', pattern: "/api/config"}

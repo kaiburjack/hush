@@ -1,0 +1,7 @@
+# go-test-coverage (https://github.com/vladopajic/go-test-coverage): the Go
+# job fails when total statement coverage of `go test ./...` drops below this
+# threshold. It is the coverage measured when the gate was added, rounded
+# down; raise it when coverage grows, never lower it to merge a change.
+profile: coverage.out
+threshold:
+  total: 87

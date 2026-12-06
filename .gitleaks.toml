@@ -1,0 +1,44 @@
+# gitleaks (https://github.com/gitleaks/gitleaks): the repository-wide secret
+# scan of the Lint workflow, over the whole git history. The built-in rules
+# apply; each allowlist below covers one documented group of false positives
+# and only matches a placeholder value in the files that use it (all its
+# conditions must hold). For a new false positive, add the narrowest entry
+# that covers it: a regex for the exact value plus the file's path.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Shared CLI/browser crypto test vectors: generated keys (linkKey, ephemeralPrivateKey), not credentials"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)testdata/crypto-vectors(-go)?\.json$''']
+
+[[allowlists]]
+description = "Placeholder keys, webhook secrets and API tokens in Go tests: sequential digits, optionally tok-prefixed or -secret/-test suffixed"
+condition = "AND"
+paths = ['''_test\.go$''']
+regexes = ['''^(tok-)?0123456789[0-9a-f]*(-secret|-test)?$''']
+
+[[allowlists]]
+description = "Marker values of the no-secrets-in-logs tests, which assert that these strings never reach a log line"
+condition = "AND"
+paths = ['''_test\.go$''']
+regexes = ['''^(WHSECRETMARK|RAWSECRETID)[0-9]+$''']
+
+[[allowlists]]
+description = "Example secret ID in the web app's unit tests"
+condition = "AND"
+paths = ['''(^|/)web/src/.*\.test\.tsx?$''']
+regexes = ['''^resp_1234567$''']
+
+[[allowlists]]
+description = "helm-unittest fixture: base64 of 'example-smtp-password'"
+condition = "AND"
+paths = ['''(^|/)charts/hush/tests/[^/]+_test\.yaml$''']
+regexes = ['''^ZXhhbXBsZS1zbXRwLXBhc3N3b3Jk$''']
+
+[[allowlists]]
+description = "Example key fingerprint in the documented audit-log lines (a fingerprint is public, not a secret)"
+condition = "AND"
+paths = ['''(^|/)(README|docs/DESIGN)\.md$''']
+regexes = ['''^3f2a9c01b7de$''']

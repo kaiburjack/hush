@@ -1,0 +1,25 @@
+# Trivy (https://trivy.dev/latest/docs/references/configuration/config-file/).
+# trivy-action and the trivy CLI load this file from the repository root, so
+# it applies to every scan; the CI image scans and the nightly scans set
+# their own scanners and severities explicitly.
+#
+# These defaults are the dependency check of the CI "deps" job (pull requests
+# that change go.mod, go.sum or web/package*.json): the Go modules and the
+# web app's runtime npm packages, i.e. what the release binaries and the
+# image ship.
+#   - Vulnerabilities: HIGH and CRITICAL with a fix available.
+#   - Licences, which must allow distribution under the MIT licence: fail on
+#     forbidden (CRITICAL) and restricted (HIGH, e.g. GPL) ones, and on
+#     UNKNOWN, i.e. a licence Trivy cannot classify (check it by hand, then
+#     allow that package in .trivyignore.rego). Reciprocal (MEDIUM, e.g.
+#     MPL-2.0) and permissive ones pass.
+scan:
+  scanners: [vuln, license]
+  skip-dirs:
+    - tools # CI tools (tools/go.mod), never shipped
+severity: [UNKNOWN, HIGH, CRITICAL]
+exit-code: 1
+vulnerability:
+  ignore-unfixed: true
+# Package-level exceptions (dual-licensed packages, ...), with reasons.
+ignore-policy: .trivyignore.rego

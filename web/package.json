@@ -1,0 +1,42 @@
+{
+  "name": "hush-web",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc -b && tsc -p e2e",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "preview": "vite preview",
+    "test:e2e": "npm run build && go build -C .. -o bin/hush ./cmd/hush && go build -C .. -o bin/hush-smtp-sink ./cmd/hush-smtp-sink && playwright test",
+    "test:e2e:ui": "playwright test --ui",
+    "test:perf": "playwright test --project=perf --no-deps --workers=1"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "^0.7.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router": "^8.5.3"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.65.2",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.14",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "@vitest/coverage-v8": "^5.1.2",
+    "chrome-launcher": "^1.2.3",
+    "jsdom": "^31.0.1",
+    "lighthouse": "^13.7.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2",
+    "web-vitals": "^6.2.3"
+  }
+}

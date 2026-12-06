@@ -1,0 +1,30 @@
+# yamllint config for workflows, compose files and Hush configs (relaxed:
+# long lines and GitHub's `on:` key are fine).
+extends: default
+
+ignore: |
+  web/node_modules/
+  web/dist/
+  examples/compose/secrets/
+  bin/
+  data/
+  dist/
+  # Go templates, not YAML: linted as rendered output (helm lint, kubeconform,
+  # kube-linter in scripts/chart-lint.sh).
+  charts/hush/templates/
+
+rules:
+  line-length: disable
+  document-start: disable
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: disable
+  braces:
+    max-spaces-inside: 1
+  brackets:
+    max-spaces-inside: 1
+  colons:
+    max-spaces-after: -1 # aligned `secrets:` maps in docker-compose.yml

@@ -1,0 +1,515 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  # Only pushes to main write caches; pull requests and the merge queue read
+  # them. Otherwise every PR run would save superseded entries that evict
+  # main's useful ones under the repository's 10 GB cache limit.
+  SAVE_CACHE: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+
+# Go caches (.github/actions/setup): "race" (go job), "cross" (release
+# snapshot) and "shared" (plain builds: saved by e2e, read by the others).
+
+jobs:
+  # Which areas a pull request touches; pushes and the merge queue run all.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read # list the PR's changed files
+    outputs:
+      go: ${{ github.event_name != 'pull_request' || steps.filter.outputs.go == 'true' }}
+      web: ${{ github.event_name != 'pull_request' || steps.filter.outputs.web == 'true' }}
+      docker: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docker == 'true' }}
+      compose: ${{ github.event_name != 'pull_request' || steps.filter.outputs.compose == 'true' }}
+      chart: ${{ github.event_name != 'pull_request' || steps.filter.outputs.chart == 'true' }}
+      deps: ${{ github.event_name != 'pull_request' || steps.filter.outputs.deps == 'true' }}
+    steps:
+      # Besides the sources, every file a test reads counts: Go tests load
+      # examples/, web/e2e/configs/ and testdata/; vitest reads testdata/.
+      # The image embeds server and frontend; compose and the chart's kind
+      # test run the image, hush-cli and scripts/.
+      - if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            all: &all
+              - .github/workflows/ci.yml
+              - .github/actions/**
+              - scripts/**
+            gosrc: &gosrc
+              - *all
+              - "**/*.go"
+              - go.mod
+              - go.sum
+              - cmd/**
+              - internal/**
+              - examples/**
+              - testdata/**
+              - web/e2e/configs/**
+            websrc: &websrc
+              - *all
+              - web/**
+              - testdata/**
+              - .nvmrc
+            go:
+              - *gosrc
+              - Makefile
+              - .golangci.yml
+              - .goreleaser.yaml
+              - .testcoverage.yml
+              - tools/**
+            web:
+              - *websrc
+            docker: &docker
+              - *gosrc
+              - *websrc
+              - Dockerfile
+              - .dockerignore
+              - tools/images.Dockerfile # BuildKit, Trivy
+            compose:
+              - *docker
+              - examples/compose/**
+            chart:
+              - *docker
+              - charts/**
+              - .kube-linter.yaml
+              - tools/**
+            deps:
+              - *all
+              - go.mod
+              - go.sum
+              - web/package.json
+              - web/package-lock.json
+              - trivy.yaml
+              - .trivyignore.rego
+              - tools/images.Dockerfile # Trivy
+
+  go:
+    name: Go build and test
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: race
+          web-stub: "true"
+          save-cache: ${{ env.SAVE_CACHE }}
+      - name: Modules are tidy and verified
+        run: |
+          go mod verify
+          go mod tidy -diff
+          for dir in tools tools/kube-linter; do (cd "$dir" && go mod tidy -diff); done
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: Build
+        run: go build ./...
+      # Not -short: the sandbox tests build and run the real binary.
+      - name: Test (race, shuffled, coverage)
+        run: >-
+          go tool -modfile=tools/go.mod gotestsum --format github-actions --junitfile junit.xml --
+          -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...
+      - name: Test report
+        if: ${{ !cancelled() && hashFiles('junit.xml') != '' }}
+        uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2.6
+        with:
+          paths: junit.xml
+      - name: Coverage gate (.testcoverage.yml)
+        run: |
+          go tool -modfile=tools/go.mod go-test-coverage --config .testcoverage.yml
+          go tool cover -html=coverage.out -o coverage.html
+          echo "Go coverage: $(go tool cover -func=coverage.out | tail -n 1 | awk '{print $NF}')" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload test and coverage reports
+        if: ${{ !cancelled() && hashFiles('junit.xml') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-reports
+          path: |
+            junit.xml
+            coverage.out
+            coverage.html
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # golangci-lint (also runs go vet) and govulncheck.
+  go-lint:
+    name: golangci-lint and govulncheck
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+          web-stub: "true"
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: ${{ steps.pins.outputs.golangci-lint-version }}
+          skip-save-cache: ${{ env.SAVE_CACHE != 'true' }}
+      - name: govulncheck
+        if: success() || failure()
+        run: go tool -modfile=tools/go.mod govulncheck ./...
+
+  # The release build as a dry run (GoReleaser, .goreleaser.yaml): every
+  # target, archives with the embedded frontend, chart package, SBOMs;
+  # unsigned and not uploaded.
+  release-snapshot:
+    name: Release snapshot (GoReleaser)
+    needs: changes
+    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.chart == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: cross
+          node: "true"
+          save-cache: ${{ env.SAVE_CACHE }}
+      - name: Build the frontend
+        working-directory: web
+        run: npm run build
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: ${{ steps.pins.outputs.goreleaser-version }}
+          args: release --snapshot --clean --skip=sign
+      # The OS-specific code of the CLI and its crypto (the server's is
+      # covered by golangci-lint on Linux; GoReleaser only compiles).
+      - name: Vet the CLI for every release target
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            GOOS=${target%/*} GOARCH=${target#*/} go vet ./cmd/hush-cli ./internal/hushcrypto
+          done
+
+  web:
+    name: Web typecheck and unit tests
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          node: "true"
+          save-cache: ${{ env.SAVE_CACHE }}
+      - name: Typecheck
+        working-directory: web
+        run: npm run typecheck
+      - name: Unit tests (vitest)
+        working-directory: web
+        run: npx --no-install vitest run
+
+  e2e:
+    name: E2E (Playwright, Chrome)
+    needs: changes
+    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+          node: "true"
+          save-cache: ${{ env.SAVE_CACHE }}
+      # `npm run test:e2e` builds web/dist, bin/hush and bin/hush-smtp-sink,
+      # then runs Playwright in the runner's preinstalled Google Chrome
+      # (no browser download): every project but perf (nightly), i.e. the
+      # functional suite with its CLS checks plus the phone and tablet ones.
+      - name: Build and run the e2e suite (without perf)
+        working-directory: web
+        env:
+          PLAYWRIGHT_HTML_OPEN: never
+        run: >-
+          npm run test:e2e --
+          --project=functional --project=phone-320 --project=phone-390 --project=tablet-768
+          --no-deps --reporter=github,html
+      - name: Upload Playwright report and traces
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report/
+            web/test-results/
+          retention-days: 14
+
+  docker:
+    name: Docker image (build, Trivy)
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      - name: Build (linux/amd64, loaded for scanning)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: VERSION=0.0.0-ci
+          tags: hush:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=ci-hush-amd64
+          cache-to: ${{ env.SAVE_CACHE == 'true' && 'type=gha,scope=ci-hush-amd64,mode=max' || '' }}
+      - name: Build (linux/arm64, cross-compiled, not loaded)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          build-args: VERSION=0.0.0-ci
+          push: false
+          outputs: type=cacheonly
+          cache-from: |
+            type=gha,scope=ci-hush-amd64
+            type=gha,scope=ci-hush-arm64
+          cache-to: ${{ env.SAVE_CACHE == 'true' && 'type=gha,scope=ci-hush-arm64,mode=max' || '' }}
+      - name: Image runs and reports its version
+        run: |
+          got=$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges hush:ci -version)
+          echo "$got"
+          test "$got" = "hush 0.0.0-ci"
+      # The action's own caches (DB, binary) would also save on pull requests.
+      - name: Trivy DB cache key (one per day)
+        id: trivy-day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/cache
+        with:
+          path: .cache/trivy
+          key: trivy-db-${{ steps.trivy-day.outputs.day }}
+          restore-prefix: trivy-db-
+          save: ${{ env.SAVE_CACHE }}
+      - name: Trivy (HIGH/CRITICAL with a fix available)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          cache: false # see above
+          version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
+          scan-type: image
+          image-ref: hush:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+
+  compose:
+    name: Compose smoke test
+    needs: changes
+    if: needs.changes.outputs.compose == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      # Build the compose images with the buildx cache, under the names
+      # docker-compose.yml uses; compose then starts them without building.
+      - name: Build hush:local
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          tags: hush:local
+          load: true
+          push: false
+          cache-from: |
+            type=gha,scope=compose-hush
+            type=gha,scope=ci-hush-amd64
+          cache-to: ${{ env.SAVE_CACHE == 'true' && 'type=gha,scope=compose-hush,mode=max' || '' }}
+      - name: Build hush-seaweedfs:local
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: examples/compose
+          file: examples/compose/seaweedfs.Dockerfile
+          tags: hush-seaweedfs:local
+          load: true
+          push: false
+          cache-from: type=gha,scope=compose-seaweedfs
+          cache-to: ${{ env.SAVE_CACHE == 'true' && 'type=gha,scope=compose-seaweedfs,mode=max' || '' }}
+      - name: Compose up, CLI round trips, down
+        env:
+          COMPOSE_BUILD: "0"
+        run: scripts/compose-smoke.sh
+
+  # The Helm chart: scripts/chart-lint.sh (helm lint, kubeconform for three
+  # Kubernetes minors, kube-linter, helm-unittest, helm-docs), then a kind
+  # install of the image built here with scripts/chart-smoke.sh (helm test
+  # and a hush-cli round trip) for SQLite and for bundled Valkey (with
+  # NetworkPolicies, which kind's kindnet enforces). kind and kubectl are
+  # the runner's.
+  chart:
+    name: Helm chart (lint, unit tests, kind install)
+    needs: changes
+    if: needs.changes.outputs.chart == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+      # Schemas, pinned by commit in scripts/chart-lint.sh.
+      - uses: ./.github/actions/cache
+        with:
+          path: ~/.cache/kubeconform
+          key: kubeconform-${{ hashFiles('scripts/chart-lint.sh') }}
+          save: ${{ env.SAVE_CACHE }}
+      - name: Lint and unit-test the chart
+        run: KUBECONFORM_CACHE=~/.cache/kubeconform scripts/chart-lint.sh
+      - uses: ./.github/actions/pins
+        id: pins
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      # The docker job's build: its cache scope makes this cheap.
+      - name: Build the image (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: VERSION=0.0.0-ci
+          tags: hush:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=ci-hush-amd64
+      - name: kind cluster with the image
+        run: |
+          kind create cluster --name hush-ci --wait 3m
+          kind load docker-image hush:ci --name hush-ci
+          kubectl get nodes -o wide
+      - name: Install, helm test and CLI round trip (SQLite, then Valkey)
+        run: |
+          for values in charts/hush/ci/sqlite-values.yaml charts/hush/ci/valkey-values.yaml; do
+            scripts/chart-smoke.sh "$values" --set image.repository=hush --set image.tag=ci --set image.pullPolicy=Never
+          done
+      - name: kind logs
+        if: ${{ failure() }}
+        run: kind export logs "$RUNNER_TEMP/kind-logs" --name hush-ci
+      - name: Upload kind logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kind-logs
+          path: ${{ runner.temp }}/kind-logs/
+          retention-days: 14
+
+  # Vulnerabilities (HIGH/CRITICAL, fixable) and licences of the Go modules
+  # and the web app's npm packages, as configured in trivy.yaml.
+  deps:
+    name: Dependency licences and vulnerabilities (Trivy)
+    needs: changes
+    if: needs.changes.outputs.deps == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+      # Trivy reads the Go modules' licences from the module cache.
+      - name: Download the Go modules
+        run: go mod download
+      - uses: ./.github/actions/pins
+        id: pins
+      # The action's own caches (DB, binary) would also save on pull requests.
+      - name: Trivy DB cache key (one per day)
+        id: trivy-day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/cache
+        with:
+          path: .cache/trivy
+          key: trivy-db-${{ steps.trivy-day.outputs.day }}
+          restore-prefix: trivy-db-
+          save: ${{ env.SAVE_CACHE }}
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          cache: false # see above
+          version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
+          scan-type: fs
+          scan-ref: .
+
+  # The one check to require in branch protection: green when every job above
+  # succeeded or was skipped because its area did not change.
+  ci-ok:
+    name: ci-ok
+    if: ${{ always() }}
+    needs: [changes, go, go-lint, release-snapshot, web, e2e, docker, compose, chart, deps]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: A job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

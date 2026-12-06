@@ -1,0 +1,55 @@
+# --- Build output ---------------------------------------------------------
+/bin/
+/dist/
+/dist-chart/
+# `go build` in the repository root or a cmd/ directory
+/hush
+/hush-cli
+/hush-smtp-sink
+/cmd/hush/hush
+/cmd/hush-cli/hush-cli
+/cmd/hush-smtp-sink/hush-smtp-sink
+*.exe
+*.test
+# Tool caches in the workspace (Trivy in CI)
+/.cache/
+
+# Go coverage (CI writes coverage.out / coverage.html)
+/coverage.*
+*.coverprofile
+
+# --- Local runtime data (SQLite, disk file store, audit logs, e2e runs) ------
+/data/
+/.e2e/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.ndjson
+
+# --- Secrets and local settings --------------------------------------------
+.env
+.env.*
+!.env.example
+examples/compose/secrets/
+*.pem
+*.key
+
+# --- Web (also in web/.gitignore) ------------------------------------------
+web/node_modules/
+web/dist/
+web/coverage/
+web/test-results/
+web/playwright-report/
+web/blob-report/
+web/playwright/.cache/
+*.tsbuildinfo
+
+# --- Editors and OS ---------------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

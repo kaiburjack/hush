@@ -1,0 +1,36 @@
+import type { dashboard as En } from "../en/dashboard";
+import type { Translation } from "../types";
+
+export const dashboard = {
+  "dashboard.title": "Meine Links",
+  "dashboard.noAccounts":
+    "Auf diesem Server gibt es keine Konten. Verwenden Sie den Tracking-Link, den Sie beim Erstellen eines Geheimnisses erhalten haben.",
+  "dashboard.lede": "Geheimnisse und Anfragen, die Sie als {email} erstellt haben.",
+  "dashboard.loading": "Ihre Links werden geladen",
+  "dashboard.loadingSecrets": "Geheimnisse werden geladen",
+  "dashboard.loadingRequests": "Anfragen werden geladen",
+  "dashboard.secrets": "Geheimnisse",
+  "dashboard.refresh": "Aktualisieren",
+  "dashboard.noSecrets": "Sie haben noch nichts geteilt.",
+  "dashboard.share": "Geheimnis teilen",
+  "dashboard.rowFile": "Datei geteilt {when}",
+  "dashboard.rowText": "Text geteilt {when}",
+  "dashboard.oneView": "Einmal abrufbar",
+  "dashboard.views": { one: "{count} Abruf", other: "{count} Abrufe" },
+  "dashboard.firstOpened": ", zuerst geöffnet am {date}",
+  "dashboard.expires": ", läuft ab {when}",
+  "dashboard.delete": "Löschen",
+  "dashboard.deleteNow": "Jetzt löschen",
+  "dashboard.requests": "Anfragen",
+  "dashboard.noRequests": "Sie haben noch niemanden um ein Geheimnis gebeten.",
+  "dashboard.requestSecret": "Geheimnis anfragen",
+  "dashboard.untitled": "Anfrage ohne Titel",
+  "dashboard.answered": "Beantwortet am {date}",
+  "dashboard.openUntil": "Offen bis {date}",
+  "dashboard.created": "Erstellt am {date}",
+  "dashboard.noKey": ", Schlüssel für den Posteingang ist nicht in diesem Browser gespeichert",
+  "dashboard.openInbox": "Posteingang öffnen",
+  "dashboard.cancel": "Zurückziehen",
+  "dashboard.cancelRequest": "Anfrage zurückziehen",
+  "dashboard.forgetKey": "Schlüssel vergessen",
+} as const satisfies Translation<typeof En>;

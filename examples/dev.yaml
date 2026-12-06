@@ -1,0 +1,45 @@
+# Local development: SQLite + disk storage + the built-in MOCK identity provider.
+# Sign in with any email address. NEVER use auth.mock in production.
+addr: "127.0.0.1:1337"   # auth.mock is refused on non-loopback addresses
+public_url: "http://localhost:1337"   # required with auth.mock (must be loopback)
+database:
+  driver: sqlite
+  path: dev.db
+files:
+  enabled: true
+  driver: disk
+  dir: data/files
+auth:
+  enabled: true
+  mock: true
+  require_for_create: true
+  allowed_domains: ["example.com"]
+  session_key: "dev-only-session-key-change-me-0123456789"
+  logout_redirect: true   # the mock IdP has an end_session_endpoint
+  api_tokens:
+    - "dev:dev-only-api-token-0123456789"
+theme:
+  app_name: Hush (dev)
+audit:
+  enabled: true
+  output: data/audit.ndjson
+policy:
+  min_expiry: 1m
+  default_one_time: true
+  default_read_receipt: true
+ui:
+  help_page: true
+  theme_switcher: true
+  language_switcher: true
+# Restricted recipients: example.com users sign in; anyone else gets a code
+# by mail. Mail goes to the local sink:
+#   go run ./cmd/hush-smtp-sink -addr 127.0.0.1:2525 -out data/mails.ndjson
+#   (to require SMTP AUTH: -user u plus HUSH_SMTP_SINK_PASSWORD or -password-file, never argv)
+restricted_recipients:
+  enabled: true
+  email_codes: true
+smtp:
+  host: 127.0.0.1
+  port: 2525
+  tls: none               # plaintext is only acceptable for the local sink
+  from: "hush-dev@example.com"

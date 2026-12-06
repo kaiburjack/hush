@@ -1,0 +1,25 @@
+{{- $mode := include "hush.mode" . | fromYaml }}
+{{- if and $mode.volume .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "hush.fullname" . }}-data
+  labels:
+    {{- include "hush.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  annotations:
+    # Keep the data (SQLite, encrypted files) when the release is uninstalled.
+    helm.sh/resource-policy: keep
+    {{- with .Values.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.persistence.accessModes | nindent 4 }}
+  {{- with .Values.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}

@@ -1,0 +1,26 @@
+{{- if and .Values.valkey.enabled .Values.networkPolicy.enabled }}
+# Valkey: reachable from Hush's pods only, no egress at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hush.valkeyName" . }}
+  labels:
+    {{- include "hush.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hush.valkeySelectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "hush.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: 6379
+          protocol: TCP
+  # No egress: Valkey never opens connections (replies to Hush are part of
+  # Hush's connections).
+  egress: []
+{{- end }}

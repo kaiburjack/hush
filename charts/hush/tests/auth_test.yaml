@@ -1,0 +1,53 @@
+suite: OIDC sign-in, SMTP, webhooks and API tokens (every credential a file)
+templates:
+  - configmap.yaml
+  - deployment.yaml
+  - secret.yaml
+values:
+  - values/auth.yaml
+release:
+  name: rel
+tests:
+  - it: wires every *_file key
+    template: configmap.yaml
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "client_secret_file: /run/secrets/hush/oidcClientSecret"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "session_key_file: /run/secrets/hush/sessionKey"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "api_tokens_file: /run/secrets/hush/apiTokens"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "password_file: /run/secrets/hush/smtpPassword"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "secret_file: /run/secrets/hush/webhook-alerts"}
+      - notMatchRegex: {path: 'data["hush.yaml"]', pattern: "example-smtp-password|example-webhook-secret"}
+  - it: stores only the values given in values in the chart's Secret
+    template: secret.yaml
+    asserts:
+      - equal:
+          path: data
+          value:
+            smtpPassword: ZXhhbXBsZS1zbXRwLXBhc3N3b3Jk
+            webhook-alerts: ZXhhbXBsZS13ZWJob29rLXNlY3JldC0wMTIzNDU2Nzg5
+  - it: mounts existing and chart Secrets, keys default to the credential name
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "secrets")].projected.sources
+          value:
+            - secret: {name: hush-api-tokens, items: [{key: apiTokens, path: apiTokens}]}
+            - secret: {name: hush-credentials, items: [{key: oidc-client-secret, path: oidcClientSecret}]}
+            - secret: {name: hush-credentials, items: [{key: s3-secret-key, path: s3SecretKey}]}
+            - secret: {name: hush-credentials, items: [{key: session-key, path: sessionKey}]}
+            - secret: {name: rel-hush, items: [{key: smtpPassword, path: smtpPassword}]}
+            - secret: {name: rel-hush, items: [{key: webhook-alerts, path: webhook-alerts}]}
+            - secret: {name: hush-valkey, items: [{key: password, path: databasePassword}]}
+  - it: rolls the pods when a chart-managed credential changes
+    template: deployment.yaml
+    set:
+      secrets.smtpPassword.value: another-password
+    asserts:
+      - notEqual:
+          path: 'spec.template.metadata.annotations["checksum/secret"]'
+          value: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  - it: puts no credential into the environment
+    template: deployment.yaml
+    asserts:
+      - notMatchRegex: {path: 'spec.template.spec.containers[0].env[0].name', pattern: "SECRET|PASSWORD|KEY"}
+      - lengthEqual: {path: 'spec.template.spec.containers[0].env', count: 2}

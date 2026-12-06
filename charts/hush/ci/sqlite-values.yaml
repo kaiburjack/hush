@@ -1,0 +1,5 @@
+# scripts/chart-smoke.sh (CI's kind install) and scripts/chart-lint.sh: the default mode,
+# SQLite and the disk file store on a PVC, one pod.
+config:
+  public_url: http://localhost:1337
+  log_level: debug

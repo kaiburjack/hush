@@ -1,0 +1,72 @@
+suite: several pods with external Redis and S3
+templates:
+  - deployment.yaml
+  - configmap.yaml
+  - pvc.yaml
+  - pdb.yaml
+  - hpa.yaml
+values:
+  - values/external.yaml
+release:
+  name: rel
+tests:
+  - it: rolls out without downtime and leaves replicas to the HPA
+    template: deployment.yaml
+    asserts:
+      - equal: {path: spec.strategy.type, value: RollingUpdate}
+      - equal: {path: spec.strategy.rollingUpdate.maxUnavailable, value: 0}
+      - notExists: {path: spec.replicas}
+  - it: needs no volume
+    asserts:
+      - hasDocuments: {count: 0}
+        template: pvc.yaml
+      - notContains: {path: spec.template.spec.volumes, content: {name: data}, any: true}
+        template: deployment.yaml
+  - it: mounts the credentials from the existing Secrets as files
+    template: deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: secrets
+            projected:
+              defaultMode: 0400
+              sources:
+                - secret: {name: hush-redis, items: [{key: password, path: databasePassword}]}
+                - secret: {name: hush-s3, items: [{key: secret-key, path: s3SecretKey}]}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: secrets, mountPath: /run/secrets/hush, readOnly: true}
+  - it: references them through the *_file keys
+    template: configmap.yaml
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "password_file: /run/secrets/hush/databasePassword"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "secret_key_file: /run/secrets/hush/s3SecretKey"}
+      - notMatchRegex: {path: 'data["hush.yaml"]', pattern: "path: /data"}
+  - it: spreads the pods (preferred anti-affinity, zone spread with the selector filled in)
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].podAffinityTerm.topologyKey
+          value: kubernetes.io/hostname
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].labelSelector.matchLabels
+          value: {app.kubernetes.io/name: hush, app.kubernetes.io/instance: rel, app.kubernetes.io/component: server}
+  - it: creates the HPA and PDB
+    asserts:
+      - equal: {path: spec.maxReplicas, value: 6}
+        template: hpa.yaml
+      - equal: {path: spec.minAvailable, value: 1}
+        template: pdb.yaml
+      - equal: {path: spec.unhealthyPodEvictionPolicy, value: AlwaysAllow}
+        template: pdb.yaml
+  - it: creates a PDB for a fixed replica count too
+    set:
+      autoscaling.enabled: false
+    asserts:
+      - hasDocuments: {count: 1}
+        template: pdb.yaml
+      - hasDocuments: {count: 0}
+        template: hpa.yaml
+      - equal: {path: spec.replicas, value: 3}
+        template: deployment.yaml

@@ -1,0 +1,62 @@
+name: Dependabot auto-merge
+
+# Approves Dependabot's patch and minor updates and enables auto-merge
+# (squash): GitHub merges them once the required checks (ci-ok, lint-ok,
+# pr-title, ...) pass. Majors wait for a human. Repository settings this
+# needs: docs/REPOSITORY_SETUP.md, sections 3a and 6.
+#
+# Runs on pull_request, not pull_request_target: for Dependabot's PRs
+# GitHub grants the permissions below; for anyone else's the job is skipped.
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  auto-merge:
+    name: Approve and auto-merge
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # enable auto-merge
+      pull-requests: write # approve the PR
+    steps:
+      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        id: metadata
+      - name: Approve (patch and minor updates)
+        id: approve
+        if: steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr review --approve "$PR_URL"
+      # Optional GitHub App (the release workflow's, docs/REPOSITORY_SETUP.md
+      # section 6): a merge that auto-merge performs for GITHUB_TOKEN does
+      # not trigger the push workflows on main (CI, Lint, Release), one for
+      # the App does. Dependabot-triggered runs only see Dependabot secrets,
+      # so CI_APP_PRIVATE_KEY must be one too. Without the App: GITHUB_TOKEN.
+      - name: GitHub App token (optional)
+        id: app-token
+        if: steps.approve.outcome == 'success' && vars.CI_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write # merge PRs that change .github/workflows/
+      - name: Enable auto-merge (squash)
+        if: steps.approve.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"

@@ -1,0 +1,351 @@
+# Default values for the Hush chart. The chart README (generated from the
+# "# --" comments below with helm-docs) explains the storage modes.
+
+# -- Number of Hush pods. More than one (or `autoscaling.enabled`) needs
+# Redis/Valkey for records (`valkey.enabled`, or `config.database.driver: redis`)
+# and S3 for files (`config.files.driver: s3`, or `config.files.enabled: false`);
+# the chart refuses SQLite or the disk file store with several pods.
+replicaCount: 1
+
+image:
+  # -- Image repository
+  repository: ghcr.io/hbtgmbh/hush
+  # -- Image tag (default: the chart's appVersion)
+  tag: ""
+  # -- Image digest (`sha256:...`, the one `cosign verify` reported). When set,
+  # the image is pulled as `repository:tag@digest`.
+  digest: ""
+  # -- Image pull policy
+  pullPolicy: IfNotPresent
+
+# -- Image pull secrets (names) for private registries
+imagePullSecrets: []
+# -- Override the chart name used in resource names
+nameOverride: ""
+# -- Override the full resource name prefix
+fullnameOverride: ""
+
+# -- Hush's `hush.yaml`, rendered into a ConfigMap: any key documented in
+# `examples/production.yaml`, without secrets. The chart sets `addr` (from
+# `containerPort`), defaults `database` to SQLite at `/data/hush.db` and
+# `files` to the disk store at `/data/files` (both on the PVC), wires the
+# `*_file` keys of every credential under `secrets`, and refuses secret values
+# here (`database.password`, `files.s3.secret_key`, `auth.client_secret`,
+# `auth.session_key`, `smtp.password`, `auth.api_tokens`, `webhooks[].secret`).
+# Behind an ingress controller, set `trusted_proxies` (and `client_ip.header` if
+# it is not X-Forwarded-For) or `proxy_protocol`; see the chart README.
+# Hush's process sandbox (Landlock and a seccomp exec filter, applied by Hush
+# itself after startup) is on unless `security.landlock` / `security.seccomp`
+# are set to false; see the chart README.
+# @default -- `{}` (SQLite and disk files on the PVC)
+config: {}
+
+# Credentials, each mounted as a file under /run/secrets/hush/ and referenced
+# through Hush's matching *_file key. Never environment variables, never the
+# ConfigMap. For each one, either name an `existingSecret` (and its `key`;
+# default: the credential's name) or give a `value`, which the chart stores in
+# a Secret of its own (handy for tests; with GitOps, prefer existingSecret).
+secrets:
+  # -- `database.password_file`: external Redis/Valkey password (not with `valkey.enabled`)
+  # @default -- `{"existingSecret": "", "key": "", "value": ""}`
+  databasePassword: {existingSecret: "", key: "", value: ""}
+  # -- `files.s3.secret_key_file`: S3 secret access key
+  # @default -- `{"existingSecret": "", "key": "", "value": ""}`
+  s3SecretKey: {existingSecret: "", key: "", value: ""}
+  # -- `auth.client_secret_file`: OIDC client secret
+  # @default -- `{"existingSecret": "", "key": "", "value": ""}`
+  oidcClientSecret: {existingSecret: "", key: "", value: ""}
+  # -- `auth.session_key_file`: session key (>= 32 characters). Required with
+  # `auth.enabled` and more than one pod, so sessions work on every pod.
+  # @default -- `{"existingSecret": "", "key": "", "value": ""}`
+  sessionKey: {existingSecret: "", key: "", value: ""}
+  # -- `smtp.password_file`: SMTP password
+  # @default -- `{"existingSecret": "", "key": "", "value": ""}`
+  smtpPassword: {existingSecret: "", key: "", value: ""}
+  # -- `auth.api_tokens_file`: API tokens, one per line
+  # @default -- `{"existingSecret": "", "key": "", "value": ""}`
+  apiTokens: {existingSecret: "", key: "", value: ""}
+  # -- `webhooks[].secret_file`, by webhook `name` (each name must exist in
+  # `config.webhooks`), e.g. `{alerts: {existingSecret: hush-webhooks, key: alerts}}`
+  webhooks: {}
+
+# -- Port Hush listens on (sets `config.addr`)
+containerPort: 1337
+
+service:
+  # -- Service type
+  type: ClusterIP
+  # -- Service port (HTTP)
+  port: 80
+  # -- Service annotations
+  annotations: {}
+
+ingress:
+  # -- Create an Ingress
+  enabled: false
+  # -- IngressClass name
+  className: ""
+  # -- Ingress annotations
+  annotations: {}
+  # -- Hosts and paths
+  # @default -- one host, `secrets.example.com`, path `/`
+  hosts:
+    - host: secrets.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  # -- TLS configuration (`[{secretName: ..., hosts: [...]}]`)
+  tls: []
+
+# Gateway API (gateway.networking.k8s.io/v1). The Gateway API CRDs must be
+# installed in the cluster.
+httpRoute:
+  # -- Create an HTTPRoute
+  enabled: false
+  # -- HTTPRoute annotations
+  annotations: {}
+  # -- Gateways to attach to (`[{name: ..., namespace: ..., sectionName: ...}]`); required when enabled
+  parentRefs: []
+  # -- Hostnames
+  hostnames: []
+  # -- Path matches routed to Hush
+  # @default -- `[{path: {type: PathPrefix, value: /}}]`
+  matches:
+    - path:
+        type: PathPrefix
+        value: /
+
+# Persistent volume for SQLite and the disk file store (/data). Only created
+# when one of them is used; with Redis/Valkey and S3, Hush needs no volume.
+persistence:
+  # -- Use a PersistentVolumeClaim. false: an emptyDir (data is lost with the pod; testing only)
+  enabled: true
+  # -- Use this existing PVC instead of creating one
+  existingClaim: ""
+  # -- StorageClass (empty: the cluster default)
+  storageClass: ""
+  # -- Access modes
+  accessModes: [ReadWriteOnce]
+  # -- Size. Hush refuses uploads when less than `files.min_free_bytes` (1 GiB) is free.
+  size: 10Gi
+  # -- PVC annotations
+  annotations: {}
+
+# -- Resources of the Hush container
+# @default -- requests 100m CPU / 128Mi, limits 1 CPU / 256Mi
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 256Mi
+
+# -- GOMEMLIMIT (Go's soft heap limit). Empty: 80% of `resources.limits.memory`
+# (unset without a memory limit). Any Go value, e.g. `200MiB`, or `off`.
+goMemLimit: ""
+
+# -- Must exceed Hush's `http.shutdown_timeout` (30s), or the graceful drain is
+# cut short by SIGKILL; the chart checks it.
+terminationGracePeriodSeconds: 40
+
+probes:
+  # -- Startup probe (`/healthz`): allows `startup_timeout` (60s) of dependency retries
+  # @default -- every 2s, up to 45 failures
+  startup:
+    httpGet: {path: /healthz, port: http}
+    periodSeconds: 2
+    timeoutSeconds: 3
+    failureThreshold: 45
+  # -- Liveness probe (`/healthz`); tolerant of short database blips
+  # @default -- every 10s, 6 failures
+  liveness:
+    httpGet: {path: /healthz, port: http}
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+  # -- Readiness probe (`/readyz`, 503 once shutdown begins); its period stays
+  # well below `http.shutdown_delay` (5s)
+  # @default -- every 2s
+  readiness:
+    httpGet: {path: /readyz, port: http}
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 2
+
+# -- Pod security context. Keep the RuntimeDefault seccomp profile: Hush's own
+# exec filter (config.security.seccomp) comes on top of it, not instead.
+# @default -- non-root UID/GID 65532, fsGroup 65532, RuntimeDefault seccomp
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- Container security context
+# @default -- read-only root filesystem, no privilege escalation, all capabilities dropped
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  privileged: false
+  capabilities:
+    drop: [ALL]
+  seccompProfile:
+    type: RuntimeDefault
+
+serviceAccount:
+  # -- Create a ServiceAccount (it gets no RBAC; Hush never talks to the API server)
+  create: true
+  # -- Name (default: the full name)
+  name: ""
+  # -- Annotations
+  annotations: {}
+
+# -- Extra environment variables (no secrets: use `secrets`)
+extraEnv: []
+# -- Extra volumes
+extraVolumes: []
+# -- Extra volume mounts for the Hush container (e.g. `tls.cert`/`tls.key` or theme assets)
+extraVolumeMounts: []
+# -- Pod annotations
+podAnnotations: {}
+# -- Pod labels
+podLabels: {}
+# -- Node selector
+nodeSelector: {}
+# -- Tolerations
+tolerations: []
+# -- Affinity. Empty with several pods: a preferred anti-affinity per node.
+affinity: {}
+# -- Topology spread constraints (the pod's selector labels are filled in when `labelSelector` is omitted)
+topologySpreadConstraints: []
+# -- PriorityClass name
+priorityClassName: ""
+
+# Horizontal pod autoscaling (needs Redis/Valkey and S3, like replicaCount > 1).
+autoscaling:
+  # -- Create a HorizontalPodAutoscaler
+  enabled: false
+  # -- Minimum replicas
+  minReplicas: 2
+  # -- Maximum replicas
+  maxReplicas: 5
+  # -- Target average CPU utilisation (% of requests)
+  targetCPUUtilizationPercentage: 75
+
+podDisruptionBudget:
+  # -- Create a PodDisruptionBudget (only with more than one pod)
+  enabled: true
+  # -- minAvailable (ignored when maxUnavailable is set)
+  minAvailable: 1
+  # -- maxUnavailable
+  maxUnavailable: ""
+  # -- unhealthyPodEvictionPolicy (`AlwaysAllow` or `IfHealthyBudget`)
+  unhealthyPodEvictionPolicy: AlwaysAllow
+
+# Prometheus Operator ServiceMonitor. Requires `config.metrics.enabled: true`;
+# with `config.metrics.addr` (e.g. ":9090") the separate metrics port is scraped.
+serviceMonitor:
+  # -- Create a ServiceMonitor
+  enabled: false
+  # -- Extra labels (e.g. the Prometheus selector's `release`)
+  labels: {}
+  # -- Scrape interval
+  interval: 30s
+  # -- Scrape timeout
+  scrapeTimeout: 10s
+
+# NetworkPolicy for the Hush pods. Ingress: the HTTP port from `ingressFrom`
+# (e.g. the ingress controller's namespace) and the chart's test pod; the
+# metrics port from `metricsFrom`. Egress: DNS, the bundled Valkey, and
+# `extraEgress`. Egress to external Redis, S3, the OIDC issuer, SMTP and
+# webhooks depends on the environment: add it to `extraEgress`.
+networkPolicy:
+  # -- Create NetworkPolicies (Hush, and Valkey when bundled)
+  enabled: false
+  # -- Peers allowed to reach the HTTP port (empty: any)
+  ingressFrom: []
+  # -- Peers allowed to reach the separate metrics port (empty: none)
+  metricsFrom: []
+  # -- DNS servers' peers (egress to UDP/TCP 53)
+  # @default -- kube-dns in kube-system
+  dnsTo:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  # -- Extra egress rules (NetworkPolicyEgressRule list)
+  extraEgress: []
+
+# Optional single-node Valkey for Hush's records (instead of SQLite), hardened
+# like examples/compose: ACL file with a hashed password, noeviction, AOF,
+# non-root, read-only root filesystem. Encrypted files still need S3
+# (`config.files.driver: s3`) for more than one Hush pod.
+valkey:
+  # -- Deploy the bundled Valkey
+  enabled: false
+  image:
+    # -- Valkey image (Chainguard, distroless)
+    repository: cgr.dev/chainguard/valkey
+    # -- Tag
+    tag: latest
+    # -- Digest (Chainguard's free tier only publishes `latest`; the digest pins it)
+    digest: sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d
+    # -- Pull policy
+    pullPolicy: IfNotPresent
+  auth:
+    # -- Existing Secret with the password Hush uses (`passwordKey`) and the
+    # matching ACL file (`aclKey`). Empty: the chart generates a password once
+    # (kept across upgrades via `lookup`).
+    existingSecret: ""
+    # -- Key of the password in existingSecret
+    passwordKey: password
+    # -- Key of the ACL file in existingSecret
+    aclKey: users.acl
+  # -- Valkey's `maxmemory` (empty: 75% of `valkey.resources.limits.memory`)
+  maxmemory: ""
+  # -- Close idle clients after this many seconds (must exceed Hush's
+  # `database.conn_max_idle_time`, which the chart sets to 4m)
+  timeout: 300
+  # -- Maximum clients
+  maxclients: 256
+  # -- Resources
+  # @default -- requests 50m CPU / 128Mi, limits 1 CPU / 256Mi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 256Mi
+  persistence:
+    # -- StorageClass (empty: the cluster default)
+    storageClass: ""
+    # -- Size of the AOF volume
+    size: 2Gi
+  # -- Node selector
+  nodeSelector: {}
+  # -- Tolerations
+  tolerations: []
+  # -- Affinity
+  affinity: {}
+  # -- PriorityClass name
+  priorityClassName: ""
+
+# `helm test` pod: GET /healthz and /api/config through the Service.
+test:
+  image:
+    # -- curl image for the test pod
+    repository: docker.io/curlimages/curl
+    # -- Tag
+    tag: 8.23.0
+    # -- Digest
+    digest: sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93

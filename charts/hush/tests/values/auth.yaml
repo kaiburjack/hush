@@ -1,0 +1,37 @@
+# OIDC sign-in, SMTP, webhooks and API tokens with two pods (Valkey + S3):
+# every credential is a file from a Secret.
+replicaCount: 2
+config:
+  public_url: https://secrets.example.com
+  auth:
+    enabled: true
+    issuer: https://login.example.com
+    client_id: hush
+    allowed_domains: [example.com]
+    require_for_create: true
+  smtp:
+    host: smtp.example.com
+    user: hush
+    from: hush@example.com
+  webhooks:
+    - name: alerts
+      url: https://hooks.example.com/hush
+  files:
+    driver: s3
+    s3:
+      endpoint: s3.example.com
+      bucket: hush
+      access_key: hush
+      use_ssl: true
+secrets:
+  s3SecretKey: {existingSecret: hush-credentials, key: s3-secret-key}
+  oidcClientSecret: {existingSecret: hush-credentials, key: oidc-client-secret}
+  sessionKey: {existingSecret: hush-credentials, key: session-key}
+  smtpPassword: {value: example-smtp-password}
+  apiTokens: {existingSecret: hush-api-tokens}
+  webhooks:
+    alerts: {value: example-webhook-secret-0123456789}
+valkey:
+  enabled: true
+  auth:
+    existingSecret: hush-valkey

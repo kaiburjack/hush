@@ -1,0 +1,94 @@
+# GoReleaser (https://goreleaser.com/customization/): the release binaries.
+# The Release workflow runs it on the tag release-please created; it uploads
+# into release-please's draft release, which the workflow publishes last.
+# Dry run: `make snapshot`, or in CI the release-snapshot job.
+#
+# Reproducible: no cgo, -trimpath, no VCS stamping, no build ID, netgo and
+# osusergo (as in the Dockerfile), and every timestamp is the commit's.
+version: 2
+project_name: hush
+
+before:
+  hooks:
+    # The embedded frontend must be a real `npm run build`, not `make web-stub`.
+    - >-
+      sh -c 'test -s web/dist/index.html && ! grep -q hush-web-stub web/dist/index.html
+      || { echo "web/dist has no frontend build: run make web" >&2; exit 1; }'
+    # The Helm chart package (release asset, listed in checksums.txt, pushed to
+    # GHCR by the workflow), with the pinned helm from tools/go.mod.
+    - go tool -modfile=tools/go.mod helm package charts/hush --destination dist-chart --version {{ .Version }} --app-version {{ .Version }}
+
+builds:
+  - &build
+    id: hush
+    main: ./cmd/hush
+    binary: hush
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath, -buildvcs=false]
+    tags: [netgo, osusergo]
+    ldflags: ["-s -w -buildid= -X main.version={{ .Version }}"]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+  - <<: *build
+    id: hush-cli
+    main: ./cmd/hush-cli
+    binary: hush-cli
+
+archives:
+  - &archive
+    id: hush
+    ids: [hush]
+    name_template: "hush_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    builds_info: &info
+      owner: root
+      group: root
+      mode: 0755
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: LICENSE
+        info: &docinfo
+          <<: *info
+          mode: 0644
+      - src: README.md
+        info: *docinfo
+  - <<: *archive
+    id: hush-cli
+    ids: [hush-cli]
+    name_template: "hush-cli_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+# An SPDX SBOM per binary (syft), uploaded next to the archives.
+sboms:
+  - artifacts: binary
+    documents: ["{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}.sbom.spdx.json"]
+    args: ["scan", "file:$artifact", "--source-name", "{{ .Binary }}", "--source-version", "{{ .Version }}", "--output", "spdx-json=$document", "--quiet"]
+
+checksum:
+  name_template: checksums.txt
+  extra_files:
+    - glob: "dist-chart/hush-{{ .Version }}.tgz"
+
+# Keyless (Sigstore) signature bundle of checksums.txt, which covers everything.
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--yes", "--bundle=${signature}", "${artifact}"]
+    output: true
+
+release:
+  # release-please creates the tag and a draft release (named like the tag)
+  # with the changelog: upload into it and keep its notes and draft state.
+  use_existing_draft: true
+  draft: true
+  mode: keep-existing
+  replace_existing_artifacts: true # a re-run of the job replaces its uploads
+  extra_files:
+    - glob: "dist-chart/hush-{{ .Version }}.tgz"
+
+changelog:
+  disable: true

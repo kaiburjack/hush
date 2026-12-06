@@ -1,0 +1,19 @@
+# E2E instance "branded": read-only reader on the shared database, custom theme,
+# files and requests disabled.
+addr: "127.0.0.1:18403"
+read_only: true
+database: { driver: sqlite, path: "${E2E_RUN_DIR}/shared.db" }
+files: { enabled: false, min_free_bytes: 0 }
+requests: { enabled: false }
+theme:
+  app_name: "Acme Vault"
+  logo_url: /branding/logo.svg
+  favicon_url: /branding/logo.svg
+  primary_color: "#c2410c"
+  accent_color: "#0f766e"
+  mode: dark
+  assets_dir: "${E2E_BRANDING_DIR}"
+  custom_css: custom.css
+  footer: "Questions? Ask #security"
+audit: { enabled: false }
+rate_limit: { enabled: false }

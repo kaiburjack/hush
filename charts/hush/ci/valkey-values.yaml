@@ -1,0 +1,10 @@
+# scripts/chart-smoke.sh (CI's kind install) and scripts/chart-lint.sh: records in the
+# bundled Valkey, files on the PVC, NetworkPolicies on (kind's kindnet
+# enforces them).
+config:
+  public_url: http://localhost:1337
+  log_level: debug
+valkey:
+  enabled: true
+networkPolicy:
+  enabled: true

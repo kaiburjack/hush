@@ -1,0 +1,168 @@
+{{- if .Values.valkey.enabled }}
+{{- $v := .Values.valkey }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "hush.valkeyName" . }}
+  labels:
+    {{- include "hush.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+spec:
+  # Single node: Hush's records need one consistent primary.
+  replicas: 1
+  serviceName: {{ include "hush.valkeyName" . }}-headless
+  selector:
+    matchLabels:
+      {{- include "hush.valkeySelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Valkey reads the ACL file at startup only: restart when its rules
+        # change (the password itself is stable, see hush.valkeyPassword).
+        checksum/acl-rules: {{ include "hush.valkeyAcl" (dict "root" . "password" "") | sha256sum }}
+      labels:
+        {{- include "hush.labels" . | nindent 8 }}
+        app.kubernetes.io/component: valkey
+    spec:
+      serviceAccountName: {{ include "hush.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with $v.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: {{ include "hush.imageRef" (dict "image" $v.image "default" "latest") }}
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          # noeviction + maxmemory: never drop Hush's records silently; refuse
+          # writes instead when full. AOF: survive restarts. Auth via the ACL
+          # file (hashed password, least-privilege user); no password in argv.
+          args:
+            - --port
+            - "6379"
+            - --aclfile
+            - /etc/valkey/users.acl
+            - --maxmemory
+            - {{ include "hush.valkeyMaxmemory" . | quote }}
+            - --maxmemory-policy
+            - noeviction
+            - --appendonly
+            - "yes"
+            - --dir
+            - /data
+            # Protected mode refuses all non-local clients while `default` has
+            # no password. Here `default` is password-less on purpose but may
+            # only PING (see the ACL file), the real user "hush" needs its
+            # password, and with networkPolicy.enabled only Hush's pods can
+            # reach this port.
+            - --protected-mode
+            - "no"
+            - --enable-debug-command
+            - "no"
+            - --enable-module-command
+            - "no"
+            # Close idle clients after valkey.timeout (300s). Hush's pool drops
+            # idle connections after database.conn_max_idle_time (4m): the
+            # client side must time out first.
+            - --timeout
+            - {{ $v.timeout | quote }}
+            - --maxclients
+            - {{ $v.maxclients | quote }}
+          ports:
+            - name: valkey
+              containerPort: 6379
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          # The default ACL user may only PING: no credentials needed here.
+          startupProbe:
+            exec:
+              command: [valkey-cli, ping]
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command: [valkey-cli, ping]
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command: [valkey-cli, ping]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- with $v.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: acl
+              mountPath: /etc/valkey
+              readOnly: true
+            # Scratch space; the root filesystem is read-only.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: acl
+          secret:
+            secretName: {{ $v.auth.existingSecret | default (include "hush.valkeyName" .) }}
+            defaultMode: 0440
+            items:
+              - key: {{ ternary $v.auth.aclKey "users.acl" (not (empty $v.auth.existingSecret)) }}
+                path: users.acl
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+      {{- with $v.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "hush.valkeySelectorLabels" . | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $v.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $v.persistence.size }}
+{{- end }}

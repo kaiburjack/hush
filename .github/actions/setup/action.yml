@@ -1,0 +1,64 @@
+name: Setup
+description: >-
+  Go (the Dockerfile's golang version, see the pins action) with a module and build cache, and/or Node (major
+  from .nvmrc) with `npm ci` in web/. Caches are restored always and saved
+  only when `save-cache` is 'true'.
+inputs:
+  go-cache:
+    description: >-
+      Go cache family ('' for no Go): jobs whose build flags differ (-race,
+      cross builds, ...) keep their own, so they don't evict each other's
+      build objects.
+    default: ""
+  web-stub:
+    description: "'true' to write a placeholder web/dist/index.html (make web-stub) so Go compiles without a frontend build"
+    default: "false"
+  node:
+    description: "'true' for Node and `npm ci --ignore-scripts` in web/"
+    default: "false"
+  save-cache:
+    description: "'true' to save the caches at the end of the job"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - if: inputs.go-cache != ''
+      uses: ./.github/actions/pins
+      id: pins
+    - if: inputs.go-cache != ''
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ steps.pins.outputs.go-version }}
+        cache: false # its single key would be raced for by every job; see below
+    - if: inputs.go-cache != ''
+      uses: ./.github/actions/cache
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        # A new entry per saving run keeps the build cache current; restored
+        # from the newest one, preferably with the same dependencies.
+        key: go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'tools/**/go.sum') }}-${{ github.run_id }}
+        restore-prefix: |
+          go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'tools/**/go.sum') }}-
+          go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-
+        save: ${{ inputs.save-cache }}
+    - if: inputs.web-stub == 'true'
+      shell: bash
+      run: make --no-print-directory web-stub
+    - if: inputs.node == 'true'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: .nvmrc
+        package-manager-cache: false # it would also save on pull requests; see below
+    - if: inputs.node == 'true'
+      uses: ./.github/actions/cache
+      with:
+        path: ~/.npm
+        key: npm-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+        restore-prefix: npm-${{ runner.os }}-
+        save: ${{ inputs.save-cache }}
+    - if: inputs.node == 'true'
+      shell: bash
+      working-directory: web
+      run: npm ci --ignore-scripts --no-audit --no-fund

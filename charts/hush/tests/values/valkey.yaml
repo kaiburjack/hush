@@ -1,0 +1,15 @@
+# Bundled Valkey with two Hush pods and S3 for files.
+replicaCount: 2
+config:
+  public_url: https://secrets.example.com
+  files:
+    driver: s3
+    s3:
+      endpoint: minio.storage.svc:9000
+      bucket: hush
+      access_key: hush
+      use_ssl: false
+secrets:
+  s3SecretKey: {value: example-secret-key-for-tests}
+valkey:
+  enabled: true

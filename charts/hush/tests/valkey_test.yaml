@@ -1,0 +1,109 @@
+suite: bundled Valkey
+templates:
+  - valkey-statefulset.yaml
+  - valkey-secret.yaml
+  - valkey-service.yaml
+  - valkey-networkpolicy.yaml
+  - configmap.yaml
+  - deployment.yaml
+values:
+  - values/valkey.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: runs one hardened, non-root Valkey with a PVC
+    template: valkey-statefulset.yaml
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - matchRegex: {path: 'spec.template.spec.containers[0].image', pattern: "^cgr.dev/chainguard/valkey:latest@sha256:[a-f0-9]{64}$"}
+      - equal: {path: spec.template.spec.automountServiceAccountToken, value: false}
+      - equal: {path: spec.template.spec.securityContext.runAsNonRoot, value: true}
+      - equal: {path: spec.template.spec.securityContext.seccompProfile.type, value: RuntimeDefault}
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.capabilities.drop', value: [ALL]}
+      - equal: {path: 'spec.volumeClaimTemplates[0].spec.resources.requests.storage', value: 2Gi}
+  - it: runs with the ACL file, noeviction, AOF, maxmemory from the limit and timeout 300
+    template: valkey-statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [--port, "6379", --aclfile, /etc/valkey/users.acl, --maxmemory, "201326592",
+                  --maxmemory-policy, noeviction, --appendonly, "yes", --dir, /data,
+                  --protected-mode, "no", --enable-debug-command, "no", --enable-module-command, "no",
+                  --timeout, "300", --maxclients, "256"]
+  - it: takes an explicit maxmemory
+    template: valkey-statefulset.yaml
+    set:
+      valkey.maxmemory: 100mb
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].args', content: 100mb}
+  - it: generates a password and an ACL with only its SHA-256
+    template: valkey-secret.yaml
+    asserts:
+      - hasDocuments: {count: 1}
+      - exists: {path: data.password}
+      - matchRegex:
+          path: data["users.acl"]
+          decodeBase64: true
+          pattern: "^user default on nopass resetkeys resetchannels -@all \\+ping\nuser hush on #[a-f0-9]{64} resetchannels ~hush:\\* -@all .* -@dangerous\n$"
+  - it: keeps the password of the live Secret on upgrades
+    template: valkey-secret.yaml
+    kubernetesProvider:
+      scheme:
+        "v1/Secret":
+          gvr: {version: v1, resource: secrets}
+          namespaced: true
+      objects:
+        - kind: Secret
+          apiVersion: v1
+          metadata: {name: rel-hush-valkey, namespace: ns}
+          data: {password: c2VjcmV0}
+    asserts:
+      - equal: {path: data.password, value: c2VjcmV0}
+      - matchRegex:
+          path: data["users.acl"]
+          decodeBase64: true
+          # sha256("secret")
+          pattern: "#2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b "
+  - it: uses an existing Secret for password and ACL
+    set:
+      valkey.auth.existingSecret: my-valkey
+    asserts:
+      - hasDocuments: {count: 0}
+        template: valkey-secret.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: acl
+            secret: {secretName: my-valkey, defaultMode: 0440, items: [{key: users.acl, path: users.acl}]}
+        template: valkey-statefulset.yaml
+      - contains:
+          path: spec.template.spec.volumes[?(@.name == "secrets")].projected.sources
+          content: {secret: {name: my-valkey, items: [{key: password, path: databasePassword}]}}
+        template: deployment.yaml
+  - it: points Hush at Valkey as ACL user hush with a 4m pool idle time
+    template: configmap.yaml
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "url: redis://rel-hush-valkey:6379/0"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "username: hush"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "conn_max_idle_time: 4m"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "password_file: /run/secrets/hush/databasePassword"}
+  - it: mounts the generated password into Hush
+    template: deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes[?(@.name == "secrets")].projected.sources
+          content: {secret: {name: rel-hush-valkey, items: [{key: password, path: databasePassword}]}}
+  - it: exposes 6379 and a headless Service
+    template: valkey-service.yaml
+    asserts:
+      - hasDocuments: {count: 2}
+      - equal: {path: 'spec.ports[0].port', value: 6379}
+        documentIndex: 0
+      - equal: {path: spec.clusterIP, value: None}
+        documentIndex: 1
+  - it: has no NetworkPolicy unless enabled
+    template: valkey-networkpolicy.yaml
+    asserts:
+      - hasDocuments: {count: 0}

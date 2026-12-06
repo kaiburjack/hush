@@ -1,0 +1,28 @@
+# Several pods: external Redis and S3, credentials from existing Secrets, HPA.
+replicaCount: 3
+config:
+  public_url: https://secrets.example.com
+  database:
+    driver: redis
+    url: rediss://redis.example.internal:6380/0
+    username: hush
+  files:
+    driver: s3
+    s3:
+      endpoint: s3.eu-central-1.amazonaws.com
+      region: eu-central-1
+      bucket: hush-files
+      access_key: AKIAEXAMPLE
+      use_ssl: true
+  trusted_proxies: ["10.0.0.0/8"]
+secrets:
+  databasePassword: {existingSecret: hush-redis, key: password}
+  s3SecretKey: {existingSecret: hush-s3, key: secret-key}
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway

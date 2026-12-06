@@ -1,0 +1,106 @@
+suite: configurations the chart refuses
+templates:
+  - configmap.yaml
+  - httproute.yaml
+  - valkey-statefulset.yaml
+tests:
+  - it: refuses several pods on SQLite
+    template: configmap.yaml
+    set:
+      replicaCount: 2
+    asserts:
+      - failedTemplate: {errorPattern: "need Redis/Valkey for records"}
+  - it: refuses autoscaling with the disk file store
+    template: configmap.yaml
+    set:
+      autoscaling.enabled: true
+      valkey.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "need S3 for files"}
+  - it: accepts several pods with Valkey and files disabled
+    template: configmap.yaml
+    set:
+      replicaCount: 2
+      valkey.enabled: true
+      config.files.enabled: false
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses auth with several pods but no fixed session key
+    template: configmap.yaml
+    set:
+      replicaCount: 2
+      valkey.enabled: true
+      config.files.enabled: false
+      config.auth.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "needs a fixed session key"}
+  - it: refuses secrets in config
+    template: configmap.yaml
+    set:
+      config.files.s3.secret_key: plain
+    asserts:
+      - failedTemplate: {errorPattern: "config.files.s3.secret_key is a secret: set secrets.s3SecretKey"}
+  - it: refuses webhook secrets in config
+    template: configmap.yaml
+    set:
+      config.webhooks: [{name: a, url: "https://x", secret: plain}]
+    asserts:
+      - failedTemplate: {errorPattern: "webhooks\\[0\\].secret is a secret"}
+  - it: refuses a secrets.webhooks entry without its webhook
+    template: configmap.yaml
+    set:
+      secrets.webhooks.missing.value: x
+    asserts:
+      - failedTemplate: {errorPattern: "no webhook with that name"}
+  - it: refuses a *_file key and the same credential under secrets
+    template: configmap.yaml
+    set:
+      config.smtp.password_file: /x
+      secrets.smtpPassword.value: y
+    asserts:
+      - failedTemplate: {errorPattern: "config.smtp.password_file and secrets.smtpPassword are both set"}
+  - it: refuses a grace period that does not exceed the shutdown budget
+    template: configmap.yaml
+    set:
+      config.http.shutdown_timeout: 1m
+    asserts:
+      - failedTemplate: {errorPattern: "must exceed config.http.shutdown_timeout \\(60s\\)"}
+  - it: refuses a ServiceMonitor without metrics
+    template: configmap.yaml
+    set:
+      serviceMonitor.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "needs config.metrics.enabled"}
+  - it: refuses an HTTPRoute without parentRefs
+    template: httproute.yaml
+    set:
+      httpRoute.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "needs httpRoute.parentRefs"}
+  - it: refuses the bundled Valkey with an own database password
+    template: configmap.yaml
+    set:
+      valkey.enabled: true
+      secrets.databasePassword.value: x
+    asserts:
+      - failedTemplate: {errorPattern: "unset secrets.databasePassword"}
+  - it: refuses a pool idle time at or above Valkey's timeout
+    template: configmap.yaml
+    set:
+      valkey.enabled: true
+      config.database.conn_max_idle_time: 5m
+    asserts:
+      - failedTemplate: {errorPattern: "must be shorter than valkey.timeout"}
+  - it: refuses Valkey without a memory bound
+    template: valkey-statefulset.yaml
+    set:
+      valkey.enabled: true
+      valkey.resources: null
+    asserts:
+      - failedTemplate: {errorPattern: "valkey needs valkey.maxmemory"}
+  - it: refuses config.addr (the schema does)
+    template: configmap.yaml
+    set:
+      config.addr: ":8080"
+    asserts:
+      - failedTemplate: {errorPattern: "additional properties 'addr' not allowed"}

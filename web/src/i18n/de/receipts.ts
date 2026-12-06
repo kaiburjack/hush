@@ -1,0 +1,65 @@
+import type { receipts as En } from "../en/receipts";
+import type { Translation } from "../types";
+
+export const receipts = {
+  "receipt.accessOidc": "angemeldet",
+  "receipt.accessEmailCode": "per E-Mail-Code bestätigt",
+  "receipt.endBurned": "Nach dem Öffnen gelöscht",
+  "receipt.endExpired": "Ungeöffnet abgelaufen",
+  "receipt.endRevoked": "Von Ihnen gelöscht",
+  "receipt.created": "Erstellt",
+  "receipt.opened": { one: "Geöffnet", other: "{count}-mal geöffnet" },
+  "receipt.notOpened": "Noch nicht geöffnet",
+  "receipt.lastOpened": "Zuletzt geöffnet {when}",
+  "receipt.by": "Von {email}",
+  "receipt.byWith": "Von {email} ({method})",
+  "receipt.willExpire": "Läuft ab",
+  "receipt.expiresAt": "{date} ({relative})",
+  "receipt.incompleteTitle": "Tracking-Link unvollständig",
+  "receipt.incompleteBody":
+    "In dieser Adresse fehlt der Teil nach „#“. Öffnen Sie den vollständigen Tracking-Link, den Sie beim Erstellen des Geheimnisses erhalten haben.",
+  "receipt.title": "Status des Geheimnisses",
+  "receipt.lede": "Nur wer diesen Tracking-Link hat, kann diese Seite sehen.",
+  "receipt.goneTitle": "Zu diesem Link gibt es keinen Eintrag",
+  "receipt.goneBody":
+    "Tracking-Einträge werden nach dem Ablauf eines Geheimnisses noch eine Weile aufbewahrt und dann gelöscht. Dieser ist nicht mehr vorhanden, oder der Link ist falsch.",
+  "receipt.loading": "Status wird geladen",
+  "receipt.kindFile": "Datei",
+  "receipt.kindSecret": "Geheimnis",
+  "receipt.refresh": "Aktualisieren",
+  "receipt.confirmGroup": "Löschen bestätigen",
+  "receipt.confirmText": "Jetzt löschen? Der Link funktioniert dann sofort nicht mehr.",
+  "receipt.delete": "Geheimnis löschen",
+  "receipt.deleting": "Wird gelöscht…",
+  "receipt.keepIt": "Behalten",
+  "receipt.deleteNow": "Geheimnis jetzt löschen",
+  "receipt.shareAnother": "Weiteres Geheimnis teilen",
+
+  "receipts.title": "Lesebestätigungen in diesem Browser",
+  "receipts.lede":
+    "Tracking-Links für Geheimnisse, die Sie in diesem Browser geteilt haben. Sie werden nur hier gespeichert; alle, die dieses Browserprofil nutzen, können sie sehen.",
+  "receipts.disabled": "Lesebestätigungen sind auf diesem Server ausgeschaltet.",
+  "receipts.heading": "Geteilte Geheimnisse",
+  "receipts.clearFinished": "Abgeschlossene entfernen",
+  "receipts.cleared": {
+    one: "{count} abgeschlossene Lesebestätigung entfernt.",
+    other: "{count} abgeschlossene Lesebestätigungen entfernt.",
+  },
+  "receipts.empty": "Geheimnisse, die Sie mit Lesebestätigung teilen, erscheinen hier.",
+  "receipts.share": "Geheimnis teilen",
+  "receipts.rowFile": "Datei geteilt {when}",
+  "receipts.rowText": "Text geteilt {when}",
+  "receipts.oneView": "Einmal abrufbar",
+  "receipts.multiView": "Mehrfach abrufbar",
+  "receipts.expires": ", läuft ab {when}",
+  "receipts.openTracking": "Tracking-Seite öffnen",
+  "receipts.forget": "Vergessen",
+  "receipts.forgetConfirm": "Lesebestätigung vergessen",
+  "receipts.statusFailed": "Einige Status konnten nicht abgefragt werden.",
+  "receipts.checkAgain": "Erneut prüfen",
+
+  "openPage.title": "Jemand hat ein Geheimnis mit Ihnen geteilt",
+  "openPage.lede": "Es wird hier in Ihrem Browser entschlüsselt. Geöffnet wird erst, wenn Sie es anzeigen lassen.",
+  "openPage.badKey":
+    "Der Schlüssel am Ende dieses Links scheint unvollständig zu sein. Fügen Sie unten den vollständigen Schlüssel ein oder bitten Sie den Absender, Ihnen den Link noch einmal zu schicken.",
+} as const satisfies Translation<typeof En>;

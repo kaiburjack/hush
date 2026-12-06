@@ -1,0 +1,10 @@
+# Gateway API HTTPRoute.
+config:
+  public_url: https://secrets.example.com
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: public
+      namespace: gateway-system
+      sectionName: https
+  hostnames: [secrets.example.com]

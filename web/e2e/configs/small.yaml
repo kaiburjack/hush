@@ -1,0 +1,14 @@
+# E2E instance "small": tight size and expiry limits without rate limiting, so
+# limit checks never race with the rate-limit tests on "limited".
+addr: "127.0.0.1:18405"
+database: { driver: memory }
+files: { enabled: true, min_free_bytes: 0, driver: disk, dir: "${E2E_RUN_DIR}/small-files" }
+limits:
+  max_secret_bytes: 4096
+  max_file_bytes: 1048576
+  expiries: [1h, 1d]
+  default_expiry: 1h
+  max_expiry: 1d
+  allow_custom_expiry: false
+audit: { enabled: false }
+rate_limit: { enabled: false }

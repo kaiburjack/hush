@@ -1,0 +1,105 @@
+import { defineConfig, devices } from "@playwright/test";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+/**
+ * End-to-end suite: drives the real UI in Google Chrome against real `hush`
+ * server processes (one per configuration under e2e/configs/).
+ *
+ *   npm run test:e2e        # builds frontend + server, then runs everything
+ *   npx playwright test     # reuse an existing ../bin/hush build
+ *   npm run test:perf       # Core Web Vitals + Lighthouse only
+ */
+
+const bin = resolve(import.meta.dirname, "../bin/hush");
+const sink = resolve(import.meta.dirname, "../bin/hush-smtp-sink");
+for (const b of [bin, sink]) {
+  if (!existsSync(b)) {
+    throw new Error(`Binary not found at ${b}. Run \`npm run test:e2e\` (or \`make build\`) first.`);
+  }
+}
+
+// One scratch directory per run, shared with the servers and test workers via env.
+process.env.E2E_RUN_DIR ??= mkdtempSync(join(tmpdir(), "hush-e2e-"));
+process.env.E2E_WEBHOOK_SECRET ??= "e2e-webhook-secret-0123456789";
+process.env.E2E_BRANDING_DIR ??= resolve(import.meta.dirname, "e2e/branding");
+
+const server = (name: string, port: number) => ({
+  command: `"${bin}" -config e2e/configs/${name}.yaml`,
+  url: `http://127.0.0.1:${port}/healthz`,
+  reuseExistingServer: false,
+  stdout: "ignore" as const,
+  stderr: "pipe" as const,
+  timeout: 20_000,
+});
+
+/** Main flows that also run on phones and tablets (DESIGN: mobile is a core path). */
+const MOBILE_SPECS = /(mobile|layout-shift|network|prefetch|i18n|recovery)\.spec\.ts$/;
+const touch = { isMobile: true, hasTouch: true, deviceScaleFactor: 2, userAgent: devices["Pixel 7"].userAgent };
+
+export default defineConfig({
+  testDir: "e2e",
+  fullyParallel: true,
+  // One worker per core: the tests mostly wait on browsers and servers, so this beats the
+  // default (half the cores) — locally 8 → 16 workers took the suite from ~153s to ~116s,
+  // flake-free over repeated runs. CI keeps Playwright's default.
+  workers: process.env.CI ? undefined : "100%",
+  forbidOnly: !!process.env.CI,
+  retries: process.env.CI ? 1 : 0,
+  reporter: process.env.CI ? "github" : "list",
+  timeout: 45_000,
+  expect: { timeout: 10_000 },
+  use: {
+    channel: "chrome", // the locally installed Google Chrome; no browser download needed
+    // English UI regardless of the machine's locale; German flows set locale "de-DE" themselves.
+    locale: "en-US",
+    headless: true,
+    acceptDownloads: true,
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
+  },
+  projects: [
+    // "teardown" (not "dependencies") so that --repeat-each still repeats the functional suite.
+    { name: "functional", testIgnore: [/perf\.spec\.ts$/, /mobile\.spec\.ts$/], teardown: "perf" },
+    {
+      name: "phone-320",
+      testMatch: MOBILE_SPECS,
+      use: { channel: "chrome", viewport: { width: 320, height: 640 }, ...touch },
+    },
+    {
+      name: "phone-390",
+      testMatch: MOBILE_SPECS,
+      use: { channel: "chrome", viewport: { width: 390, height: 844 }, ...touch },
+    },
+    {
+      name: "tablet-768",
+      testMatch: MOBILE_SPECS,
+      use: { channel: "chrome", viewport: { width: 768, height: 1024 }, ...touch },
+    },
+    // Timing-sensitive: runs after the functional suite, one test at a time, so other tests
+    // don't compete for CPU. `npm run test:perf` runs it on its own.
+    { name: "perf", testMatch: /perf\.spec\.ts$/, fullyParallel: false, timeout: 180_000 },
+  ],
+  webServer: [
+    {
+      command: "node e2e/webhook-receiver.mjs",
+      url: "http://127.0.0.1:18409/health",
+      reuseExistingServer: false,
+    },
+    server("sso", 18401),
+    server("open", 18402),
+    server("branded", 18403),
+    server("limited", 18404),
+    server("small", 18405),
+    {
+      // Catches every mail the "parity" instance sends (codes, notifications).
+      command: `"${sink}" -addr 127.0.0.1:18425 -out "${process.env.E2E_RUN_DIR}/mails.ndjson" -tls none`,
+      port: 18425,
+      reuseExistingServer: false,
+      timeout: 10_000,
+    },
+    server("parity", 18406),
+    server("strict", 18407),
+  ],
+});

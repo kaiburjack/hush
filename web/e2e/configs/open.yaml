@@ -1,0 +1,7 @@
+# E2E instance "open": anonymous creation (no accounts). Shares its database and
+# file directory with the read-only "branded" instance (split read/write deployment).
+addr: "127.0.0.1:18402"
+database: { driver: sqlite, path: "${E2E_RUN_DIR}/shared.db" }
+files: { enabled: true, min_free_bytes: 0, driver: disk, dir: "${E2E_RUN_DIR}/shared-files" }
+audit: { enabled: true, output: "${E2E_RUN_DIR}/open-audit.ndjson" }
+rate_limit: { enabled: false }

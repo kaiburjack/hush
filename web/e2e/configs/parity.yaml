@@ -1,0 +1,24 @@
+# E2E instance "parity": restricted recipients with emailed codes, notifications via the
+# hush-smtp-sink (port 18425), API tokens, logout through the mock IdP's end_session,
+# a separate links_url origin, legal links in the footer.
+addr: "127.0.0.1:18406"
+public_url: "http://localhost:18406"   # browse via this origin so login cookies match
+links_url: "http://127.0.0.1:18406"    # share links use a different origin (split deployment)
+database: { driver: sqlite, path: "${E2E_RUN_DIR}/parity.db" }
+files: { enabled: true, min_free_bytes: 0, driver: disk, dir: "${E2E_RUN_DIR}/parity-files" }
+auth:
+  enabled: true
+  mock: true
+  require_for_create: true
+  allowed_domains: [example.com]
+  session_key: "e2e-session-key-0123456789abcdef0123"
+  logout_redirect: true
+  api_tokens: ["e2e:e2e-api-token-0123456789"]
+restricted_recipients: { enabled: true, email_codes: true }
+smtp: { host: 127.0.0.1, port: 18425, tls: none, from: "hush-e2e@example.com" }
+requests: { enabled: true, max_note_length: 200 }
+ui:
+  privacy_notice_url: "https://privacy.example.com/notice"
+  imprint_url: "https://imprint.example.com/"
+audit: { enabled: true, output: "${E2E_RUN_DIR}/parity-audit.ndjson" }
+rate_limit: { enabled: false }

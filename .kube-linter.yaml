@@ -1,0 +1,36 @@
+# kube-linter (https://docs.kubelinter.io/) for the Helm chart: it lints the
+# RENDERED output of every values variant (scripts/chart-lint.sh), on top of
+# kubeconform's schema validation. All default checks stay on; the security
+# checks below are added. No check is excluded globally. The only per-object
+# exemption: the `helm test` pod (templates/tests/test-connection.yaml) skips
+# no-liveness-probe and no-readiness-probe through ignore-check annotations,
+# because a pod that runs two requests and exits has nothing to probe.
+checks:
+  include:
+    # RBAC: the chart creates none, and must never start to.
+    - access-to-create-pods
+    - access-to-secrets
+    - cluster-admin-role-binding
+    - wildcard-in-rules
+    # Pods and containers.
+    - default-service-account
+    - env-value-from # no secretKeyRef/configMapKeyRef in env: secrets are files
+    - read-secret-from-env-var
+    - privileged-ports
+    - unsafe-proc-mount
+    - writable-host-mount
+    - scc-deny-privileged-container
+    - no-liveness-probe
+    - no-readiness-probe
+    - exposed-services # no NodePort/LoadBalancer by default
+    # References inside the chart must resolve.
+    - dangling-horizontalpodautoscaler
+    - dangling-ingress
+    - dangling-networkpolicy
+    - dangling-networkpolicypeer-podselector
+    - dangling-servicemonitor
+  # Not enabled, on purpose:
+  # - non-isolated-pod: the NetworkPolicy is opt-in (networkPolicy.enabled)
+  #   because the egress Hush needs (OIDC issuer, SMTP, webhooks, external
+  #   Redis/S3) differs per environment; the networkpolicy and bundled-Valkey
+  #   variants are linted with it on (see scripts/chart-lint.sh).

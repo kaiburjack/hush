@@ -1,0 +1,12 @@
+# E2E instance "limited": tight rate limit and a 1 MiB file limit, in-memory DB.
+addr: "127.0.0.1:18404"
+database: { driver: memory }
+files: { enabled: true, min_free_bytes: 0, driver: disk, dir: "${E2E_RUN_DIR}/limited-files" }
+limits:
+  max_file_bytes: 1048576
+  expiries: [1h]
+  default_expiry: 1h
+  max_expiry: 1d
+  allow_custom_expiry: false
+audit: { enabled: false }
+rate_limit: { enabled: true, per_minute: 1, burst: 3 }

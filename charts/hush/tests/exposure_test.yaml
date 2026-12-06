@@ -1,0 +1,101 @@
+suite: Ingress, Gateway API, NetworkPolicy and ServiceMonitor
+templates:
+  - ingress.yaml
+  - httproute.yaml
+  - networkpolicy.yaml
+  - valkey-networkpolicy.yaml
+  - servicemonitor.yaml
+  - service.yaml
+  - deployment.yaml
+release:
+  name: rel
+tests:
+  - it: renders no Ingress, HTTPRoute, NetworkPolicy or ServiceMonitor by default
+    asserts:
+      - hasDocuments: {count: 0}
+        template: ingress.yaml
+      - hasDocuments: {count: 0}
+        template: httproute.yaml
+      - hasDocuments: {count: 0}
+        template: networkpolicy.yaml
+      - hasDocuments: {count: 0}
+        template: servicemonitor.yaml
+  - it: renders the Ingress with class, TLS and annotations
+    template: ingress.yaml
+    values: [values/ingress.yaml]
+    asserts:
+      - equal: {path: spec.ingressClassName, value: nginx}
+      - equal: {path: 'spec.tls[0].secretName', value: secrets-example-com-tls}
+      - equal: {path: 'metadata.annotations["nginx.ingress.kubernetes.io/proxy-body-size"]', value: 110m}
+      - equal:
+          path: spec.rules[0]
+          value:
+            host: secrets.example.com
+            http:
+              paths:
+                - path: /
+                  pathType: Prefix
+                  backend: {service: {name: rel-hush, port: {name: http}}}
+  - it: renders the HTTPRoute
+    template: httproute.yaml
+    values: [values/gateway.yaml]
+    asserts:
+      - isKind: {of: HTTPRoute}
+      - isAPIVersion: {of: gateway.networking.k8s.io/v1}
+      - equal: {path: 'spec.parentRefs[0]', value: {name: public, namespace: gateway-system, sectionName: https}}
+      - equal: {path: spec.hostnames, value: [secrets.example.com]}
+      - equal: {path: 'spec.rules[0].backendRefs[0]', value: {name: rel-hush, port: 80}}
+  - it: isolates Hush and Valkey
+    values: [values/networkpolicy.yaml]
+    asserts:
+      - equal: {path: spec.policyTypes, value: [Ingress, Egress]}
+        template: networkpolicy.yaml
+      - contains:
+          path: spec.ingress[0].from
+          content: {podSelector: {matchLabels: {app.kubernetes.io/instance: rel, app.kubernetes.io/component: test}}}
+        template: networkpolicy.yaml
+      - equal:
+          path: spec.ingress[1]
+          value:
+            ports: [{port: metrics, protocol: TCP}]
+            from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+        template: networkpolicy.yaml
+      - contains:
+          path: spec.egress
+          content:
+            to: [{podSelector: {matchLabels: {app.kubernetes.io/name: hush, app.kubernetes.io/instance: rel, app.kubernetes.io/component: valkey}}}]
+            ports: [{port: 6379, protocol: TCP}]
+        template: networkpolicy.yaml
+      - equal: {path: 'spec.egress[2].ports', value: [{port: 443, protocol: TCP}]}
+        template: networkpolicy.yaml
+      - equal: {path: spec.egress, value: []}
+        template: valkey-networkpolicy.yaml
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels
+          value: {app.kubernetes.io/name: hush, app.kubernetes.io/instance: rel, app.kubernetes.io/component: server}
+        template: valkey-networkpolicy.yaml
+  - it: allows HTTP from any peer when ingressFrom is empty
+    template: networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+    asserts:
+      - notExists: {path: 'spec.ingress[0].from'}
+      - lengthEqual: {path: spec.egress, count: 1}
+  - it: scrapes the separate metrics port
+    values: [values/networkpolicy.yaml]
+    asserts:
+      - equal: {path: 'spec.endpoints[0].port', value: metrics}
+        template: servicemonitor.yaml
+      - equal: {path: metadata.labels.release, value: kube-prometheus-stack}
+        template: servicemonitor.yaml
+      - contains: {path: spec.ports, content: {name: metrics, port: 9090, targetPort: metrics, protocol: TCP}}
+        template: service.yaml
+      - contains: {path: 'spec.template.spec.containers[0].ports', content: {name: metrics, containerPort: 9090, protocol: TCP}}
+        template: deployment.yaml
+  - it: scrapes the main port when metrics share it
+    template: servicemonitor.yaml
+    set:
+      config.metrics.enabled: true
+      serviceMonitor.enabled: true
+    asserts:
+      - equal: {path: 'spec.endpoints[0].port', value: http}

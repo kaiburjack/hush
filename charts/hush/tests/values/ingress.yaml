@@ -1,0 +1,17 @@
+# Ingress with TLS behind ingress-nginx.
+config:
+  public_url: https://secrets.example.com
+  trusted_proxies: ["10.244.0.0/16"]
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 110m
+  hosts:
+    - host: secrets.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: secrets-example-com-tls
+      hosts: [secrets.example.com]

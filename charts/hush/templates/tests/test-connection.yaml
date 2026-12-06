@@ -1,0 +1,64 @@
+# `helm test`: the Service answers /healthz with "ok" and /api/config with
+# Hush's public configuration.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "hush.fullname" . }}-test
+  labels:
+    {{- include "hush.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    # A run-to-completion check (restartPolicy Never) has nothing to probe.
+    ignore-check.kube-linter.io/no-liveness-probe: "helm test pod: runs two requests and exits"
+    ignore-check.kube-linter.io/no-readiness-probe: "helm test pod: never receives traffic"
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    runAsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: test
+      image: {{ include "hush.imageRef" (dict "image" .Values.test.image "default" "latest") }}
+      imagePullPolicy: IfNotPresent
+      env:
+        - name: BASE
+          value: http://{{ include "hush.fullname" . }}:{{ .Values.service.port }}
+      command: [/bin/sh, -ec]
+      args:
+        - |
+          health=$(curl -fsS --retry 10 --retry-delay 3 --retry-all-errors --max-time 10 "$BASE/healthz")
+          echo "/healthz: $health"
+          [ "$health" = ok ]
+          curl -fsS --max-time 10 "$BASE/api/config" > /tmp/config.json
+          grep -q '"limits":{' /tmp/config.json
+          echo "/api/config: ok"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        privileged: false
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir:
+        sizeLimit: 1Mi

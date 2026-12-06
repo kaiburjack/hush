@@ -1,0 +1,251 @@
+# Production example. ${VARS} are expanded from the environment at startup
+# (startup fails if one is unset). Every key is optional except where noted.
+
+addr: ":1337"
+public_url: https://secrets.example.com     # required with auth: used for the OIDC redirect URI
+# Proxies whose client-address / scheme headers are believed (IPs or CIDRs):
+# exactly the hops in front of Hush. Requests from anywhere else are keyed on
+# their own address, so a client can't spoof its IP for rate limiting, quotas
+# or the audit log.
+trusted_proxies: ["10.0.0.0/8"]
+# client_ip:
+#   header: X-Forwarded-For                 # default; list headers (X-Forwarded-For, Forwarded) are
+#                                           # walked right to left. Others (X-Real-IP, CF-Connecting-IP,
+#                                           # True-Client-IP, ...) are single-value: the proxy must
+#                                           # overwrite them. Env: HUSH_CLIENT_IP_HEADER
+#   proto_header: X-Forwarded-Proto         # default (Forwarded's proto= with header: Forwarded)
+# PROXY protocol v1/v2 from L4 load balancers (HAProxy send-proxy-v2, AWS NLB,
+# nginx stream proxy_protocol, ...): the client address arrives in front of the
+# TCP stream (before TLS). Only peers in trusted may send it (from anyone else
+# it closes the connection). The port must only be reachable through the
+# balancer, or trusted must list exactly its addresses.
+# proxy_protocol:
+#   enabled: false                          # HUSH_PROXY_PROTOCOL_ENABLED
+#   trusted: ["10.0.1.0/24"]                # the balancers; required when enabled (IPv4 /8+, IPv6 /32+).
+#                                           # Env: HUSH_PROXY_PROTOCOL_TRUSTED (comma-separated)
+#   required: true                          # a trusted peer without a header is closed; false for
+#                                           # health checks that send none (e.g. GCP without --proxy-header)
+#   header_timeout: 5s                      # (0, http.read_header_timeout]
+read_only: false                            # true = only open existing secrets (split read/write deployments)
+# links_url: https://share.example.com      # base of share links if it differs from public_url (split deployments)
+
+log_level: info                             # debug | info | warn | error (operational log on stderr)
+log_format: text                            # text (key=value) | json (one object per line); UTC timestamps
+startup_timeout: 60s                        # keep retrying Redis / S3 at startup this long
+                                            # (backoff 0.5s doubling to 5s, with jitter), then exit 1
+
+# Secrets can be read from files (Docker/Compose/Kubernetes secrets) instead
+# of the config: every secret key has a *_file twin (database.password_file,
+# files.s3.secret_key_file, auth.client_secret_file, auth.session_key_file,
+# auth.api_tokens_file (one "name:secret" per line), smtp.password_file,
+# webhooks[].secret_file). Set one or the other, not both.
+
+# Connections and timeouts. Rules:
+# - idle_timeout must be LONGER than the keep-alive idle timeout your proxy /
+#   load balancer uses towards Hush (AWS ALB 60s, nginx keepalive_timeout 60s),
+#   or the proxy reuses a socket Hush just closed: sporadic 502s.
+# - transfer_idle_timeout must be >= the proxy's read/send timeouts
+#   (nginx proxy_read_timeout / proxy_send_timeout), and those must be
+#   >= api_write_timeout for API calls.
+# - Client pools always time out before servers: Hush's own outbound pools
+#   (Redis conn_max_idle_time, S3, OIDC 30s) are shorter than typical
+#   server-side idle timeouts.
+http:
+  idle_timeout: 10m                         # keep-alive idle (HTTP/1.1 and HTTP/2)
+  read_header_timeout: 10s
+  api_read_timeout: 30s                     # API requests (not file transfers)
+  api_write_timeout: 60s
+  transfer_idle_timeout: 60s                # file upload/download without progress
+  max_connections: 2048                     # clamped below the open-file limit (ulimit -n); at the
+                                            # cap the longest-idle connection is closed for a new one
+  max_connections_per_ip: 64                # trusted_proxies and proxy_protocol.trusted are exempt
+  max_concurrent_streams: 100               # per HTTP/2 connection (1-1000)
+  # Graceful shutdown on SIGTERM: /readyz turns 503 for shutdown_delay
+  # (load balancers stop routing), then "Connection: close" for up to
+  # shutdown_drain, then in-flight requests get the rest of shutdown_timeout;
+  # whatever is left is cut (exit 1). delay + drain < timeout.
+  # Docker stop_grace_period / Kubernetes terminationGracePeriodSeconds MUST be
+  # longer than shutdown_timeout (Docker's default is only 10s). A second
+  # signal exits immediately.
+  shutdown_timeout: 30s
+  shutdown_delay: 5s
+  shutdown_drain: 15s
+  # html_cdn_max_age: 5m                    # let a CDN serve the HTML shell without revalidating
+  hsts_include_subdomains: true
+  hsts_preload: false
+  # csp_report_uri: https://csp.example.com/report   # only on pages/paths without a secret or request ID
+
+# Built-in HTTPS (both or neither). Usually TLS ends at the proxy instead.
+# tls:
+#   cert: /etc/hush/tls/fullchain.pem
+#   key: /etc/hush/tls/privkey.pem
+
+database:
+  driver: redis                             # sqlite | redis | memory
+  url: ${REDIS_URL}                         # e.g. redis://valkey:6379/0
+  # username: hush                          # Redis ACL user (optional)
+  # password_file: /run/secrets/redis_password   # or password: ...
+  prefix: "hush:"
+  conn_max_idle_time: 4m                    # below the server's idle timeout
+  # A full Redis (maxmemory with noeviction) answers 507 storage_full.
+  # driver: sqlite
+  # path: /var/lib/hush/hush.db
+
+files:
+  enabled: true
+  driver: s3                                # disk | s3
+  s3:
+    endpoint: s3.eu-central-1.amazonaws.com
+    region: eu-central-1
+    bucket: acme-hush-files
+    access_key: ${S3_ACCESS_KEY}
+    secret_key: ${S3_SECRET_KEY}            # or secret_key_file: /run/secrets/s3_secret_key
+    use_ssl: true
+    prefix: "files/"
+  # driver: disk
+  # dir: /var/lib/hush/files
+  min_free_bytes: 1073741824                # disk driver: refuse uploads (507) below 1 GiB free
+
+limits:
+  max_secret_bytes: 1048576                 # encrypted text/metadata envelope (signed in, API tokens,
+                                            # replies to a request)
+  max_secret_bytes_anonymous: 65536         # the same for signed-out creators (at most max_secret_bytes)
+  max_file_bytes: 1073741824                # encrypted file stream (1 GiB)
+  expiries: [1h, 1d, 7d]
+  default_expiry: 1d
+  max_expiry: 30d
+  allow_custom_expiry: true
+  # Quotas (0 = unlimited).
+  max_total_bytes: 107374182400             # all stored text + file bytes (100 GiB); over it: 507
+  bytes_per_ip_per_hour: 1073741824         # text + declared file bytes per client per hour, and the
+                                            # same per signed-in owner / API token (429)
+  max_live_secrets_per_owner: 1000          # unexpired secrets per owner / token (429)
+  max_live_requests_per_owner: 100          # open requests per owner / token (429)
+  max_concurrent_transfers_per_ip: 8        # simultaneous uploads + downloads per client
+  min_transfer_bytes_per_sec: 1024          # cut transfers averaging less after 30s
+
+auth:
+  enabled: true
+  require_for_create: true                  # creators sign in; recipients never need to
+  issuer: https://login.microsoftonline.com/<tenant-id>/v2.0
+  client_id: ${OIDC_CLIENT_ID}
+  client_secret: ${OIDC_CLIENT_SECRET}      # or client_secret_file: /run/secrets/oidc_client_secret
+  scopes: [openid, email, profile]
+  allowed_domains: [example.com, example.co.uk]
+  allowed_emails: [contractor@partner.org]
+  require_verified_email: true              # refuse logins without proof of a verified address
+  # Entra ID omits email_verified. Add the optional ID-token claim "xms_edov"
+  # in the app registration and accept it here. Pin `issuer` to your tenant
+  # (never /common or /organizations) and set allowed_domains.
+  verified_email_claim: xms_edov
+  session_key: ${SESSION_KEY}               # >= 32 random chars; identical on all replicas.
+                                            # Also encrypts stored email addresses: changing it
+                                            # makes restricted secrets unopenable (fail closed).
+  session_ttl: 12h
+  require_for_all: false                    # true = every page and API call needs sign-in
+                                            # (except request responders and the email-code flow)
+  logout_redirect: true                     # sign out at the IdP too (needs end_session_endpoint)
+  # API tokens for automation ("name:secret", secret >= 16 chars), sent as
+  # "Authorization: Bearer <secret>". They may create secrets/requests and
+  # read receipts, never open restricted or require-auth secrets.
+  api_tokens:
+    - "ci:${CI_API_TOKEN}"
+
+# Creation policies (enforced by the server, reflected in the UI).
+policy:
+  min_expiry: 5m                            # lower bound for custom expiries
+  # force_expiry: 1d                        # every secret gets exactly this lifetime
+  default_one_time: true
+  force_one_time: false
+  force_generated_key: false                # hide the "own password" option
+  default_read_receipt: true
+  disable_one_click_link: false             # only offer the link + separate key
+  prefetch_secret: true                     # false: GET /api/secrets/{id} (status before opening)
+                                            # answers 404 for every ID
+
+ui:
+  help_page: true
+  theme_switcher: true
+  language_switcher: true
+  hide_app_name: false
+  privacy_notice_url: https://example.com/privacy
+  imprint_url: https://example.com/imprint
+
+# Restrict a secret to one recipient (encrypted at rest). Recipients inside
+# auth.allowed_domains/emails prove who they are by signing in; with
+# email_codes, others get a 6-digit code by mail (needs smtp).
+restricted_recipients:
+  enabled: true
+  email_codes: true
+
+# Mail for "secret viewed" / "request answered" notifications and email
+# codes. Mails never contain links, keys or secret IDs.
+smtp:
+  host: smtp.example.com
+  port: 587                                 # default by tls: starttls 587, implicit 465, none 25
+  tls: starttls                             # starttls | implicit | none (never use none off-host)
+  user: hush@example.com
+  password: ${SMTP_PASSWORD}                # or password_file, or HUSH_SMTP_PASSWORD
+  from: "hush@example.com"
+  max_per_minute: 60                        # all mail; notification mails are also capped at
+                                            # 50 per address per day, code mails at 10
+
+theme:
+  app_name: Acme Secrets
+  logo_url: /branding/logo.svg
+  favicon_url: /branding/favicon.png
+  primary_color: "#c2410c"
+  accent_color: "#0f766e"
+  mode: system                              # system | light | dark
+  assets_dir: /etc/hush/branding            # served at /branding/
+  custom_css: custom.css                    # file inside assets_dir
+  footer: "Questions? #security on Slack"
+
+audit:
+  enabled: true
+  output: /var/log/hush/audit.ndjson        # stdout (/dev/stdout) | stderr (/dev/stderr) | file path
+  log_ip: true
+  max_size_mb: 100                          # rotate a file output: file -> file.1 -> ... (0 = never)
+  max_backups: 5
+
+receipts:
+  enabled: true
+  retention: 7d                             # how long receipts outlive their secret
+
+requests:
+  enabled: true
+  max_note_length: 1000                     # encrypted note shown to responders; 0 = no notes
+  max_label_length: 100                     # characters (1-1000)
+  reply_upload_window: 1h                   # a file reply must finish uploading within this, else the
+                                            # reply is deleted and the request reopens
+
+webhooks:
+  - name: siem                              # label in logs (the URL is never logged); default webhook-<index>
+    url: https://hooks.example.com/hush     # no user:password@ (refused)
+    secret: ${WEBHOOK_SECRET}               # >= 16 chars (or secret_file: /run/secrets/...)
+    events: [secret.viewed, secret.deleted, request.fulfilled]   # omit = all webhook events
+
+metrics:
+  enabled: true
+  addr: ":9090"                             # separate listener; omit to serve /metrics on addr
+
+rate_limit:
+  enabled: true
+  per_minute: 30                            # state-changing API calls per client (IPv6: per /64)
+  burst: 10
+  requests_per_minute: 600                  # every /api and /auth request per client
+  requests_burst: 120
+  max_tracked_clients: 100000               # least recently seen evicted
+  prefix_multiplier: 8                      # an IPv6 /48 shares 8 clients' budget
+  aggregate_ipv4: false                     # true: the same for each IPv4 /24
+  tokens:                                   # per API token budget (default per_minute/burst)
+    ci: {per_minute: 120, burst: 30}
+
+security:                                   # process sandbox, Linux only (README "Process sandbox")
+  landlock: true                            # file access only to the paths this config needs, no
+                                            # execute, TCP bind only to addr/metrics.addr (kernel 5.13+;
+                                            # best effort, older kernels get what they support)
+  seccomp: true                             # execve/execveat fail: no program can be started;
+                                            # also listen, MPTCP sockets and io_uring
+                                            # turning either off logs a startup warning
+                                            # (HUSH_SECURITY_LANDLOCK / HUSH_SECURITY_SECCOMP)

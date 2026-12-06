@@ -1,0 +1,48 @@
+# Keep the build context small and free of local artefacts and secrets. The
+# image build needs only go.mod/go.sum, cmd/, internal/ and web/ (sources).
+
+# VCS, CI and editor files
+.git
+.github
+.idea
+.vscode
+**/.DS_Store
+
+# Local build output and runtime data
+.cache
+bin
+dist
+/hush
+/hush-cli
+/hush-smtp-sink
+cmd/hush/hush
+cmd/hush-cli/hush-cli
+cmd/hush-smtp-sink/hush-smtp-sink
+**/*.exe
+**/*.test
+coverage.*
+data
+.e2e
+**/.e2e
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.ndjson
+
+# Secrets and local settings
+.env
+**/.env
+**/.env.*
+examples/compose/secrets
+**/*.pem
+**/*.key
+
+# Web: dependencies and output are rebuilt inside the image
+web/node_modules
+web/dist
+web/coverage
+web/test-results
+web/playwright-report
+web/blob-report
+**/*.tsbuildinfo
+testdata/*.tmp

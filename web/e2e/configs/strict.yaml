@@ -1,0 +1,28 @@
+# E2E instance "strict": everything needs a session (require_for_all), and every policy
+# flag is forced: fixed expiry, one-time only, generated keys only, link and key shown
+# separately. Help page and theme switcher are off and the app name is hidden.
+addr: "127.0.0.1:18407"
+public_url: "http://localhost:18407"
+database: { driver: sqlite, path: "${E2E_RUN_DIR}/strict.db" }
+files: { enabled: true, min_free_bytes: 0, driver: disk, dir: "${E2E_RUN_DIR}/strict-files" }
+auth:
+  enabled: true
+  mock: true
+  require_for_all: true
+  allowed_domains: [example.com]
+  session_key: "e2e-session-key-strict-0123456789abcd"
+  api_tokens: ["ci:e2e-strict-api-token-0123456789"]
+policy:
+  min_expiry: 1h
+  force_expiry: 1h
+  force_one_time: true
+  force_generated_key: true
+  default_read_receipt: false
+  disable_one_click_link: true
+ui:
+  help_page: false
+  theme_switcher: false
+  hide_app_name: true
+theme: { app_name: "Strict Hush" }
+audit: { enabled: true, output: "${E2E_RUN_DIR}/strict-audit.ndjson" }
+rate_limit: { enabled: false }
