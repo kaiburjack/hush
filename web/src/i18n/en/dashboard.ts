@@ -30,4 +30,5 @@ export const dashboard = {
   "dashboard.cancel": "Cancel",
   "dashboard.cancelRequest": "Cancel request",
   "dashboard.forgetKey": "Forget key",
+  "dashboard.forgetUnread": "Forget unread reply",
 } as const;

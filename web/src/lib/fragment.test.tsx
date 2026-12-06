@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { b64uEncode } from "../crypto/encoding";
 import { generateLinkKey } from "../crypto/envelope";
@@ -13,7 +13,11 @@ beforeEach(() => {
   sessionStorage.clear();
   visit("/");
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  // Unmount: a mounted hook keeps listening for hash changes.
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("useSecretFragment", () => {
   it("returns the fragment and strips it from the address bar and history entry", () => {
@@ -51,12 +55,58 @@ describe("useSecretFragment", () => {
     expect(sessionStorage.getItem("hush:frag:/receipt")).toBe("new");
   });
 
-  it("reads the fragment once per mount (stable across re-renders)", () => {
+  it("is stable across re-renders while the URL has no new fragment", () => {
     visit("/inbox/x#abc");
     const { result, rerender } = renderHook(() => useSecretFragment());
-    visit("/inbox/x#changed");
+    rerender();
     rerender();
     expect(result.current).toBe("abc");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("consumes a fragment added later (hashchange): the value updates and the address bar is stripped", () => {
+    const valid = (raw: string) => raw.startsWith("key-");
+    visit("/s/later");
+    const { result } = renderHook(() => useSecretFragment(valid));
+    expect(result.current).toBe("");
+    act(() => {
+      visit("/s/later#key-1");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    expect(result.current).toBe("key-1");
+    expect(window.location.hash).toBe("");
+    expect(sessionStorage.getItem("hush:frag:/s/later")).toBe("key-1");
+    // Also via popstate (back/forward, or a router navigation that re-renders).
+    act(() => {
+      visit("/s/later#key-2");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(result.current).toBe("key-2");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("after mount, leaves an in-page anchor alone (not a key)", () => {
+    const valid = (raw: string) => raw.startsWith("key-");
+    visit("/s/anchor#key-1");
+    const { result } = renderHook(() => useSecretFragment(valid));
+    act(() => {
+      visit("/s/anchor#main");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    expect(result.current).toBe("key-1");
+    expect(window.location.hash).toBe("#main");
+  });
+
+  it("follows the page to another path: that path's fragment or stored copy", () => {
+    visit("/s/one#k-one");
+    const { result, rerender } = renderHook(() => useSecretFragment());
+    visit("/s/two#k-two");
+    rerender();
+    expect(result.current).toBe("k-two");
+    expect(window.location.hash).toBe("");
+    visit("/s/one");
+    rerender();
+    expect(result.current).toBe("k-one");
   });
 
   it("returns empty when there is no fragment and nothing stored", () => {

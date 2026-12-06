@@ -230,6 +230,11 @@ var (
 		"POST /api/secrets/{id}/code":        true,
 		"POST /api/secrets/{id}/code/verify": true,
 	}
+	// uploadTokenRoutes are exempt when the request carries an upload token
+	// (which they then check): an anonymous responder's "Start over" on a
+	// request reply.
+	uploadTokenRoutes = map[string]bool{"DELETE /api/secrets/{id}": true}
+
 	serviceRoutes = map[string]bool{
 		"POST /api/secrets": true, "POST /api/requests": true,
 		"GET /api/receipts": true, "DELETE /api/receipts": true,
@@ -260,7 +265,7 @@ func (s *Server) requireAll(next http.Handler) http.Handler {
 			return
 		}
 		_, pattern := s.mux.Handler(r)
-		if forAllExempt[pattern] {
+		if forAllExempt[pattern] || (uploadTokenRoutes[pattern] && r.Header.Get("X-Upload-Token") != "") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -343,7 +348,8 @@ func (s *Server) processCodeRequest(ctx context.Context, id, email string, ev ev
 	var exp time.Time
 	locked := false
 	_, err := updateTyped(ctx, s.store, store.KindSecret, id, func(cur *secretRec, _ store.Record) (*secretRec, *time.Time, error) {
-		code, reason = "", ""
+		// Reset on every run (the update is re-run after a conflict).
+		code, reason, owner, receipt, exp, locked = "", "", "", "", time.Time{}, false
 		if !cur.Restricted {
 			reason = "not_restricted"
 			return nil, nil, errSkip
@@ -477,6 +483,7 @@ func (s *Server) takeCap(ctx context.Context, id string, max int) bool {
 	for range 3 {
 		ok := true
 		_, err := updateTyped(ctx, s.store, store.KindMailCap, id, func(cur *capRec, _ store.Record) (*capRec, *time.Time, error) {
+			ok = true // reset on every run (the update is re-run after a conflict)
 			if cur.N >= max {
 				ok = false
 				return nil, nil, errSkip
@@ -535,19 +542,34 @@ func (s *Server) verifyCode(w http.ResponseWriter, r *http.Request) {
 	)
 	outcome := failNoCount
 	if ok && len(code) == 6 && strings.Trim(code, "0123456789") == "" {
+		// The MAC binds the address, so a guess with any other address can
+		// never succeed. Every guess at a restricted secret does the same
+		// work (decrypt the recipient, compute and compare the MAC, write
+		// the record back): the timing doesn't tell whether the address was
+		// the recipient's. Only guesses with the recipient's address count
+		// against the code (codeMaxFails), so a stranger guessing addresses
+		// can't burn the recipient's code.
+		mac := s.codeMAC(id, auth.NormalizeEmail(email), code)
 		_, err := updateTyped(r.Context(), s.store, store.KindSecret, id, func(cur *secretRec, _ store.Record) (*secretRec, *time.Time, error) {
 			outcome = failNoCount
 			if !cur.Restricted {
 				return nil, nil, errSkip
 			}
 			var p secretPII
-			if err := s.openPII(string(store.KindSecret), id, cur.PII, &p); err != nil || !auth.EqualEmail(email, p.Recipient) || s.auth.Allowed(p.Recipient) {
-				return nil, nil, errSkip // only guesses with the recipient's address count
+			recipient := ""
+			if s.openPII(string(store.KindSecret), id, cur.PII, &p) == nil {
+				recipient = p.Recipient // unreadable (session_key changed?): matches no address
 			}
-			if cur.CodeMAC == nil || !time.Now().Before(cur.CodeExp) {
-				return nil, nil, errSkip
+			want := cur.CodeMAC
+			if want == nil {
+				want = make([]byte, len(mac)) // compare anyway: equal work
 			}
-			if !hmac.Equal(s.codeMAC(id, email, code), cur.CodeMAC) {
+			match := hmac.Equal(mac, want)
+			if !auth.EqualEmail(email, recipient) || s.auth.Allowed(recipient) ||
+				cur.CodeMAC == nil || !time.Now().Before(cur.CodeExp) {
+				return cur, nil, nil // not counted; written back unchanged
+			}
+			if !match {
 				cur.CodeFails++
 				outcome = failCounted
 				if cur.CodeFails >= codeMaxFails {
@@ -593,9 +615,13 @@ func (s *Server) verifyCode(w http.ResponseWriter, r *http.Request) {
 // anything. It is the same fingerprint audit lines and webhooks carry.
 func opaqueID(id string) string { return events.Fingerprint(id) }
 
+// homeURL is the UI that notification mails point creators to:
+// frontend_url (where they sign in), else links_url, else public_url.
 func (s *Server) homeURL() string {
-	if s.cfg.LinksURL != "" {
-		return strings.TrimRight(s.cfg.LinksURL, "/")
+	for _, u := range []string{s.cfg.FrontendURL, s.cfg.LinksURL} {
+		if u != "" {
+			return strings.TrimRight(u, "/")
+		}
 	}
 	return strings.TrimRight(s.cfg.PublicURL, "/")
 }

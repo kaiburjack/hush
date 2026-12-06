@@ -1,6 +1,6 @@
 # hush
 
-![Version: 0.0.0](https://img.shields.io/badge/Version-0.0.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.0.0](https://img.shields.io/badge/AppVersion-0.0.0-informational?style=flat-square)
+![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square)
 
 End-to-end encrypted secret sharing (one-time secrets, files, secret requests): [Hush](https://github.com/HBTGmbH/hush) on Kubernetes,
 hardened like the image (non-root, read-only root filesystem, no capabilities, RuntimeDefault
@@ -37,7 +37,8 @@ The chart's `version` and `appVersion` are both the Hush release. Pin the image 
 
 With more than one pod (`replicaCount > 1` or `autoscaling.enabled`) the chart refuses SQLite
 and the disk file store, and with `auth.enabled` it requires `secrets.sessionKey`. The PDB and
-HPA only exist in that mode; then the pods prefer different nodes unless `affinity` is set.
+HPA only exist in that mode (the PDB only when at least two pods always run, otherwise it would
+block node drains); then the pods prefer different nodes unless `affinity` is set.
 
 **Default** (SQLite and files on one PVC):
 
@@ -49,8 +50,10 @@ persistence:
 ```
 
 **Bundled Valkey** (single node, hardened like `examples/compose`: ACL file with a SHA-256
-hashed password for user `hush`, `default` may only `PING`, `noeviction`, AOF, `maxmemory`
-75% of its memory limit, idle `timeout` 300 s above Hush's 4 min pool idle time):
+hashed password for user `hush`, `default` may only `PING`, `noeviction`, AOF with
+`appendfsync always` (every acknowledged write, also a burned one-time secret, survives a
+power loss, as with SQLite), `maxmemory` 50% of its memory limit, idle `timeout` 300 s above
+Hush's 4 min pool idle time):
 
 ```yaml
 config:
@@ -61,19 +64,30 @@ networkPolicy:
   enabled: true       # only Hush's pods may reach Valkey
 ```
 
+`valkey.maxmemory` takes a Kubernetes quantity (`200Mi`) or bytes; the chart passes Valkey the
+byte count. It must stay below the memory limit, with room to spare: an AOF rewrite forks
+Valkey, and copy-on-write can duplicate every page written while the child runs, on top of
+client buffers. Half the limit (the default) is safe under heavy writes; go higher only for a
+read-mostly instance.
+
+`valkey.persistence` (StorageClass and size) is the StatefulSet's volumeClaimTemplate, which
+Kubernetes refuses to change: an upgrade that changes it fails. Resize the PVC
+(`data-<release>-hush-valkey-0`) directly instead, if its StorageClass allows expansion.
+
 The password is generated once into the Secret `<release>-hush-valkey` and reused on upgrades
 (`lookup`). GitOps tools that render with `helm template` (Argo CD, Flux with post-rendering)
 cannot look it up and would generate a new password on every sync: create the Secret
 yourself and set `valkey.auth.existingSecret`. It needs the password and the matching ACL
-file:
+file. The key pattern is `config.database.prefix` (default `hush:`) followed by `*`:
 
 ```sh
+prefix='hush:'   # config.database.prefix
 pw=$(openssl rand -hex 32)
 hash=$(printf %s "$pw" | openssl dgst -sha256 -r | cut -d' ' -f1)
 kubectl create secret generic hush-valkey \
   --from-literal=password="$pw" \
   --from-literal=users.acl="user default on nopass resetkeys resetchannels -@all +ping
-user hush on #$hash resetchannels ~hush:* -@all +@read +@write +@keyspace +@hash +@set +@sortedset +@transaction +@scripting +@connection -@dangerous"
+user hush on #$hash resetchannels ~${prefix}* -@all +@read +@write +@keyspace +@hash +@set +@sortedset +@transaction +@scripting +@connection -@dangerous"
 ```
 
 **External Redis/Valkey and S3** (several pods):
@@ -119,9 +133,119 @@ secrets:
 into a ConfigMap; pods roll when it changes (`checksum/config`). Hush itself validates it at
 startup and refuses unknown keys. Credentials never go into `config` or environment
 variables: each entry under `secrets` is mounted as a file below `/run/secrets/hush/` and
-wired to its `*_file` key (`database.password_file`, `files.s3.secret_key_file`,
+wired to its `*_file` key (`database.password_file`, `database.sentinel_password_file`, `files.s3.secret_key_file`,
 `auth.client_secret_file`, `auth.session_key_file`, `smtp.password_file`,
-`auth.api_tokens_file`, `webhooks[].secret_file`).
+`auth.api_tokens_file`, `webhooks[].secret_file`). A password in `config.database.url`
+(`redis://:pw@host`) is refused for the same reason: put it in `secrets.databasePassword`.
+`extraEnv` refuses `HUSH_*` variables: they would override `hush.yaml` past the chart's
+checks; set the matching `config` key instead.
+
+Pods roll when a credential the chart can see changes (`checksum/secret`): a `value` under
+`secrets`, and the generated Valkey password (Hush and Valkey both roll). The chart cannot
+see the contents of an `existingSecret` (Hush's or `valkey.auth.existingSecret`): after
+changing one, restart the pods (`kubectl rollout restart deployment/<release>-hush`, and
+`statefulset/<release>-hush-valkey` for Valkey's), or let
+[Stakater Reloader](https://github.com/stakater/Reloader) do it via `deploymentAnnotations`.
+
+SQLite's `database.path` and the disk store's `files.dir` default to `/data/hush.db` and
+`/data/files` on the PVC. Other paths must stay below `/data`, or below a writable volume you
+mount with `extraVolumes`/`extraVolumeMounts`; the chart refuses anything else (the root file
+system is read-only): a path that is not absolute and clean (`..`, `.`, `//`, a trailing `/`),
+and a path whose deepest mount is read-only (`readOnly: true`, or a `secret`, `configMap`,
+`downwardAPI` or `projected` volume). The same goes for a file `audit.output` (not
+`stdout`/`stderr`); without SQLite or the disk store the pod has no `/data`, so it needs an
+`extraVolumeMounts` path.
+
+## Probes
+
+- **startup** `/livez`: Hush opens its database and object store before it listens, retrying
+  them for `config.startup_timeout` (default 60 s, up to 10 min) before it gives up, so the
+  chart derives the probe's `failureThreshold` from it (plus 30 s) unless you set one.
+  (`/healthz`, which pings the store on every call, is for external health checks.)
+- **liveness** `/livez`: the process only. A database or S3 outage must not restart every pod
+  (restarts cannot fix the store).
+- **readiness** `/readyz`: 503 once shutdown begins, so the Service stops routing to the pod
+  before it drains (see Shutdown).
+
+**Redis Sentinel** (Yopass's URL syntax): name the Sentinels and the master set in the URL;
+the data password stays in `secrets.databasePassword`, the Sentinels' in
+`secrets.sentinelPassword`. Passwords in the URL (userinfo or `password=`) are refused:
+
+```yaml
+config:
+  database:
+    driver: redis
+    url: redis://sentinel-1:26379/0?master_name=mymaster&addr=sentinel-2:26379&addr=sentinel-3:26379
+    username: hush
+database:
+  sentinelUsername: sentinel-user
+secrets:
+  databasePassword: {existingSecret: hush-redis, key: password}
+  sentinelPassword: {existingSecret: hush-redis, key: sentinel-password}
+```
+
+## Separate frontend and CORS
+
+`frontendUrl` (Hush's `frontend_url`, Yopass's `--frontend-url`) is the origin of a web UI
+hosted elsewhere, e.g. on a CDN, while `config.public_url` stays the API's origin (required).
+Sign-in and sign-out return to the frontend, links and mails point there, and the embedded UI
+answers its pages with a 302 to it. With sign-in, register `<frontendUrl>/` as the identity
+provider's post-logout redirect URI. `cors.allowedOrigins` lists further exact origins whose
+UIs may call the API with credentials; `*`, `null` and plain `http` to anything but loopback are
+refused (the schema mirrors Hush's own check).
+
+```yaml
+config:
+  public_url: https://api.secrets.example.com
+frontendUrl: https://secrets.example.com
+cors:
+  allowedOrigins: [https://tools.example.com]
+```
+
+## Rolling updates and the asset origin
+
+During a rolling update, old and new pods serve side by side. A page from one release asks
+for its own hashed `/assets/` files, and a pod of the other release doesn't have them: a blank
+page. `assetsUrl` (Hush's `http.assets_url`) points the pages at an asset origin that keeps
+every release's files, e.g. a private bucket behind nginx or a CDN
+([`examples/asset-origin`](https://github.com/HBTGmbH/hush/tree/main/examples/asset-origin)).
+Every script and stylesheet tag carries Subresource Integrity, so the asset origin is trusted
+for availability only: a modified file is refused by the browser. Hush keeps serving
+`/assets/` itself as a fallback. Not with `frontendUrl`.
+
+Deploy order, per release (CI, not the chart: the image has no shell or S3 client):
+
+1. **Export:**
+   `mkdir -p out && docker run --rm --user "$(id -u):$(id -g)" --read-only --network none -v "$PWD/out:/out" ghcr.io/hbtgmbh/hush:<version> -export-assets /out`
+   writes `out/assets/*` (exact bytes, plus `.gz` siblings) and `out/manifest.json`, as your
+   user, with no network and a read-only root file system. It exits non-zero if a file of the
+   same name already exists there with other content.
+2. **Sync** `out/assets/` to the bucket (without the `.gz` files, which are for an nginx serving
+   the directory itself), adding files only: never delete or overwrite.
+3. **Roll out**, only once the sync succeeded:
+   `helm upgrade ... --version <version> --reset-then-reuse-values` (the chart's `appVersion`
+   is the image tag).
+
+Never delete old files while tabs of that release may still be open: keep them all, or remove
+only releases older than a few months.
+
+```yaml
+assetsUrl: https://static.example.com/hush
+htmlCacheControl: "no-cache"   # the default; with max-age, set assetsUrl
+```
+
+`htmlCacheControl` (`http.html_cache_control`) sets the HTML shell's `Cache-Control` on
+ID-free pages (`/`, `/help`, ...). Pages whose path may carry a secret or request ID are always
+`private, no-cache` with `CDN-Cache-Control: no-store`, whatever it says.
+
+## File sweep
+
+Hush sweeps the file store periodically (`files.sweep`, every `files.sweepInterval`, 1 h by
+default; 1 min to 24 h) for files whose secret is gone. On S3 it costs one HEAD request per
+object; with `files.sweep: false` add a bucket lifecycle rule that expires objects after
+`limits.max_expiry` plus one hour, rounded up to whole days, instead (31 days for the default
+`30d`; Hush logs the number at startup). Files are
+still deleted when their secret is opened, revoked or expires.
 
 ## Process sandbox
 
@@ -163,6 +287,14 @@ config:
 For an L4 load balancer that speaks the PROXY protocol, use `config.proxy_protocol` instead
 (`enabled`, `trusted`). The kubelet's probes connect without a PROXY header; if the nodes'
 addresses are in `proxy_protocol.trusted`, set `proxy_protocol.required: false`.
+Without `trusted_proxies`, every request seems to come from the controller: all clients share
+one rate limit, and once the controller holds `http.max_connections_per_ip` (64) connections,
+Hush closes further ones. Trusted proxies are exempt from that cap.
+
+Without an ingress controller, a `LoadBalancer` or `NodePort` Service sees the client's address
+only with `service.externalTrafficPolicy: Local` (otherwise nodes may SNAT it);
+`service.loadBalancerSourceRanges` restricts who may connect.
+
 Uploads go up to `limits.max_file_bytes` (100 MiB encrypted): raise the controller's body
 size limit (e.g. `nginx.ingress.kubernetes.io/proxy-body-size`), and keep its upstream idle
 timeout below Hush's `http.idle_timeout` (10 min).
@@ -178,9 +310,24 @@ has no egress at all.
 
 ## Metrics
 
-With `config.metrics.enabled: true` Hush serves Prometheus metrics on `/metrics`, on the main
-port or on `config.metrics.addr` (e.g. `":9090"`, a separate port the Service exposes as
-`metrics`). `serviceMonitor.enabled` creates a Prometheus Operator ServiceMonitor for it.
+With `config.metrics.enabled: true` Hush serves Prometheus metrics on `/metrics` on a separate
+plain-HTTP listener, `config.metrics.addr` (default `":9090"`; a loopback host is refused,
+nothing in the cluster could reach it), which a separate ClusterIP Service,
+`<release>-hush-metrics`, exposes as port `metrics`. The main Service never carries it (it may
+be a LoadBalancer), and the chart never serves metrics on the main port: there they would be
+reachable through the Ingress or HTTPRoute. `serviceMonitor.enabled` creates a Prometheus
+Operator ServiceMonitor for the metrics Service; with `networkPolicy.enabled` set
+`networkPolicy.metricsFrom` to Prometheus's namespace or pods (the chart refuses a
+ServiceMonitor whose scrapes the policy would block).
+
+## TLS in the pod
+
+`config.tls` (`cert`, `key`: files from a Secret you mount with `extraVolumes` and
+`extraVolumeMounts`) makes Hush serve HTTPS; the probes and `helm test` follow (the test does
+not verify the certificate, which is for the public host name). Hush reads the certificate at
+startup only, so a renewed certificate (e.g. from cert-manager) needs a rollout: restart the
+Deployment, or let [Reloader](https://github.com/stakater/Reloader) do it with
+`deploymentAnnotations: {secret.reloader.stakater.com/reload: <certificate Secret>}`.
 
 ## Shutdown
 
@@ -197,17 +344,25 @@ Kubernetes: `>=1.30.0-0`
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | affinity | object | `{}` | Affinity. Empty with several pods: a preferred anti-affinity per node. |
+| assetsUrl | string | `""` | `http.assets_url`: base URL of an asset origin (a bucket behind nginx or a CDN) that keeps every release's hashed `/assets/` files, e.g. `https://static.example.com/hush` (https; http only for loopback; no query). Pages then load the bundle from there (with Subresource Integrity), so a page from the old release still loads while pods of the new one serve it. Deploy order: export the new release's files (`hush -export-assets <dir>`), sync them to the bucket, then roll out. See the chart README. Not with `frontendUrl` (Hush serves no pages then). |
 | autoscaling.enabled | bool | `false` | Create a HorizontalPodAutoscaler |
 | autoscaling.maxReplicas | int | `5` | Maximum replicas |
-| autoscaling.minReplicas | int | `2` | Minimum replicas |
+| autoscaling.minReplicas | int | `2` | Minimum replicas (below 2 the chart creates no PodDisruptionBudget: it would block node drains) |
 | autoscaling.targetCPUUtilizationPercentage | int | `75` | Target average CPU utilisation (% of requests) |
-| config | object | `{}` (SQLite and disk files on the PVC) | Hush's `hush.yaml`, rendered into a ConfigMap: any key documented in `examples/production.yaml`, without secrets. The chart sets `addr` (from `containerPort`), defaults `database` to SQLite at `/data/hush.db` and `files` to the disk store at `/data/files` (both on the PVC), wires the `*_file` keys of every credential under `secrets`, and refuses secret values here (`database.password`, `files.s3.secret_key`, `auth.client_secret`, `auth.session_key`, `smtp.password`, `auth.api_tokens`, `webhooks[].secret`). Behind an ingress controller, set `trusted_proxies` (and `client_ip.header` if it is not X-Forwarded-For) or `proxy_protocol`; see the chart README. Hush's process sandbox (Landlock and a seccomp exec filter, applied by Hush itself after startup) is on unless `security.landlock` / `security.seccomp` are set to false; see the chart README. |
+| config | object | `{}` (SQLite and disk files on the PVC) | Hush's `hush.yaml`, rendered into a ConfigMap: any key documented in `examples/production.yaml`, without secrets. The chart sets `addr` (from `containerPort`), defaults `database` to SQLite at `/data/hush.db` and `files` to the disk store at `/data/files` (both on the PVC), wires the `*_file` keys of every credential under `secrets`, and refuses secret values here (`database.password`, `files.s3.secret_key`, `auth.client_secret`, `auth.session_key`, `smtp.password`, `auth.api_tokens`, `webhooks[].secret`). `database.path` and `files.dir` must be absolute, clean paths below /data or a writable `extraVolumeMounts` path; passwords in `database.url` (userinfo or `password=`) are refused (use `secrets.databasePassword`, or `secrets.sentinelPassword` for Sentinels). With `metrics.enabled`, /metrics gets its own listener, `metrics.addr` (default `:9090`), never the main port. Behind an ingress controller, set `trusted_proxies` (and `client_ip.header` if it is not X-Forwarded-For) or `proxy_protocol`; see the chart README. Hush's process sandbox (Landlock and a seccomp exec filter, applied by Hush itself after startup) is on unless `security.landlock` / `security.seccomp` are set to false; see the chart README. |
 | containerPort | int | `1337` | Port Hush listens on (sets `config.addr`) |
+| cors.allowedOrigins | list | `[]` | `http.cors.allowed_origins`: further exact origins (`https://host[:port]`, http only for loopback) whose web UIs may call the API with credentials. `*` and `null` are refused. Needs `config.public_url`. |
+| database.sentinelUsername | string | `""` | `database.sentinel_username`: user for the Redis Sentinels, with a Sentinel `config.database.url` (`redis://sentinel-1:26379/0?master_name=mymaster&addr=sentinel-2:26379`). Its password: `secrets.sentinelPassword`. |
+| deploymentAnnotations | object | `{}` | Deployment annotations, e.g. Stakater Reloader's `secret.reloader.stakater.com/reload: <tls Secret>`: Hush loads `config.tls` certificates at startup only, so a renewed certificate needs a rollout. |
 | extraEnv | list | `[]` | Extra environment variables (no secrets: use `secrets`) |
 | extraVolumeMounts | list | `[]` | Extra volume mounts for the Hush container (e.g. `tls.cert`/`tls.key` or theme assets) |
 | extraVolumes | list | `[]` | Extra volumes |
+| files.sweep | bool | `true` | `files.sweep`: the periodic sweep that deletes orphaned files (one HEAD request per object). Turn it off on S3 when a bucket lifecycle rule deletes objects older than `limits.max_expiry` plus one hour, rounded up to whole days, instead (31 days for the default 30d; Hush logs the number at startup). |
+| files.sweepInterval | string | `""` | `files.sweep_interval` (1m to 24h; empty: Hush's default, 1h) |
+| frontendUrl | string | `""` | `frontend_url`: origin of a web UI hosted separately (a static host or CDN, Yopass's `--frontend-url`), e.g. `https://secrets.example.com`. Sign-in and sign-out return there, links and mails point there, the embedded UI redirects there, and it may call the API with credentials (CORS). Needs `config.public_url` (the API's own origin). Register `<frontendUrl>/` as the IdP's post-logout redirect URI. |
 | fullnameOverride | string | `""` | Override the full resource name prefix |
 | goMemLimit | string | `""` | GOMEMLIMIT (Go's soft heap limit). Empty: 80% of `resources.limits.memory` (unset without a memory limit). Any Go value, e.g. `200MiB`, or `off`. |
+| htmlCacheControl | string | `""` | `http.html_cache_control`: Cache-Control of the HTML shell on ID-free pages (`/`, `/help`, ...). Empty: Hush's default, `no-cache`. A value that lets browsers or edges reuse the shell (`max-age`, `s-maxage`) needs `assetsUrl` for rolling updates (Hush warns otherwise). Pages whose path may carry a secret or request ID always get `private, no-cache`. |
 | httpRoute.annotations | object | `{}` | HTTPRoute annotations |
 | httpRoute.enabled | bool | `false` | Create an HTTPRoute |
 | httpRoute.hostnames | list | `[]` | Hostnames |
@@ -237,27 +392,30 @@ Kubernetes: `>=1.30.0-0`
 | persistence.size | string | `"10Gi"` | Size. Hush refuses uploads when less than `files.min_free_bytes` (1 GiB) is free. |
 | persistence.storageClass | string | `""` | StorageClass (empty: the cluster default) |
 | podAnnotations | object | `{}` | Pod annotations |
-| podDisruptionBudget.enabled | bool | `true` | Create a PodDisruptionBudget (only with more than one pod) |
+| podDisruptionBudget.enabled | bool | `true` | Create a PodDisruptionBudget (only when at least two pods always run: `replicaCount`, or `autoscaling.minReplicas`) |
 | podDisruptionBudget.maxUnavailable | string | `""` | maxUnavailable |
-| podDisruptionBudget.minAvailable | int | `1` | minAvailable (ignored when maxUnavailable is set) |
+| podDisruptionBudget.minAvailable | int | `1` | minAvailable (ignored when maxUnavailable is set; a number must be below the pod count) |
 | podDisruptionBudget.unhealthyPodEvictionPolicy | string | `"AlwaysAllow"` | unhealthyPodEvictionPolicy (`AlwaysAllow` or `IfHealthyBudget`) |
 | podLabels | object | `{}` | Pod labels |
 | podSecurityContext | object | non-root UID/GID 65532, fsGroup 65532, RuntimeDefault seccomp | Pod security context. Keep the RuntimeDefault seccomp profile: Hush's own exec filter (config.security.seccomp) comes on top of it, not instead. |
 | priorityClassName | string | `""` | PriorityClass name |
-| probes.liveness | object | every 10s, 6 failures | Liveness probe (`/healthz`); tolerant of short database blips |
+| probes.liveness | object | every 10s, 6 failures | Liveness probe (`/livez`: the process only, never the store; a database outage must not restart every pod, and restarts cannot fix it) |
 | probes.readiness | object | every 2s | Readiness probe (`/readyz`, 503 once shutdown begins); its period stays well below `http.shutdown_delay` (5s) |
-| probes.startup | object | every 2s, up to 45 failures | Startup probe (`/healthz`): allows `startup_timeout` (60s) of dependency retries |
+| probes.startup | object | every 2s; 45 failures with the default startup_timeout | Startup probe (`/livez`: Hush only listens once its store and file store are reachable). Without a `failureThreshold` the chart derives it from `config.startup_timeout` (Hush's dependency retries, default 60s, at most 10m) plus 30s. |
 | replicaCount | int | `1` | Number of Hush pods. More than one (or `autoscaling.enabled`) needs Redis/Valkey for records (`valkey.enabled`, or `config.database.driver: redis`) and S3 for files (`config.files.driver: s3`, or `config.files.enabled: false`); the chart refuses SQLite or the disk file store with several pods. |
 | resources | object | requests 100m CPU / 128Mi, limits 1 CPU / 256Mi | Resources of the Hush container |
 | secrets.apiTokens | object | `{"existingSecret": "", "key": "", "value": ""}` | `auth.api_tokens_file`: API tokens, one per line |
 | secrets.databasePassword | object | `{"existingSecret": "", "key": "", "value": ""}` | `database.password_file`: external Redis/Valkey password (not with `valkey.enabled`) |
 | secrets.oidcClientSecret | object | `{"existingSecret": "", "key": "", "value": ""}` | `auth.client_secret_file`: OIDC client secret |
 | secrets.s3SecretKey | object | `{"existingSecret": "", "key": "", "value": ""}` | `files.s3.secret_key_file`: S3 secret access key |
+| secrets.sentinelPassword | object | `{"existingSecret": "", "key": "", "value": ""}` | `database.sentinel_password_file`: password of the Redis Sentinels (Sentinel `config.database.url` only) |
 | secrets.sessionKey | object | `{"existingSecret": "", "key": "", "value": ""}` | `auth.session_key_file`: session key (>= 32 characters). Required with `auth.enabled` and more than one pod, so sessions work on every pod. |
 | secrets.smtpPassword | object | `{"existingSecret": "", "key": "", "value": ""}` | `smtp.password_file`: SMTP password |
-| secrets.webhooks | object | `{}` | `webhooks[].secret_file`, by webhook `name` (each name must exist in `config.webhooks`), e.g. `{alerts: {existingSecret: hush-webhooks, key: alerts}}` |
+| secrets.webhooks | object | `{}` | `webhooks[].secret_file`, by webhook `name` (each name must exist in `config.webhooks`, each entry needs `existingSecret` or `value`), e.g. `{alerts: {existingSecret: hush-webhooks, key: alerts}}` |
 | securityContext | object | read-only root filesystem, no privilege escalation, all capabilities dropped | Container security context |
 | service.annotations | object | `{}` | Service annotations |
+| service.externalTrafficPolicy | string | `""` | `Local` keeps the client's source address for NodePort/LoadBalancer Services (empty: Kubernetes' default, `Cluster`) |
+| service.loadBalancerSourceRanges | list | `[]` | CIDRs allowed to reach a LoadBalancer Service (empty: any) |
 | service.port | int | `80` | Service port (HTTP) |
 | service.type | string | `"ClusterIP"` | Service type |
 | serviceAccount.annotations | object | `{}` | Annotations |
@@ -268,9 +426,9 @@ Kubernetes: `>=1.30.0-0`
 | serviceMonitor.labels | object | `{}` | Extra labels (e.g. the Prometheus selector's `release`) |
 | serviceMonitor.scrapeTimeout | string | `"10s"` | Scrape timeout |
 | terminationGracePeriodSeconds | int | `40` | Must exceed Hush's `http.shutdown_timeout` (30s), or the graceful drain is cut short by SIGKILL; the chart checks it. |
-| test.image.digest | string | `"sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93"` | Digest |
+| test.image.pullPolicy | string | `"IfNotPresent"` | Pull policy |
 | test.image.repository | string | `"docker.io/curlimages/curl"` | curl image for the test pod |
-| test.image.tag | string | `"8.23.0"` | Tag |
+| test.image.tag | string | `"8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93"` | Tag and digest (`tag@sha256:...`, the form Dependabot updates) |
 | tolerations | list | `[]` | Tolerations |
 | topologySpreadConstraints | list | `[]` | Topology spread constraints (the pod's selector labels are filled in when `labelSelector` is omitted) |
 | valkey.affinity | object | `{}` | Affinity |
@@ -278,15 +436,14 @@ Kubernetes: `>=1.30.0-0`
 | valkey.auth.existingSecret | string | `""` | Existing Secret with the password Hush uses (`passwordKey`) and the matching ACL file (`aclKey`). Empty: the chart generates a password once (kept across upgrades via `lookup`). |
 | valkey.auth.passwordKey | string | `"password"` | Key of the password in existingSecret |
 | valkey.enabled | bool | `false` | Deploy the bundled Valkey |
-| valkey.image.digest | string | `"sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d"` | Digest (Chainguard's free tier only publishes `latest`; the digest pins it) |
 | valkey.image.pullPolicy | string | `"IfNotPresent"` | Pull policy |
 | valkey.image.repository | string | `"cgr.dev/chainguard/valkey"` | Valkey image (Chainguard, distroless) |
-| valkey.image.tag | string | `"latest"` | Tag |
+| valkey.image.tag | string | `"latest@sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d"` | Tag and digest (`tag@sha256:...`, the form Dependabot updates). Chainguard's free tier only publishes `latest`; the digest pins it. |
 | valkey.maxclients | int | `256` | Maximum clients |
-| valkey.maxmemory | string | `""` | Valkey's `maxmemory` (empty: 75% of `valkey.resources.limits.memory`) |
+| valkey.maxmemory | string | `""` | Valkey's `maxmemory`, a Kubernetes quantity (`200Mi`) or bytes, below the memory limit. Empty: 50% of `valkey.resources.limits.memory`, because an AOF rewrite forks Valkey and copy-on-write may duplicate the pages written meanwhile. |
 | valkey.nodeSelector | object | `{}` | Node selector |
-| valkey.persistence.size | string | `"2Gi"` | Size of the AOF volume |
-| valkey.persistence.storageClass | string | `""` | StorageClass (empty: the cluster default) |
+| valkey.persistence.size | string | `"2Gi"` | Size of the AOF volume. Fixed after the install (StatefulSet volumeClaimTemplate). |
+| valkey.persistence.storageClass | string | `""` | StorageClass (empty: the cluster default). Fixed after the install (StatefulSet volumeClaimTemplate). |
 | valkey.priorityClassName | string | `""` | PriorityClass name |
 | valkey.resources | object | requests 50m CPU / 128Mi, limits 1 CPU / 256Mi | Resources |
 | valkey.timeout | int | `300` | Close idle clients after this many seconds (must exceed Hush's `database.conn_max_idle_time`, which the chart sets to 4m) |

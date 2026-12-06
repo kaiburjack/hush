@@ -106,6 +106,7 @@ func run(args []string, o runOpts) int {
 	debug := fl.Bool("debug", false, "verbose logging (overrides log_level)")
 	health := fl.Bool("health-check", false, "check database and file storage connectivity and exit (0 = healthy)")
 	showVersion := fl.Bool("version", false, "print the version and exit")
+	exportDir := fl.String("export-assets", "", "write the UI's hashed /assets/ files and a manifest.json to this directory (for http.assets_url) and exit")
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
@@ -122,6 +123,12 @@ func run(args []string, o runOpts) int {
 		format = logging.FormatJSON
 	}
 	slog.SetDefault(logging.New(os.Stderr, format, &level))
+
+	if *exportDir != "" {
+		// No config, storage or sandbox: runs before any of them, so it
+		// can write to a mounted directory in the scratch image.
+		return exportAssets(*exportDir, o)
+	}
 
 	if *health {
 		if err := healthCheck(*cfgPath, o); err != nil {
@@ -574,6 +581,7 @@ func openStore(c config.Database) (store.Store, error) {
 		return store.OpenSQLite(c.Path)
 	case "redis":
 		return store.OpenRedisWith(store.RedisOptions{URL: c.URL, Username: c.Username, Password: c.Password,
+			SentinelUsername: c.SentinelUsername, SentinelPassword: c.SentinelPassword,
 			Prefix: c.Prefix, ConnMaxIdleTime: c.ConnMaxIdleTime.D()})
 	case "memory":
 		slog.Warn("using in-memory database: all secrets are lost on restart")
@@ -613,4 +621,15 @@ func listen(cfg config.Config, log *slog.Logger) (*connlimit.Listener, error) {
 	// Trusted proxies and load balancers carry many users: exempt from the
 	// per-IP cap (a PROXY client is checked once its header is read).
 	return connlimit.NewListener(ln, maxConns, cfg.HTTP.MaxConnectionsPerIP, connlimit.ExemptNets(exemptNets(cfg))), nil
+}
+
+// exportAssets runs -export-assets (exit 0 on success, 1 on any problem).
+func exportAssets(dir string, o runOpts) int {
+	m, err := server.ExportAssets(o.static, dir, version)
+	if err != nil {
+		slog.Error("export-assets failed", "dir", dir, "err", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(o.stdout, "exported %d files to %s (version %s, build %s)\n", len(m.Files), dir, m.Version, m.Build)
+	return 0
 }

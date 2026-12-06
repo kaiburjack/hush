@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
-# Smoke test for examples/compose: generates secrets, builds and starts the
-# stack, waits for Hush to report healthy, then checks with hush-cli that
+# Smoke test for examples/compose: generates secrets (if there are none),
+# builds and starts the stack, waits for Hush to report healthy, then checks
+# with hush-cli that
 #   - a one-time text secret opens once and is gone afterwards, and
 #   - a file secret round-trips byte for byte,
-# and finally takes the stack down again (volumes included).
+# and finally takes the stack down again (volumes included) and removes the
+# secrets it generated. It runs as its own compose project with its own image
+# tags, so your `hush` stack, its volumes and your hush:local image stay as
+# they are: it refuses to start when containers, volumes or networks of its
+# project name exist already, and only takes down the project it started.
 #
 #   scripts/compose-smoke.sh
 #
 # Environment:
 #   COMPOSE           compose command (default "docker compose"; e.g. "podman compose")
 #   ENGINE            container engine for inspect/logs (default "docker")
-#   PROJECT           compose project name (default hush-smoke, so an existing
-#                     "hush" stack and its volumes are never touched)
+#   HUSH_SMOKE_PROJECT  compose project name (default hush-smoke-<pid>, a new
+#                     one per run); must not exist yet (no containers, volumes
+#                     or networks with its label)
 #   HUSH_PORT         published port (default 1337)
 #   HEALTH_TIMEOUT    seconds to wait for "healthy" (default 300)
-#   COMPOSE_BUILD     1 (default): `up --build`; 0: use the already built
-#                     hush:local and hush-seaweedfs:local images (CI builds
-#                     them first with the buildx cache)
+#   HUSH_IMAGE        tag for the Hush image (default hush:smoke)
+#   SEAWEEDFS_IMAGE   tag for the SeaweedFS image (default hush-seaweedfs:smoke)
+#   COMPOSE_BUILD     1 (default): `up --build`, tagging the images above;
+#                     0: use the already built HUSH_IMAGE and SEAWEEDFS_IMAGE
+#                     (CI builds them first with the buildx cache)
 #   HUSH_SMOKE_URL    skip compose and only run the CLI checks against this URL
 #   HUSH_CLI          use this hush-cli binary instead of building one
 set -euo pipefail
@@ -25,29 +33,60 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 COMPOSE_DIR="$ROOT/examples/compose"
 read -r -a COMPOSE <<< "${COMPOSE:-docker compose}"
 ENGINE=${ENGINE:-docker}
-PROJECT=${PROJECT:-hush-smoke}
+# Not PROJECT: a variable that common is often exported for something else,
+# and this script deletes the project's volumes.
+PROJECT=${HUSH_SMOKE_PROJECT:-hush-smoke-$$}
+case "$PROJECT" in
+  *[!a-z0-9_-]* | [!a-z0-9]*)
+    echo "HUSH_SMOKE_PROJECT=$PROJECT: use lower-case letters, digits, - and _ (starting with a letter or digit)" >&2
+    exit 2 ;;
+esac
 export HUSH_PORT=${HUSH_PORT:-1337}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-300}
+HUSH_IMAGE=${HUSH_IMAGE:-hush:smoke}
+SEAWEEDFS_IMAGE=${SEAWEEDFS_IMAGE:-hush-seaweedfs:smoke}
+SECRETS="$COMPOSE_DIR/secrets"
+SECRET_FILES="redis_password valkey_acl s3_secret_key s3_admin_secret s3_identities"
 WORK=$(mktemp -d)
 STARTED=""
+MADE_SECRETS="" # "dir": created secrets/; "files": only the files in it
 
-compose() { (cd "$COMPOSE_DIR" && "${COMPOSE[@]}" -p "$PROJECT" "$@"); }
+# The example's compose file plus an override with this run's image tags
+# (docker-compose.yml's own hush:local stays untouched).
+cat > "$WORK/compose.override.yml" <<EOF
+services:
+  hush:
+    image: $HUSH_IMAGE
+  seaweedfs:
+    image: $SEAWEEDFS_IMAGE
+EOF
+compose() {
+  (cd "$COMPOSE_DIR" && "${COMPOSE[@]}" -p "$PROJECT" \
+    -f docker-compose.yml -f "$WORK/compose.override.yml" "$@")
+}
 
 cleanup() {
   rc=$?
   if [ -n "$STARTED" ]; then
     if [ "$rc" -ne 0 ]; then
-      echo "::group::compose ps / logs (failure)"
+      echo "::group::compose ps / logs (failure, exit $rc)"
       compose ps -a || true
       compose logs --no-color --tail=200 || true
       echo "::endgroup::"
     fi
     compose down --volumes --remove-orphans || true
   fi
-  rm -rf "$WORK"
+  case "$MADE_SECRETS" in
+    dir) rm -rf "${SECRETS:?}" ;;
+    files) for f in $SECRET_FILES; do rm -f "${SECRETS:?}/${f:?}"; done ;;
+  esac
+  rm -rf "${WORK:?}"
   exit "$rc"
 }
 trap cleanup EXIT
+# The EXIT trap then sees a non-zero status and prints the diagnostics.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -61,8 +100,22 @@ fi
 if [ -n "${HUSH_SMOKE_URL:-}" ]; then
   URL=$HUSH_SMOKE_URL
 else
-  URL="http://localhost:$HUSH_PORT"
-  if [ ! -e "$COMPOSE_DIR/secrets/redis_password" ]; then
+  # 127.0.0.1: compose publishes on 127.0.0.1 only, and "localhost" may
+  # resolve to ::1 first.
+  URL="http://127.0.0.1:$HUSH_PORT"
+  # `compose down --volumes` below removes everything of this project name:
+  # only ever a project this run starts, never one that exists already.
+  label="label=com.docker.compose.project=$PROJECT"
+  existing=$(
+    "$ENGINE" ps -aq --filter "$label"
+    "$ENGINE" volume ls -q --filter "$label"
+    "$ENGINE" network ls -q --filter "$label"
+  ) || fail "cannot list the containers, volumes and networks of project $PROJECT with $ENGINE"
+  if [ -n "$existing" ]; then
+    fail "compose project $PROJECT already has containers, volumes or networks; not touching them (remove them, or set HUSH_SMOKE_PROJECT to another name)"
+  fi
+  if [ ! -e "$SECRETS/redis_password" ]; then
+    if [ -e "$SECRETS" ]; then MADE_SECRETS=files; else MADE_SECRETS=dir; fi
     "$COMPOSE_DIR/init-secrets.sh"
   fi
   STARTED=1

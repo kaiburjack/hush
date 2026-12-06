@@ -248,8 +248,8 @@ func textSecret(e *env, n int, hdr ...string) resp {
 }
 
 // Signed-out creators get limits.max_secret_bytes_anonymous; signed-in
-// users and API tokens max_secret_bytes; replies to a request the full
-// limit even from a signed-out responder.
+// users and API tokens max_secret_bytes; replies to a request the limit of
+// the responder.
 func TestAnonymousSecretLimit(t *testing.T) {
 	t.Parallel()
 
@@ -295,9 +295,14 @@ func TestAnonymousSecretLimit(t *testing.T) {
 	if r := textSecret(tokEnv, 150_000, "Authorization", "Bearer "+parityToken); r.status != 201 {
 		t.Fatalf("API token: %d %s", r.status, r.body)
 	}
+	// Replies: the responder's limit (L2: a signed-out caller could
+	// otherwise answer their own request to lift it).
 	cr := createRequest(t, alice)
-	if r := respond(anon, cr.ID, "ciphertext", envelope(false, 150_000)); r.status != 201 {
+	if r := respond(anon, cr.ID, "ciphertext", envelope(false, 150_000)); r.status != 413 || errCode(r) != "too_large" {
 		t.Fatalf("anonymous reply over the anonymous limit: %d %s", r.status, r.body)
+	}
+	if r := respond(alice, cr.ID, "ciphertext", envelope(false, 150_000)); r.status != 201 {
+		t.Fatalf("signed-in reply over the anonymous limit: %d %s", r.status, r.body)
 	}
 	// Without sign-in configured, the message has no sign-in hint.
 	plain := newEnv(t, func(c *config.Config) { c.Limits.MaxSecretBytesAnonymous = 1000 })

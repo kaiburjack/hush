@@ -3,6 +3,8 @@ templates:
   - configmap.yaml
   - httproute.yaml
   - valkey-statefulset.yaml
+  - service.yaml
+  - pdb.yaml
 tests:
   - it: refuses several pods on SQLite
     template: configmap.yaml
@@ -71,6 +73,239 @@ tests:
       serviceMonitor.enabled: true
     asserts:
       - failedTemplate: {errorPattern: "needs config.metrics.enabled"}
+  - it: refuses a ServiceMonitor whose scrapes the NetworkPolicy would block
+    template: configmap.yaml
+    set:
+      config.metrics.enabled: true
+      serviceMonitor.enabled: true
+      networkPolicy.enabled: true
+      networkPolicy.ingressFrom: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}}]
+    asserts:
+      - failedTemplate: {errorPattern: "needs networkPolicy.metricsFrom"}
+  - it: refuses a loopback metrics address (the metrics Service could not reach it)
+    template: configmap.yaml
+    set:
+      config.metrics.enabled: true
+      config.metrics.addr: "127.0.0.1:9090"
+    asserts:
+      - failedTemplate: {errorPattern: "config.metrics.addr \\(127.0.0.1:9090\\) listens on loopback only"}
+  - it: refuses localhost as the metrics host
+    template: configmap.yaml
+    set:
+      config.metrics.enabled: true
+      config.metrics.addr: "localhost:9090"
+    asserts:
+      - failedTemplate: {errorPattern: "listens on loopback only"}
+  - it: refuses [::1] as the metrics host
+    template: configmap.yaml
+    set:
+      config.metrics.enabled: true
+      config.metrics.addr: "[::1]:9090"
+    asserts:
+      - failedTemplate: {errorPattern: "listens on loopback only"}
+  - it: accepts an explicit all-interfaces metrics address
+    template: configmap.yaml
+    set:
+      config.metrics.enabled: true
+      config.metrics.addr: "0.0.0.0:9090"
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "addr: 0.0.0.0:9090"}
+  - it: refuses HUSH_* variables in extraEnv
+    template: configmap.yaml
+    set:
+      extraEnv: [{name: TZ, value: UTC}, {name: HUSH_HTTP_SHUTDOWN_TIMEOUT, value: 5m}]
+    asserts:
+      - failedTemplate: {errorPattern: "extraEnv\\[1\\]: HUSH_HTTP_SHUTDOWN_TIMEOUT would override the chart's hush.yaml.*set the matching config.\\* key"}
+  - it: refuses HUSH_CONFIG in extraEnv
+    template: configmap.yaml
+    set:
+      extraEnv: [{name: HUSH_CONFIG, value: /tmp/other.yaml}]
+    asserts:
+      - failedTemplate: {errorPattern: "extraEnv\\[0\\]: HUSH_CONFIG"}
+  - it: refuses a file audit log outside the volumes
+    template: configmap.yaml
+    set:
+      config.audit.output: /var/log/hush/audit.ndjson
+    asserts:
+      - failedTemplate: {errorPattern: "config.audit.output \\(/var/log/hush/audit.ndjson\\) must be below /data"}
+  - it: refuses a file audit log below /data when the pod has no /data volume
+    template: configmap.yaml
+    set:
+      valkey.enabled: true
+      config.files.enabled: false
+      config.audit.output: /data/audit.ndjson
+    asserts:
+      - failedTemplate: {errorPattern: "config.audit.output \\(/data/audit.ndjson\\) must be below an extraVolumeMounts mountPath"}
+  - it: accepts a file audit log on the PVC
+    template: configmap.yaml
+    set:
+      config.audit.output: /data/audit/audit.ndjson
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "output: /data/audit/audit.ndjson"}
+  - it: accepts a file audit log on an extra volume without /data
+    template: configmap.yaml
+    set:
+      valkey.enabled: true
+      config.files.enabled: false
+      config.audit.output: /var/log/hush/audit.ndjson
+      extraVolumes: [{name: audit, emptyDir: {}}]
+      extraVolumeMounts: [{name: audit, mountPath: /var/log/hush}]
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "output: /var/log/hush/audit.ndjson"}
+  - it: accepts any audit output when the audit log is off
+    template: configmap.yaml
+    set:
+      config.audit: {enabled: false, output: /var/log/hush/audit.ndjson}
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "enabled: false"}
+  - it: refuses metrics on the main port
+    template: configmap.yaml
+    set:
+      config.metrics.enabled: true
+      config.metrics.addr: ":1337"
+    asserts:
+      - failedTemplate: {errorPattern: "must use another port than containerPort"}
+  - it: refuses a password in database.url
+    template: configmap.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "redis://:s3cret@redis:6379/0"
+    asserts:
+      - failedTemplate: {errorPattern: "config.database.url contains a password.*secrets.databasePassword"}
+  - it: refuses a user and password in database.url
+    template: configmap.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "rediss://hush:s3cret@redis:6380/0"
+    asserts:
+      - failedTemplate: {errorPattern: "config.database.url contains a password"}
+  - it: accepts a user name without a password in database.url
+    template: configmap.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "rediss://hush@redis:6380/0"
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses a database path off the volume (the root filesystem is read-only)
+    template: configmap.yaml
+    set:
+      config.database.path: /var/lib/hush.db
+    asserts:
+      - failedTemplate: {errorPattern: "config.database.path \\(/var/lib/hush.db\\) must be below /data"}
+  - it: refuses a relative file directory
+    template: configmap.yaml
+    set:
+      config.files.dir: files
+    asserts:
+      - failedTemplate: {errorPattern: "config.files.dir \\(files\\) must be an absolute, clean path"}
+  - it: refuses a database path that climbs out of /data
+    template: configmap.yaml
+    set:
+      config.database.path: /data/../etc/hush.db
+    asserts:
+      - failedTemplate: {errorPattern: "config.database.path \\(/data/../etc/hush.db\\) must be an absolute, clean path"}
+  - it: refuses a file directory with .. that stays below /data after cleaning
+    template: configmap.yaml
+    set:
+      config.files.dir: /data/x/../files
+    asserts:
+      - failedTemplate: {errorPattern: "config.files.dir \\(/data/x/../files\\) must be an absolute, clean path"}
+  - it: refuses an audit log path with .. out of an extra volume
+    template: configmap.yaml
+    set:
+      config.audit.output: /var/log/hush/../../../etc/audit.ndjson
+      extraVolumes: [{name: audit, emptyDir: {}}]
+      extraVolumeMounts: [{name: audit, mountPath: /var/log/hush}]
+    asserts:
+      - failedTemplate: {errorPattern: "config.audit.output \\(/var/log/hush/../../../etc/audit.ndjson\\) must be an absolute, clean path"}
+  - it: refuses non-clean paths (., //, trailing /)
+    template: configmap.yaml
+    set:
+      config.files.dir: /data/./files
+    asserts:
+      - failedTemplate: {errorPattern: "must be an absolute, clean path"}
+  - it: refuses a doubled slash
+    template: configmap.yaml
+    set:
+      config.database.path: /data//hush.db
+    asserts:
+      - failedTemplate: {errorPattern: "must be an absolute, clean path"}
+  - it: refuses a trailing slash
+    template: configmap.yaml
+    set:
+      config.files.dir: /data/files/
+    asserts:
+      - failedTemplate: {errorPattern: "must be an absolute, clean path"}
+  - it: refuses a database path on a readOnly extra mount
+    template: configmap.yaml
+    set:
+      config.database.path: /var/lib/hush/hush.db
+      extraVolumes: [{name: db, persistentVolumeClaim: {claimName: db}}]
+      extraVolumeMounts: [{name: db, mountPath: /var/lib/hush, readOnly: true}]
+    asserts:
+      - failedTemplate: {errorPattern: "config.database.path \\(/var/lib/hush/hush.db\\) is on the read-only mount /var/lib/hush"}
+  - it: refuses an audit log on a read-only PVC volume
+    template: configmap.yaml
+    set:
+      config.audit.output: /var/log/hush/audit.ndjson
+      extraVolumes: [{name: audit, persistentVolumeClaim: {claimName: audit, readOnly: true}}]
+      extraVolumeMounts: [{name: audit, mountPath: /var/log/hush}]
+    asserts:
+      - failedTemplate: {errorPattern: "is on the read-only mount /var/log/hush"}
+  - it: refuses a file directory on a Secret or ConfigMap volume (always read-only)
+    template: configmap.yaml
+    set:
+      config.files.dir: /etc/hush-files/files
+      extraVolumes: [{name: tls, secret: {secretName: tls}}]
+      extraVolumeMounts: [{name: tls, mountPath: /etc/hush-files}]
+    asserts:
+      - failedTemplate: {errorPattern: "config.files.dir \\(/etc/hush-files/files\\) is on the read-only mount /etc/hush-files"}
+  - it: refuses a path below /data on a read-only mount nested in it (the deepest mount decides)
+    template: configmap.yaml
+    set:
+      config.audit.output: /data/ro/audit.ndjson
+      extraVolumes: [{name: theme, configMap: {name: theme}}]
+      extraVolumeMounts: [{name: theme, mountPath: /data/ro}]
+    asserts:
+      - failedTemplate: {errorPattern: "is on the read-only mount /data/ro"}
+  - it: accepts an extra mount with readOnly false, and its mountPath with a trailing slash
+    template: configmap.yaml
+    set:
+      valkey.enabled: true
+      config.files.enabled: false
+      config.audit.output: /var/log/hush/audit.ndjson
+      extraVolumes: [{name: tls, secret: {secretName: tls}}, {name: audit, emptyDir: {}}]
+      extraVolumeMounts: [{name: tls, mountPath: /etc/hush/tls}, {name: audit, mountPath: /var/log/hush/, readOnly: false}]
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "output: /var/log/hush/audit.ndjson"}
+  - it: refuses a webhook secret entry without existingSecret or value
+    template: configmap.yaml
+    set:
+      config.webhooks: [{name: alerts, url: "https://x"}]
+      secrets.webhooks.alerts: {}
+    asserts:
+      - failedTemplate: {errorPattern: "secrets.webhooks.alerts needs existingSecret or value"}
+  - it: refuses loadBalancerSourceRanges on a ClusterIP Service
+    template: service.yaml
+    set:
+      service.loadBalancerSourceRanges: [10.0.0.0/8]
+    asserts:
+      - failedTemplate: {errorPattern: "needs service.type: LoadBalancer"}
+  - it: refuses externalTrafficPolicy on a ClusterIP Service
+    template: service.yaml
+    set:
+      service.externalTrafficPolicy: Local
+    asserts:
+      - failedTemplate: {errorPattern: "needs service.type NodePort or LoadBalancer"}
+  - it: refuses a PDB that could never let a pod go
+    template: pdb.yaml
+    set:
+      replicaCount: 2
+      valkey.enabled: true
+      config.files.enabled: false
+      podDisruptionBudget.minAvailable: 2
+    asserts:
+      - failedTemplate: {errorPattern: "minAvailable \\(2\\) must be below the pod count \\(2\\)"}
   - it: refuses an HTTPRoute without parentRefs
     template: httproute.yaml
     set:

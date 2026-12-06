@@ -7,22 +7,33 @@ import (
 	"time"
 
 	"github.com/HBTGmbH/hush/internal/blob"
+	"github.com/HBTGmbH/hush/internal/config"
 	"github.com/HBTGmbH/hush/internal/events"
 	"github.com/HBTGmbH/hush/internal/store"
 )
 
 // RunSweeper periodically removes expired records, deletes their blobs,
-// finalises receipts and emits expiry events. It blocks until ctx is done.
+// finalises receipts and emits expiry events (every interval); it re-derives
+// the max_total_bytes counter hourly and, with files.sweep, runs the file
+// sweep every files.sweep_interval (each also once at startup). It blocks
+// until ctx is done.
+//
+// files.sweep only gates the file sweep (SweepOrphanBlobs): record expiry,
+// the files deleted with their expiring secrets, quota release, upload
+// windows and request settling always run.
 func (s *Server) RunSweeper(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
-	var lastOrphan time.Time
+	var lastFiles, lastTotal time.Time
 	for {
 		s.SweepOnce(ctx)
-		if time.Since(lastOrphan) > time.Hour {
-			s.SweepOrphanBlobs(ctx, time.Hour)
+		if s.cfg.Files.Sweep && time.Since(lastFiles) >= s.cfg.Files.SweepInterval.D() {
+			s.SweepOrphanBlobs(ctx, config.BlobGrace)
+			lastFiles = time.Now()
+		}
+		if time.Since(lastTotal) > time.Hour {
 			s.RederiveTotalBytes(ctx)
-			lastOrphan = time.Now()
+			lastTotal = time.Now()
 		}
 		select {
 		case <-ctx.Done():
@@ -103,7 +114,13 @@ func (s *Server) sweepLegacyBlob(ctx context.Context, e blob.Entry, now time.Tim
 		if sr, derr := decodeRec[secretRec](rec); derr == nil {
 			exp = finalExpiry(sr, rec)
 		}
-		if merr := s.blobs.Migrate(ctx, e, exp); merr != nil {
+		// Deleted during the move? (A store failure: keep the file; the
+		// orphan sweep removes it after its expiry.)
+		gone := func(ctx context.Context) bool {
+			_, gerr := s.store.Get(ctx, store.KindSecret, id)
+			return errors.Is(gerr, store.ErrNotFound)
+		}
+		if merr := s.blobs.Migrate(ctx, e, exp, gone); merr != nil {
 			st.fail(merr, id)
 			return
 		}
@@ -147,125 +164,121 @@ func (s *Server) sweepKeyedBlob(ctx context.Context, e blob.Entry, now time.Time
 	st.expired++
 }
 
-// maxBlobScan bounds one pass over the blob store (orphan sweep, total
-// re-derivation): every loop over stored data is bounded (L7).
+// maxBlobScan bounds one pass over the blob store (orphan sweep): every
+// loop over stored data is bounded (L7).
 var maxBlobScan = 1_000_000
 
 var errScanCap = errors.New("blob scan cap reached")
 
 // RederiveTotalBytes recomputes the limits.max_total_bytes counter from
-// the stored secrets' text (every secret record, expired-but-unswept ones
-// included: the sweeper releases those), the stored files, and the
-// reservations of files not uploaded yet (no file; found through the
-// pending-file index). A keyed file counts with its stored size unless its
-// stored expiry (when the listing carries it) has passed; a legacy-named
-// file with its secret's declared size, if the secret still exists.
-// Pending records are read first: one that completes its upload during
-// the scan is then counted once, never zero times. A store that cannot
-// list its records (no store.KindScanner) keeps the counter as it is.
+// the stored secret records (expired-but-unswept ones included: the
+// sweeper releases those): each counts its text and declared file size,
+// exactly what its create reserved and its deletion releases (neither
+// changes while the secret lives).
+//
+// Secrets keep being created and deleted meanwhile, so the store reads
+// the counter and the records as of one instant T (store.SnapshotScanner:
+// SQLite's read transaction, the in-memory store's lock, Redis's scan
+// marks; none blocks writes for the scan), and the counter's error at T,
+// sum - counter, is added to it as an increment: the reservations and
+// releases made after T stay counted, once. What it cannot tell from drift
+// is an operation straddling T: a secret reserved before T but stored
+// after it, or deleted before T but released after it (the gap between two
+// store calls of one request), is miscounted by its size until the next
+// run. A store that cannot scan keeps the counter as it is.
+//
+// The correction is applied after the scan has ended (on Redis, after its
+// lease: another instance may then scan too, still reading the counter
+// without this correction, and compute the same one). So the counter
+// counts the corrections applied (R), and one applies only if R is what
+// its scan read: of two corrections computed from one uncorrected state,
+// the second is dropped (the next run makes up for any real drift).
 func (s *Server) RederiveTotalBytes(ctx context.Context) {
-	ks, ok := s.store.(store.KindScanner)
+	ss, ok := s.store.(store.SnapshotScanner)
 	if !ok || s.cfg.Limits.MaxTotalBytes <= 0 {
 		return
 	}
-	logErr := func(what string, err error) {
-		switch {
-		case errors.Is(err, errScanCap):
-			slog.Warn("re-derive total bytes: too many records to count in one pass; counter kept", "what", what)
-		case ctx.Err() == nil:
-			slog.Error("re-derive total bytes: "+what, "err", err)
-		}
-	}
-	var total int64
-	var counted []string
-	if s.blobs != nil {
-		pending, err := s.store.ListByOwner(ctx, store.KindSecret, pendingFileOwner)
-		if err != nil {
-			logErr("pending uploads", err)
-			return
-		}
-		if len(pending) >= store.ListLimit {
-			return // more pending uploads than one list holds: keep the counter
-		}
-		counted = make([]string, 0, len(pending))
-		for _, rec := range pending {
-			if sr, derr := decodeRec[secretRec](rec); derr == nil && sr.HasFile {
-				total += sr.FileSize
-				counted = append(counted, rec.ID)
-			}
-		}
-	}
+	var sum int64
 	seen := 0
-	err := ks.ScanKind(ctx, store.KindSecret, func(rec store.Record) error {
+	ref, found, err := ss.ScanSnapshot(ctx, store.KindQuota, totalBytesID, store.KindSecret, func(rec store.Record) error {
 		if seen++; seen > maxRecordScan {
 			return errScanCap
 		}
-		if sr, derr := decodeRec[secretRec](rec); derr == nil { // corrupt: size unknown, not counted
-			total += int64(len(sr.Ciphertext))
+		// Corrupt: size unknown, not counted.
+		if sr, derr := decodeRec[secretRec](rec); derr == nil {
+			sum += secretBytes(sr)
 		}
 		return nil
 	})
-	if err != nil {
-		logErr("secrets", err)
+	var before, applied int64
+	if err == nil && found {
+		var q *quotaRec
+		if q, err = decodeRec[quotaRec](ref); err == nil {
+			before, applied = q.N, q.R
+		}
+	}
+	switch {
+	case errors.Is(err, errScanCap):
+		slog.Warn("re-derive total bytes: too many records to count in one pass; counter kept")
+		return
+	case errors.Is(err, store.ErrScanBusy):
+		slog.Info("re-derive total bytes: another instance is re-deriving; skipped")
+		return
+	case err != nil:
+		if ctx.Err() == nil {
+			slog.Error("re-derive total bytes", "err", err)
+		}
 		return
 	}
-	if s.blobs != nil {
-		if total, err = s.storedFileBytes(ctx, total, counted); err != nil {
-			logErr("files", err)
-			return
-		}
+	delta := sum - before
+	if delta == 0 {
+		return
 	}
 	_, err = updateTyped(ctx, s.store, store.KindQuota, totalBytesID, func(cur *quotaRec, _ store.Record) (*quotaRec, *time.Time, error) {
-		if cur.N != total {
-			slog.Info("max_total_bytes counter re-derived", "was", cur.N, "now", total)
+		if cur.R != applied {
+			return nil, nil, errSkip // corrected since the scan's instant
 		}
-		cur.N = total
+		cur.N, cur.R = max(cur.N+delta, 0), cur.R+1
 		return cur, nil, nil
 	})
-	if errors.Is(err, store.ErrNotFound) {
-		err = s.store.Create(ctx, store.Record{Kind: store.KindQuota, ID: totalBytesID, Data: encodeRec(quotaRec{N: total}),
+	if errors.Is(err, store.ErrNotFound) && delta > 0 {
+		// Missing at T and still: nothing reserved or released since.
+		err = s.store.Create(ctx, store.Record{Kind: store.KindQuota, ID: totalBytesID, Data: encodeRec(quotaRec{N: delta, R: applied + 1}),
 			ExpiresAt: time.Now().Add(totalBytesTTL)})
 	}
-	if err != nil && !errors.Is(err, store.ErrExists) {
+	switch {
+	case err == nil:
+		slog.Info("max_total_bytes counter re-derived", "drift", -delta)
+	case errors.Is(err, errSkip):
+		slog.Info("re-derive total bytes: another instance corrected the counter meanwhile; skipped")
+	case errors.Is(err, store.ErrExists) || errors.Is(err, store.ErrNotFound):
+		// Created or removed meanwhile: the next run corrects it.
+	default:
 		slog.Error("re-derive total bytes", "err", err)
 	}
+}
+
+// totalCounter reads the max_total_bytes counter (0 when it does not exist).
+func (s *Server) totalCounter(ctx context.Context) (int64, error) {
+	rec, err := s.store.Get(ctx, store.KindQuota, totalBytesID)
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	q, err := decodeRec[quotaRec](rec)
+	if err != nil {
+		return 0, err
+	}
+	return q.N, nil
 }
 
 // maxRecordScan bounds the records one re-derivation reads (L7).
 var maxRecordScan = 1_000_000
 
-// storedFileBytes adds the stored files' bytes to total (files of the
-// pending records in counted are already in it).
-func (s *Server) storedFileBytes(ctx context.Context, total int64, counted []string) (int64, error) {
-	isCounted := s.blobs.Match(counted)
-	now := time.Now()
-	seen := 0
-	err := s.blobs.Scan(ctx, time.Time{}, func(e blob.Entry) error {
-		if seen++; seen > maxBlobScan {
-			return errScanCap // too many to re-derive in one pass: keep the counter
-		}
-		if isCounted(e) != "" {
-			return nil
-		}
-		if e.LegacyID == "" {
-			if e.Expires.IsZero() || now.Before(e.Expires) {
-				total += e.Size
-			}
-			return nil
-		}
-		sr, _, lerr := s.loadSecret(ctx, e.LegacyID)
-		if lerr == nil && sr.HasFile {
-			total += sr.FileSize
-		} else if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
-			return lerr
-		}
-		return nil
-	})
-	return total, err
-}
-
 // reopenRequest reopens a request whose file reply never finished
-// uploading (requests.reply_upload_window passed, or the reply expired):
+// uploading (limits.upload_window passed, or the reply expired):
 // the reply is gone, and the requester's link accepts a new response with
 // the same key.
 func (s *Server) reopenRequest(ctx context.Context, id, secretID string) {
@@ -274,7 +287,7 @@ func (s *Server) reopenRequest(ctx context.Context, id, secretID string) {
 			if cur.Status != reqFulfilling || cur.ResponseSecretID != secretID {
 				return nil, nil, errSkip
 			}
-			cur.Status, cur.ResponseSecretID, cur.EphemeralKey, cur.FulfilledAt = reqOpen, "", nil, nil
+			cur.Status, cur.ResponseSecretID, cur.EphemeralKey, cur.FulfilledAt, cur.ReplyStored = reqOpen, "", nil, nil, false
 			return cur, nil, nil
 		})
 		return err

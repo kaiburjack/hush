@@ -30,17 +30,21 @@ runs:
       with:
         go-version: ${{ steps.pins.outputs.go-version }}
         cache: false # its single key would be raced for by every job; see below
+    # One entry per family, Go version and dependency set: saved once (the
+    # cache action skips the save on an exact hit), so pushes to main don't
+    # add a gigabyte-sized entry each and evict the others (e.g. the nightly
+    # fuzz corpora) under the repository's cache limit. The dependencies'
+    # build objects, the expensive part, stay valid; Hush's own packages
+    # recompile. A new go.sum or Go version starts from the newest entry.
     - if: inputs.go-cache != ''
       uses: ./.github/actions/cache
       with:
         path: |
           ~/go/pkg/mod
           ~/.cache/go-build
-        # A new entry per saving run keeps the build cache current; restored
-        # from the newest one, preferably with the same dependencies.
-        key: go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'tools/**/go.sum') }}-${{ github.run_id }}
+        key: go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-${{ hashFiles('go.sum', 'tools/**/go.sum') }}
         restore-prefix: |
-          go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'tools/**/go.sum') }}-
+          go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-
           go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-
         save: ${{ inputs.save-cache }}
     - if: inputs.web-stub == 'true'

@@ -12,7 +12,9 @@ import {
   api,
   apiDeadlineMs,
   downloadEncrypted,
+  loadRuntimeConfig,
   parseRetryAfter,
+  resetRuntimeConfig,
   retryDelay,
   setTimeouts,
   transferIdleMs,
@@ -60,6 +62,7 @@ async function settle<T>(p: Promise<T>): Promise<{ ok: T } | { error: unknown }>
 beforeEach(() => {
   vi.useFakeTimers();
   setTimeouts(null);
+  resetRuntimeConfig();
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -170,6 +173,8 @@ describe("retry matrix", () => {
   });
 
   it(`gives up after ${MAX_RETRIES} retries`, async () => {
+    stubFetch(json({ error: "no such file" }, 404));
+    await loadRuntimeConfig(); // same-origin mode: config() then makes exactly one call per attempt
     stubFetch(err(503, "unavailable"));
     const p = settle(api.config());
     await vi.advanceTimersByTimeAsync(20_000);
@@ -231,9 +236,9 @@ describe("retry matrix", () => {
     ["open (burns one-time secrets)", () => api.openSecret("abc")],
     ["request code", () => api.requestCode("abc", "a@b.example")],
     ["verify code", () => api.verifyCode("abc", "a@b.example", "123456")],
-    ["create request", () => api.createRequest({ publicKey: "k", label: "", expiresIn: 60, responseExpiresIn: 60 })],
+    ["create request", () => api.createRequest({ publicKey: "k", replyVerifier: "v", label: "", expiresIn: 60, responseExpiresIn: 60 })],
     ["replace request key (PUT)", () => api.replaceRequestKey("req_1", "tok", "k")],
-    ["request reply", () => api.respondToRequest("req_1", { ciphertext: "c", ephemeralPublicKey: "e", hasFile: false, fileSize: 0 })],
+    ["request reply", () => api.respondToRequest("req_1", "reply-token", { ciphertext: "c", ephemeralPublicKey: "e", hasFile: false, fileSize: 0 })],
     ["cancel request", () => api.cancelRequest("req_1", "tok")],
     ["revoke receipt", () => api.revokeReceipt("tok")],
     ["revoke my secret", () => api.revokeMySecret("abc")],
@@ -327,6 +332,11 @@ class FakeXHR {
   }
   getResponseHeader(k: string) {
     return this.responseHeaders[k] ?? null;
+  }
+  getAllResponseHeaders() {
+    return Object.entries(this.responseHeaders)
+      .map(([k, v]) => `${k.toLowerCase()}: ${v}\r\n`)
+      .join("");
   }
   send() {
     this.sent = true;

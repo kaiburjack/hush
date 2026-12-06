@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { api, type MyRequest, type Receipt } from "../api";
 import { useRequestLabel } from "../components/requests";
 import { ErrorNotice, PageHeader, RowConfirm, SignInPrompt, Spinner, StatusPill } from "../components/ui";
+import { DELETE_OVERRIDES } from "../i18n/errors";
 import type { ReactNode } from "react";
 import { useConfig } from "../config";
 import { useI18n } from "../i18n/react";
@@ -155,7 +156,7 @@ export function DashboardPage() {
         </section>
       )}
       {/* A failed delete/cancel: last on the page, so the lists never move. Never auto-retried. */}
-      {actionError != null && <ErrorNotice error={actionError} />}
+      {actionError != null && <ErrorNotice error={actionError} overrides={DELETE_OVERRIDES} />}
     </div>
   );
 }
@@ -195,7 +196,17 @@ function MyRequestRow({ r, act, reload }: { r: MyRequest; act: (fn: () => Promis
               })
             } />
         )}
-        {stored && r.status !== "open" && r.status !== "fulfilling" && (
+        {stored && r.status === "fulfilled" && !stored.collected ? (
+          // A reply is waiting and this key is the only way to read it: forget only when confirmed.
+          <RowConfirm
+            label={t("dashboard.forgetKey")}
+            confirmLabel={t("dashboard.forgetUnread")}
+            onConfirm={() => {
+              forgetRequest(r.id);
+              reload();
+            }}
+          />
+        ) : stored && r.status !== "open" && r.status !== "fulfilling" && (
           <button
             type="button"
             className="btn btn-small btn-quiet"

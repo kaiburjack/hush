@@ -1,11 +1,80 @@
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import { distBuildId, withBuildMeta } from "./src/lib/buildId";
+
+/**
+ * Subresource Integrity on the built index.html: `integrity="sha384-…"` on the entry script and
+ * on stylesheet / modulepreload links, from the emitted files' bytes. A separately hosted UI's
+ * HTML doesn't come from Hush (README "Hosting the UI separately"), so the browser checks every
+ * asset against the HTML it was deployed with. Hush's embedded UI serves the same HTML (any
+ * integrity it renders is the same sha384 of the same bytes).
+ */
+function subresourceIntegrity(): Plugin {
+  let base = "/";
+  return {
+    name: "hush-sri",
+    apply: "build",
+    enforce: "post",
+    configResolved(c) {
+      base = c.base;
+    },
+    transformIndexHtml: {
+      order: "post",
+      handler(html, ctx) {
+        const bundle = ctx.bundle;
+        if (!bundle) return html;
+        return html.replace(/<(?:script|link)\b[^>]*>/g, (tag) => {
+          if (/\sintegrity=/.test(tag)) return tag;
+          if (tag.startsWith("<link") && !/\srel="(?:stylesheet|modulepreload)"/.test(tag)) return tag;
+          const url = /\s(?:src|href)="([^"]+)"/.exec(tag)?.[1];
+          if (!url?.startsWith(base)) return tag;
+          const out = bundle[url.slice(base.length)];
+          if (!out) return tag;
+          const bytes = out.type === "chunk" ? out.code : out.source;
+          const hash = createHash("sha384").update(bytes).digest("base64");
+          return tag.replace(/\s*\/?>$/, (end) => ` integrity="sha384-${hash}"${end}`);
+        });
+      },
+    },
+  };
+}
+
+/**
+ * `<meta name="hush-build" content="…">` in the built index.html: the ID of the bundle, computed
+ * like the server's X-Hush-Build (src/lib/buildId.ts), from the files as written. Embedded, Hush
+ * serves the same value (and fixes a tag that disagrees); hosted separately, it is the page's only
+ * baseline for noticing a new server build (src/lib/buildWatch.ts).
+ */
+function buildIdMeta(): Plugin {
+  let outDir = "";
+  return {
+    name: "hush-build-id",
+    apply: "build",
+    enforce: "post",
+    configResolved(c) {
+      outDir = resolve(c.root, c.build.outDir);
+    },
+    // After every file is on disk (public/ included): the ID covers exactly what dist/assets holds.
+    closeBundle: {
+      order: "post",
+      sequential: true,
+      handler() {
+        const index = resolve(outDir, "index.html");
+        writeFileSync(index, withBuildMeta(readFileSync(index, "utf8"), distBuildId(outDir)));
+      },
+    },
+  };
+}
 
 const backend = process.env.HUSH_BACKEND ?? "http://localhost:1337";
 const proxied = ["/api", "/auth", "/branding", "/mock-oidc", "/healthz"];
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), subresourceIntegrity(), buildIdMeta()],
   build: {
     outDir: "dist",
     emptyOutDir: true,

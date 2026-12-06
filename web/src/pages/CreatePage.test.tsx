@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,6 +27,9 @@ class FakeXHR {
   }
   setRequestHeader(k: string, v: string) {
     this.headers[k] = v;
+  }
+  getAllResponseHeaders() {
+    return "";
   }
   send(b: Blob) {
     uploads.push({ url: this.url, headers: this.headers, size: b.size });
@@ -155,17 +158,25 @@ describe("CreatePage", () => {
   it("refuses text that would exceed the size limit once encrypted", async () => {
     mount({ limits: { ...testConfig().limits, maxSecretBytes: 300 } });
     const ta = await screen.findByLabelText("Secret", { exact: true });
-    fireEvent.change(ta, { target: { value: "x".repeat(45) } });
-    expect(screen.getByRole("alert").textContent).toMatch(/The limit is 44 B/);
+    // 300 bytes of envelope leave 223 for the JSON-escaped text (77 bytes of header, salt, IV, tag and wrapping).
+    fireEvent.change(ta, { target: { value: "x".repeat(223) } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(ta, { target: { value: "x".repeat(224) } });
+    expect(screen.getByRole("alert").textContent).toMatch(/This text is 224 B\. The limit is 223 B/);
     expect((screen.getByRole("button", { name: "Encrypt and create link" }) as HTMLButtonElement).disabled).toBe(true);
     expect(ta.getAttribute("aria-invalid")).toBe("true");
+    // Escapes count as sent: 111 quotes are 222 bytes in JSON (fits), 112 are 224 (too long).
+    fireEvent.change(ta, { target: { value: '"'.repeat(111) + "x" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(ta, { target: { value: '"'.repeat(112) } });
+    expect(screen.getByRole("alert").textContent).toMatch(/This text is 224 B\. The limit is 223 B/);
   });
 
   it("signed out with sign-in available: the smaller anonymous limit applies, and the message offers signing in", async () => {
     mount({ auth: { ...testConfig().auth, enabled: true }, limits: { ...testConfig().limits, maxSecretBytes: 300, maxSecretBytesSignedIn: 2048 } });
     const ta = await screen.findByLabelText("Secret", { exact: true });
-    fireEvent.change(ta, { target: { value: "x".repeat(45) } });
-    expect(screen.getByRole("alert").textContent).toBe("This text is 45 B. The limit is 44 B; share it as a file instead. Sign in to share up to 1.8 KB of text.");
+    fireEvent.change(ta, { target: { value: "x".repeat(224) } });
+    expect(screen.getByRole("alert").textContent).toBe("This text is 224 B. The limit is 223 B; share it as a file instead. Sign in to share up to 1.9 KB of text.");
     expect((screen.getByRole("button", { name: "Encrypt and create link" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -176,14 +187,14 @@ describe("CreatePage", () => {
       limits: { ...testConfig().limits, maxSecretBytes: 300, maxSecretBytesSignedIn: 300 },
     });
     const ta = await screen.findByLabelText("Secret", { exact: true });
-    fireEvent.change(ta, { target: { value: "x".repeat(45) } });
+    fireEvent.change(ta, { target: { value: "x".repeat(224) } });
     expect(screen.getByRole("alert").textContent).not.toMatch(/Sign in/);
   });
 
   it("no sign-in hint when auth is off, even if the server reports a larger signed-in limit", async () => {
     mount({ limits: { ...testConfig().limits, maxSecretBytes: 300, maxSecretBytesSignedIn: 2048 } });
     const ta = await screen.findByLabelText("Secret", { exact: true });
-    fireEvent.change(ta, { target: { value: "x".repeat(45) } });
+    fireEvent.change(ta, { target: { value: "x".repeat(224) } });
     expect(screen.getByRole("alert").textContent).not.toMatch(/Sign in/);
   });
 
@@ -250,5 +261,49 @@ describe("CreatePage", () => {
     mount({ features: { ...testConfig().features, files: false } });
     await screen.findByLabelText("Secret", { exact: true });
     expect(screen.queryByRole("tab", { name: "File" })).toBeNull();
+  });
+
+  it("moves focus to the result's heading once the link is ready", async () => {
+    mount();
+    await userEvent.type(await screen.findByLabelText("Secret", { exact: true }), "s3cret");
+    await userEvent.click(screen.getByRole("button", { name: "Encrypt and create link" }));
+    const heading = await screen.findByRole("heading", { name: "Your link is ready" });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    // Next stop for the keyboard: the link itself.
+    await userEvent.tab();
+    expect(document.activeElement).toBe(screen.getByLabelText("Secret link"));
+  });
+
+  it("Text/File is a WAI-ARIA tablist: one tab stop, arrows/Home/End switch, a labelled tabpanel", async () => {
+    mount();
+    const text = await screen.findByRole("tab", { name: "Text" });
+    const file = screen.getByRole("tab", { name: "File" });
+    expect(text.getAttribute("tabindex")).toBe("0");
+    expect(file.getAttribute("tabindex")).toBe("-1");
+    const panel = screen.getByRole("tabpanel");
+    expect(text.getAttribute("aria-controls")).toBe(panel.id);
+    expect(panel.getAttribute("aria-labelledby")).toBe(text.id);
+    expect(within(panel).getByLabelText("Secret", { exact: true })).toBeTruthy();
+
+    text.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(document.activeElement).toBe(file);
+    expect(file.getAttribute("aria-selected")).toBe("true");
+    expect(file.getAttribute("tabindex")).toBe("0");
+    expect(text.getAttribute("tabindex")).toBe("-1");
+    expect(screen.getByRole("tabpanel").getAttribute("aria-labelledby")).toBe(file.id);
+    expect(within(screen.getByRole("tabpanel")).getByLabelText(/^Note/)).toBeTruthy();
+    await userEvent.keyboard("{ArrowRight}"); // wraps around
+    expect(document.activeElement).toBe(text);
+    expect(text.getAttribute("aria-selected")).toBe("true");
+    await userEvent.keyboard("{End}");
+    expect(document.activeElement).toBe(file);
+    await userEvent.keyboard("{Home}");
+    expect(document.activeElement).toBe(text);
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(document.activeElement).toBe(file);
+    // Tab leaves the tablist for the panel's content.
+    await userEvent.tab();
+    expect(document.activeElement?.closest("[role=tabpanel]")).toBeTruthy();
   });
 });

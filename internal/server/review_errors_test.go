@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -185,7 +186,11 @@ func quotaCounter(t *testing.T, st store.Store) string {
 	if err != nil {
 		return "(none)"
 	}
-	return string(q.Data)
+	n, err := decodeRec[quotaRec](q)
+	if err != nil {
+		return "(corrupt: " + string(q.Data) + ")"
+	}
+	return fmt.Sprintf(`{"n":%d}`, n.N) // the count only, not the re-derivations applied
 }
 
 // H1 (probe S1): the final uploading -> ready update fails after the blob

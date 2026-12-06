@@ -12,3 +12,7 @@ limits:
   allow_custom_expiry: false
 audit: { enabled: false }
 rate_limit: { enabled: false }
+
+# All Playwright workers connect from 127.0.0.1: lift the per-client connection
+# cap (default 64) so parallel workers are not reset.
+http: { max_connections_per_ip: 1024 }

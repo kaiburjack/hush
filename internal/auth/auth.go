@@ -78,6 +78,14 @@ type Auth struct {
 	secureF func(*http.Request) bool
 	mock    *MockProvider
 	tokens  []apiToken
+	// home is the separately hosted web UI (frontend_url; "" = the
+	// embedded UI at baseURL). listed: CORS origins that count as
+	// first-party (frontend_url's and http.cors.allowed_origins).
+	// crossSite: one of them is cross-site to baseURL, so the session
+	// cookie is SameSite=None.
+	home      string
+	listed    map[string]bool
+	crossSite bool
 	// httpClient carries every request to the IdP (discovery, JWKS, token
 	// exchange): bounded timeouts, so a slow provider cannot pin goroutines.
 	httpClient *http.Client
@@ -151,6 +159,54 @@ func New(cfg config.Auth, baseURL string, emit EmitFunc, revoked Revocations) (*
 
 func (a *Auth) Enabled() bool { return a.cfg.Enabled }
 
+// SetFrontend configures a separately hosted UI (docs/DESIGN.md
+// "Cross-origin UI"): home is frontend_url ("" for the embedded UI), origins
+// the CORS origins treated as first-party (exact, as normalised by config),
+// crossSite whether one of them is cross-site to the public URL.
+func (a *Auth) SetFrontend(home string, origins []string, crossSite bool) {
+	a.home = strings.TrimRight(home, "/")
+	a.listed = make(map[string]bool, len(origins))
+	for _, o := range origins {
+		a.listed[strings.ToLower(o)] = true
+	}
+	a.crossSite = crossSite
+	if a.mock != nil {
+		a.mock.SetFrontend(a.home)
+	}
+}
+
+// homeURL is where sign-in failures and sign-out lead: the separate UI's
+// home page, else "/" (the embedded UI).
+func (a *Auth) homeURL() string {
+	if a.home != "" {
+		return a.home + "/"
+	}
+	return "/"
+}
+
+// listedOrigin reports whether r carries the Origin of a first-party UI
+// (frontend_url or http.cors.allowed_origins). Browsers set Origin on every
+// CORS request; pages cannot forge it.
+func (a *Auth) listedOrigin(r *http.Request) bool {
+	o := r.Header.Get("Origin")
+	return o != "" && a.listed[strings.ToLower(strings.TrimRight(o, "/"))]
+}
+
+// foreign is foreignOrigin with the listed origins treated as first-party.
+func (a *Auth) foreign(r *http.Request) bool {
+	return !a.listedOrigin(r) && foreignOrigin(r, a.origin)
+}
+
+// sessionSameSite: Lax, unless a listed UI is cross-site (then None: a
+// browser sends a Lax cookie only on same-site requests; config validation
+// requires an https public_url, so the cookie is Secure).
+func (a *Auth) sessionSameSite() http.SameSite {
+	if a.crossSite {
+		return http.SameSiteNoneMode
+	}
+	return http.SameSiteLaxMode
+}
+
 // SetSecureFunc tells the authenticator how to detect HTTPS requests that
 // arrive through a trusted TLS-terminating proxy (X-Forwarded-Proto).
 func (a *Auth) SetSecureFunc(f func(*http.Request) bool) { a.secureF = f }
@@ -176,13 +232,32 @@ func (a *Auth) loginCookie(r *http.Request) string {
 	return "hush_login"
 }
 
+// setCookie sets the login-flow cookie: SameSite=Lax always (it is read on
+// the IdP's top-level redirect to the callback, which Lax allows).
 func (a *Auth) setCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/", MaxAge: maxAge, //nolint:gosec // G124: HttpOnly+SameSite=Lax; Secure on every HTTPS request (plain HTTP is only allowed on loopback by config validation)
-		HttpOnly: true, Secure: a.isSecure(r), SameSite: http.SameSiteLaxMode})
+	a.setCookieSameSite(w, r, name, value, maxAge, http.SameSiteLaxMode)
+}
+
+// setSessionCookie sets (or clears) the session cookie: SameSite=Lax, or
+// None when a listed UI is cross-site.
+func (a *Auth) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	a.setCookieSameSite(w, r, a.sessionCookie(r), value, maxAge, a.sessionSameSite())
+}
+
+func (a *Auth) setCookieSameSite(w http.ResponseWriter, r *http.Request, name, value string, maxAge int, sameSite http.SameSite) {
+	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/", MaxAge: maxAge, //nolint:gosec // G124: HttpOnly; SameSite=Lax, or None (then always Secure: cross-site UIs need an https public_url); Secure on every HTTPS request (plain HTTP is only allowed on loopback by config validation)
+		HttpOnly: true, Secure: a.isSecure(r) || sameSite == http.SameSiteNoneMode, SameSite: sameSite})
+}
+
+// Mux is where Routes registers its handlers (*http.ServeMux, or a wrapper
+// that also records the patterns).
+type Mux interface {
+	Handle(pattern string, handler http.Handler)
+	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
 }
 
 // Routes registers /auth/* (and /mock-oidc/* in mock mode).
-func (a *Auth) Routes(mux *http.ServeMux) {
+func (a *Auth) Routes(mux Mux) {
 	if !a.cfg.Enabled {
 		return
 	}
@@ -240,7 +315,7 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			if svc, presented, ok := a.bearer(r); presented {
 				// A bearer request is a machine client: never also a browser session.
 				res.service, res.badBearer = svc, !ok
-			} else if !foreignOrigin(r, a.origin) {
+			} else if !a.foreign(r) {
 				res = a.resolve(r)
 			}
 			if res.badBearer && strings.HasPrefix(r.URL.Path, "/api/") {
@@ -316,7 +391,7 @@ func (a *Auth) resolved(r *http.Request) resolved {
 	if svc, presented, ok := a.bearer(r); presented {
 		return resolved{service: svc, badBearer: !ok}
 	}
-	if foreignOrigin(r, a.origin) {
+	if a.foreign(r) {
 		return resolved{}
 	}
 	return a.resolve(r)
@@ -356,13 +431,24 @@ func (a *Auth) SetGrant(w http.ResponseWriter, r *http.Request, secretID, email 
 	if err != nil {
 		return err
 	}
-	http.SetCookie(w, &http.Cookie{Name: GrantCookieName(secretID), Value: v, Path: "/api/secrets/" + secretID, //nolint:gosec // G124: HttpOnly+SameSite=Strict; Secure on every HTTPS request (plain HTTP is only allowed on loopback)
-		MaxAge: int(GrantTTL.Seconds()), HttpOnly: true, Secure: a.isSecure(r), SameSite: http.SameSiteStrictMode})
+	c := &http.Cookie{Name: GrantCookieName(secretID), Value: v, Path: "/api/secrets/" + secretID,
+		MaxAge: int(GrantTTL.Seconds()), HttpOnly: true, Secure: a.isSecure(r), SameSite: http.SameSiteStrictMode}
+	if a.crossSite {
+		// A cross-site UI sets and sends it from its own pages (fetch):
+		// SameSite=None, partitioned under the UI's site (CHIPS), so no
+		// other top-level site ever sees it.
+		c.SameSite, c.Secure, c.Partitioned = http.SameSiteNoneMode, true, true
+	}
+	http.SetCookie(w, c) //nolint:gosec // G124: HttpOnly; SameSite=Strict, or None+Partitioned+Secure for a cross-site UI; Secure on every HTTPS request (plain HTTP is only allowed on loopback)
 	return nil
 }
 
-// Grant returns the email proven by a valid grant cookie for secretID, or "".
+// Grant returns the email proven by a valid grant cookie for secretID, or
+// "". Like the session, it is ignored on requests from foreign origins.
 func (a *Auth) Grant(r *http.Request, secretID string) string {
+	if a.foreign(r) {
+		return ""
+	}
 	c, err := r.Cookie(GrantCookieName(secretID))
 	if err != nil {
 		return ""
@@ -581,7 +667,7 @@ func (a *Auth) fail(w http.ResponseWriter, r *http.Request, status int, msg stri
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Sign-in failed</title>
 <body style="font-family:system-ui;max-width:32rem;margin:4rem auto;padding:0 1rem">
-<h1>Sign-in failed</h1><p>%s</p><p><a href="/">Back</a></p>`, htmlEscape(msg))
+<h1>Sign-in failed</h1><p>%s</p><p><a href="%s">Back</a></p>`, htmlEscape(msg), htmlEscape(a.homeURL()))
 }
 
 // maxProviderErrorBytes bounds the IdP "error" code kept in logs and audit
@@ -734,16 +820,19 @@ func (a *Auth) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.setCookie(w, r, a.loginCookie(r), "", -1)
-	a.setCookie(w, r, a.sessionCookie(r), v, int(ttl.Seconds()))
+	a.setSessionCookie(w, r, v, int(ttl.Seconds()))
 	a.emit(r, events.Event{Type: events.AuthLogin, Actor: events.Clip(email, events.MaxFieldBytes)})
-	http.Redirect(w, r, st.Next, http.StatusSeeOther)
+	// st.Next passed SafeNext (a path on our own origin): with a separate
+	// UI it is a path there.
+	http.Redirect(w, r, a.home+st.Next, http.StatusSeeOther)
 }
 
 var ErrCSRF = errors.New("missing X-Hush-Client header")
 
 func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
-	// Logout is state-changing: require the CSRF header or a same-origin Origin.
-	if r.Header.Get("X-Hush-Client") == "" && !sameOrigin(r, a.origin) {
+	// Logout is state-changing: require the CSRF header or a first-party
+	// Origin (our own, or a listed UI's).
+	if r.Header.Get("X-Hush-Client") == "" && !sameOrigin(r, a.origin) && !a.listedOrigin(r) {
 		http.Error(w, ErrCSRF.Error(), http.StatusForbidden)
 		return
 	}
@@ -766,7 +855,7 @@ func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
 		}
 		a.emit(r, events.Event{Type: events.AuthLogout, Actor: events.Clip(res.user.Email, events.MaxFieldBytes)})
 	}
-	a.setCookie(w, r, a.sessionCookie(r), "", -1)
+	a.setSessionCookie(w, r, "", -1)
 	target := a.logoutTarget(r.Context())
 	if r.Header.Get("X-Hush-Client") != "" { // fetch: let the SPA navigate
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -780,28 +869,34 @@ func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 // logoutTarget is where the browser goes after signing out: the IdP's
-// end_session_endpoint with logout_redirect, else the home page.
+// end_session_endpoint with logout_redirect, else the home page (the
+// separate UI's with frontend_url).
 func (a *Auth) logoutTarget(ctx context.Context) string {
+	home := a.homeURL()
 	if !a.cfg.LogoutRedirect {
-		return "/"
+		return home
 	}
 	if _, _, err := a.setup(a.clientCtx(ctx)); err != nil {
 		a.logger().Error("logout redirect: provider discovery failed", "err", err)
-		return "/"
+		return home
 	}
 	a.mu.Lock()
 	ep := a.endSession
 	a.mu.Unlock()
 	if ep == "" {
-		return "/"
+		return home
 	}
 	u, err := url.Parse(ep)
 	if err != nil {
-		return "/"
+		return home
+	}
+	back := a.baseURL + "/"
+	if a.home != "" {
+		back = a.home + "/"
 	}
 	q := u.Query()
 	q.Set("client_id", a.cfg.ClientID)
-	q.Set("post_logout_redirect_uri", a.baseURL+"/")
+	q.Set("post_logout_redirect_uri", back)
 	u.RawQuery = q.Encode()
 	return u.String()
 }

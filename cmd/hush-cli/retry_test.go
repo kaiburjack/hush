@@ -164,7 +164,8 @@ func TestRetryAfterBeyondBudgetFailsFast(t *testing.T) {
 }
 
 func TestNonIdempotentCallsAreNeverRetried(t *testing.T) {
-	// Not parallel: t.Chdir: the CLI saves files into the process working directory.
+	t.Parallel()
+
 	sleeps := fakeSleep(t)
 	// open → 503 outcome_unknown: one request, message shown, exit 2.
 	var o2 atomic.Int32
@@ -212,25 +213,6 @@ func TestNonIdempotentCallsAreNeverRetried(t *testing.T) {
 		t.Fatalf("create sent %d times", creates.Load())
 	}
 
-	// 503 on the file download (one-time token): one request.
-	var dl atomic.Int32
-	h6 := newHarness(t, nil, func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/file") {
-				dl.Add(1)
-				w.WriteHeader(503)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	})
-	path := writeFile(t, t.TempDir(), "f.bin", []byte("data"))
-	link = h6.mustSend("", nil, "--file", path)
-	t.Chdir(t.TempDir())
-	expectCode(t, h6.run("", nil, "open", link), exitServer, "503")
-	if dl.Load() != 1 {
-		t.Fatalf("download sent %d times", dl.Load())
-	}
 	if len(sleeps()) != 0 {
 		t.Fatalf("slept before a non-idempotent call: %v", sleeps())
 	}

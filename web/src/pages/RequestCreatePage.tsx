@@ -6,6 +6,7 @@ import { ExportPanel, RequestImport } from "../components/requests";
 import {
   CopyField,
   ErrorNotice,
+  ErrorSlot,
   Notice,
   PageHeader,
   ReadOnlyNotice,
@@ -17,11 +18,17 @@ import {
 } from "../components/ui";
 import { useConfig } from "../config";
 import type { MsgKey } from "../i18n/core";
-import { describeError } from "../i18n/errors";
+import { DELETE_OVERRIDES, describeError, longestErrorMessage } from "../i18n/errors";
 import { useI18n } from "../i18n/react";
-import { b64uDecode, b64uEncode, type Bytes } from "../crypto/encoding";
-import { generateLinkKey, sealEnvelope } from "../crypto/envelope";
-import { encodeRespondFragment, generateRequestKeyPair, publicKeyFingerprint } from "../crypto/request";
+import { b64uDecode, b64uEncode } from "../crypto/encoding";
+import {
+  deriveReplyToken,
+  deriveReplyVerifier,
+  encodeRespondFragment,
+  generateRequestKeyPair,
+  publicKeyFingerprint,
+  sealRequestTexts,
+} from "../crypto/request";
 import { formatDateTime, formatRelative } from "../lib/format";
 import { checkStatus, phaseOf, setStatus, useLocalRequests, type RequestPhase } from "../lib/requestStatus";
 import {
@@ -34,6 +41,8 @@ import {
   updateRequest,
   type StoredRequest,
 } from "../lib/requestStore";
+import { toTopBeforeSwap } from "../lib/scroll";
+import { useHoldReload } from "../lib/buildWatch";
 import { linkBase } from "../lib/secrets";
 
 /** Label limit in code points when the server doesn't say (features.maxLabelLength). */
@@ -46,23 +55,15 @@ interface Created {
   storageFailed: boolean;
 }
 
-/** Responder link for a stored request: `/r/{id}#{fp}[.{labelKey}]`. */
+/** Responder link for a stored request: `/r/{id}#{fp}.{labelKey}`. */
 export async function respondLink(rec: Pick<StoredRequest, "id" | "publicKey" | "labelKey">, base: string): Promise<string> {
   const fp = await publicKeyFingerprint(b64uDecode(rec.publicKey));
-  const fragment = encodeRespondFragment(fp, rec.labelKey ? b64uDecode(rec.labelKey) : null);
+  const fragment = encodeRespondFragment(fp, b64uDecode(rec.labelKey));
   return `${base}/r/${encodeURIComponent(rec.id)}#${fragment}`;
 }
 
-/**
- * Seals the label and note with a fresh label key. The label is ALWAYS sealed, even when empty,
- * and the key always travels in the link: a server can then never slip its own (unauthenticated)
- * label into a request. An empty note is omitted (the server contract keeps `note` optional).
- */
-export async function sealRequestText(label: string, note: string): Promise<{ label: string; note: string; labelKey: Bytes }> {
-  const labelKey = generateLinkKey();
-  const seal = async (t: string) => b64uEncode((await sealEnvelope({ v: 1, type: "text", text: t }, labelKey)).envelope);
-  return { label: await seal(label), note: note === "" ? "" : await seal(note), labelKey };
-}
+/** Seals the label and note with a fresh label key, each bound to its field (sealRequestTexts, §1.4). */
+export const sealRequestText = (label: string, note: string) => sealRequestTexts(label, note);
 
 /** Encrypts or decrypts: nothing happens on a page without WebCrypto (H4). */
 export function RequestCreatePage() {
@@ -75,7 +76,7 @@ export function RequestCreatePage() {
 
 function RequestCreatePageBody() {
   const cfg = useConfig();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const labelId = useId();
   const noteId = useId();
   const maxNote = cfg.features.maxNoteLength ?? 0;
@@ -90,6 +91,9 @@ function RequestCreatePageBody() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [created, setCreated] = useState<Created | null>(null);
+  // Typed input, key generation and the request being created, or keys this browser couldn't store
+  // (they exist only on this page).
+  useHoldReload(busy || (created ? created.storageFailed : label !== "" || note !== ""));
 
   if (cfg.features.readOnly || !cfg.features.requests) {
     return (
@@ -132,6 +136,8 @@ function RequestCreatePageBody() {
       const sealed = await sealRequestText(text, noteText);
       const res = await api.createRequest({
         publicKey: b64uEncode(kp.publicKey),
+        // Only the verifier: the reply token comes from the label key, which only the link carries.
+        replyVerifier: await deriveReplyVerifier(sealed.labelKey),
         label: sealed.label,
         ...(sealed.note ? { note: sealed.note } : {}),
         ...(canNotify && notify ? { notify: true } : {}),
@@ -153,7 +159,10 @@ function RequestCreatePageBody() {
       };
       const stored = saveRequest(rec);
       setStatus(rec.id, "open");
-      setCreated({ rec, link: await respondLink(rec, linkBase(cfg.linksUrl)), storageFailed: !stored });
+      const link = await respondLink(rec, linkBase(cfg.linksUrl));
+      // The result can arrive long after the click: swap it in at the top, shifting nothing.
+      await toTopBeforeSwap();
+      setCreated({ rec, link, storageFailed: !stored });
     } catch (err) {
       setError(err);
     } finally {
@@ -245,8 +254,15 @@ function RequestCreatePageBody() {
             <StableLabel current={busy ? t("request.creating") : t("request.create")} variants={[t("request.create"), t("request.creating")]} />
           </button>
         </div>
-        {/* After the button: an error arriving later pushes nothing on screen. Resubmitting is the retry. */}
-        {error != null && <ErrorNotice error={error} what="request" />}
+        {/* After the button, in space held from the click on: an error arriving later moves nothing
+            (not the list below). Resubmitting is the retry. */}
+        <ErrorSlot
+          active={busy || error != null}
+          longest={longestErrorMessage(lang, [t("request.outcomeUnknown")])}
+          signIn={cfg.auth.enabled ? "request" : undefined}
+        >
+          {error != null && <ErrorNotice error={error} what="request" overrides={{ outcome_unknown: "request.outcomeUnknown" }} />}
+        </ErrorSlot>
       </form>
       <LocalRequests />
     </div>
@@ -264,7 +280,7 @@ function CreatedView({ created, onAgain }: { created: Created; onAgain: () => vo
   if (cancelled) {
     return (
       <div className="page">
-        <PageHeader title={t("request.cancelledTitle")}>{t("request.cancelledBody")}</PageHeader>
+        <PageHeader key="cancelled" title={t("request.cancelledTitle")} focus>{t("request.cancelledBody")}</PageHeader>
         <div className="form-actions">
           <button type="button" className="btn" onClick={onAgain}>
             {t("request.makeAnother")}
@@ -277,7 +293,7 @@ function CreatedView({ created, onAgain }: { created: Created; onAgain: () => vo
   if (!exported) {
     return (
       <div className="page">
-        <PageHeader title={t("request.saveKeyTitle")}>{t("request.saveKeyBody")}</PageHeader>
+        <PageHeader key="save-key" title={t("request.saveKeyTitle")} focus>{t("request.saveKeyBody")}</PageHeader>
         <Notice tone="warn" title={t("request.exportFirstTitle")}>
           {t("request.exportFirstBody")}
         </Notice>
@@ -304,7 +320,7 @@ function CreatedView({ created, onAgain }: { created: Created; onAgain: () => vo
 
   return (
     <div className="page">
-      <PageHeader title={t("request.readyTitle")}>{t("request.readyBody")}</PageHeader>
+      <PageHeader key="ready" title={t("request.readyTitle")} focus>{t("request.readyBody")}</PageHeader>
       <section className="slip">
         <CopyField
           label={t("request.linkToSend")}
@@ -463,8 +479,11 @@ function LocalRequestRow({ rec, phase, linksUrl }: { rec: StoredRequest; phase: 
   const replace = useConfirmSwap();
   const [replacing, setReplacing] = useState(false);
   const [replaced, setReplaced] = useState(false);
+  useHoldReload(replacing); // new keys are generated and stored before the server learns them
 
-  const active = phase === "awaiting" || phase === "uploading" || phase === "provided";
+  // Unknown (still checking, or the lookup failed): may still be open, so Revoke, never Forget,
+  // which would drop the only key to a reply that may still come.
+  const active = phase === "awaiting" || phase === "uploading" || phase === "provided" || phase === null;
 
   /**
    * New keys are stored locally (and read back) BEFORE the server learns the new public key, so
@@ -480,7 +499,8 @@ function LocalRequestRow({ rec, phase, linksUrl }: { rec: StoredRequest; phase: 
         rec.id,
         { privateKey: b64uEncode(kp.ecPrivateKeyPkcs8), pqSeed: b64uEncode(kp.pqSeed), publicKey: b64uEncode(kp.publicKey) },
         (publicKey) => api.replaceRequestKey(rec.id, rec.manageToken, publicKey),
-        async () => (await api.getRequest(rec.id)).publicKey,
+        // Read as the responder does: with the reply token from the stored label key.
+        async () => (await api.getRequest(rec.id, await deriveReplyToken(b64uDecode(rec.labelKey)))).publicKey,
       );
       if (result.ok) {
         setReplaced(true);
@@ -581,7 +601,7 @@ function LocalRequestRow({ rec, phase, linksUrl }: { rec: StoredRequest; phase: 
               ? problem.cause !== undefined
                 ? describeError(problem.cause, {}, lang)
                 : null
-              : describeError(problem.error, {}, lang)}
+              : describeError(problem.error, DELETE_OVERRIDES, lang)}
           </Notice>
         </div>
       )}

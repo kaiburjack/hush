@@ -28,7 +28,7 @@ type requestRecord struct {
 	PQSeed      string // b64u 64-byte ML-KEM-768 seed
 	PublicKey   string // b64u requestPublicKey (1250 bytes)
 	ManageToken string
-	LabelKey    *string // b64u 32 bytes; null for old label-less browser requests
+	LabelKey    string // b64u 32 bytes: seals the label and note, and gives the reply token and MAC key
 	Label       string
 	Note        string // omitted when empty
 	CreatedAt   string
@@ -36,8 +36,9 @@ type requestRecord struct {
 	Collected   bool // omitted when false
 	Cancelled   bool // omitted when false
 
-	priv *hushcrypto.RequestPrivateKey // checked against PublicKey on load
-	pub  []byte
+	priv     *hushcrypto.RequestPrivateKey // checked against PublicKey on load
+	pub      []byte
+	labelKey []byte // LabelKey decoded
 }
 
 // marshal encodes the record like the browser's JSON.stringify: the same key
@@ -63,12 +64,7 @@ func (r *requestRecord) marshal() []byte {
 	str("pqSeed", r.PQSeed)
 	str("publicKey", r.PublicKey)
 	str("manageToken", r.ManageToken)
-	field("labelKey")
-	if r.LabelKey == nil {
-		b.WriteString("null")
-	} else {
-		jsQuote(&b, *r.LabelKey)
-	}
+	str("labelKey", r.LabelKey)
 	str("label", r.Label)
 	if r.Note != "" {
 		str("note", r.Note)
@@ -127,8 +123,10 @@ const maxKeyFileBytes = 256 << 10
 // (parseStoredRequest, then the check that both private parts rebuild the
 // public key). Errors name the problem but never echo key material.
 func parseRequestRecord(raw []byte) (*requestRecord, error) {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(hushcrypto.TrimASCIISpace(string(raw))), &top); err != nil || top == nil {
+	// Exact, unique names and valid UTF-8 (strictObject); trimmed like the
+	// browser's import (trimAscii: no vertical tab).
+	top, jerr := strictObject(bytes.Trim(raw, " \t\n\f\r"))
+	if jerr != nil {
 		return nil, errors.New("it is not a Hush request key (expected the JSON a browser exports on /request)")
 	}
 	var v float64
@@ -157,7 +155,11 @@ func parseRequestRecord(raw []byte) (*requestRecord, error) {
 		return nil
 	}
 	boolean := func(name string, dst *bool) error {
-		if m, ok := top[name]; ok && json.Unmarshal(m, dst) != nil {
+		if _, present := top[name]; !present {
+			return nil
+		}
+		var ok bool
+		if *dst, ok = jsonBool(top, name); !ok { // null too, as in the browser
 			return fmt.Errorf("the field %q is not true or false", name)
 		}
 		return nil
@@ -181,19 +183,23 @@ func parseRequestRecord(raw []byte) (*requestRecord, error) {
 	if err := boolean("cancelled", &r.Cancelled); err != nil {
 		return nil, err
 	}
+	// Every request has a label key: it seals the label and note, and the
+	// reply token and the reply MAC key come from it (DESIGN §1.4).
 	switch m, ok := top["labelKey"]; {
 	case !ok:
 		return nil, errors.New(`the field "labelKey" is missing`)
 	case string(m) == "null":
+		return nil, errors.New(`it has no label key ("labelKey": null), so its link can't be answered and its reply can't be verified; create a new request`)
 	default:
 		var lk string
 		if json.Unmarshal(m, &lk) != nil {
-			return nil, errors.New(`the field "labelKey" is not a string or null`)
+			return nil, errors.New(`the field "labelKey" is not a string`)
 		}
-		if b, err := hushcrypto.DecodeB64Strict(lk); err != nil || len(b) != hushcrypto.LinkKeySize {
+		b, err := hushcrypto.DecodeB64Strict(lk)
+		if err != nil || len(b) != hushcrypto.LinkKeySize {
 			return nil, errors.New(`the field "labelKey" is not a valid key`)
 		}
-		r.LabelKey = &lk
+		r.LabelKey, r.labelKey = lk, b
 	}
 	if !secretIDRe.MatchString(r.ID) {
 		return nil, errors.New(`the field "id" is not a valid request ID`)

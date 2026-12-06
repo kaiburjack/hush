@@ -1,0 +1,21 @@
+{{- $metricsPort := include "hush.metricsPort" . }}
+{{- if $metricsPort }}
+# /metrics on its own ClusterIP Service: in-cluster only, whatever
+# service.type the main Service has. The ServiceMonitor selects it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-metrics" (include "hush.fullname" . | trunc 55 | trimSuffix "-") }}
+  labels:
+    {{- include "hush.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "hush.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ $metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

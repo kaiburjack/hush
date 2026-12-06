@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,8 +12,10 @@ import {
   encodeRespondFragment,
   generateRequestKeyPair,
   publicKeyFingerprint,
+  deriveReplyToken,
   recoverResponseKey,
-  sealLabel,
+  sealRequestTexts,
+  verifyReplyMac,
   type RequestKeyPair,
 } from "../crypto/request";
 import { fakeServer, testConfig, type FakeServer } from "../test/server";
@@ -24,15 +26,17 @@ let srv: FakeServer;
 let kp: RequestKeyPair;
 
 async function setup(
-  opts: { label?: string; fragment?: (fp: string, labelKey: Uint8Array | null) => string; req?: Partial<PublicRequest>; config?: Partial<AppConfig> } = {},
+  opts: { label?: string; note?: string; fragment?: (fp: string, labelKey: Uint8Array | null) => string; req?: Partial<PublicRequest>; config?: Partial<AppConfig> } = {},
 ) {
-  const { ciphertext, labelKey } = await sealLabel(opts.label ?? "Please send the staging password");
+  const sealed = await sealRequestTexts(opts.label ?? "Please send the staging password", opts.note ?? "");
+  const { label: ciphertext, labelKey } = sealed;
   const fp = await publicKeyFingerprint(kp.publicKey);
   const frag = opts.fragment ? opts.fragment(fp, labelKey) : encodeRespondFragment(fp, labelKey);
   srv.on("GET /api/config", testConfig(opts.config));
   srv.on(`GET /api/requests/${ID}`, {
     id: ID,
     label: ciphertext,
+    ...(sealed.note ? { note: sealed.note } : {}),
     publicKey: b64uEncode(kp.publicKey),
     expiresAt: new Date(Date.now() + 86400e3).toISOString(),
     status: "open",
@@ -49,6 +53,7 @@ async function setup(
       </MemoryRouter>
     </ConfigProvider>,
   );
+  return { labelKey };
 }
 
 beforeEach(async () => {
@@ -64,7 +69,7 @@ afterEach(() => {
 describe("RespondPage", () => {
   it("verifies the key fingerprint, decrypts the label, and encrypts the reply to the requester", async () => {
     srv.on(`POST /api/requests/${ID}/response`, { secretId: "resp_1234567", uploadToken: null });
-    await setup();
+    const { labelKey } = await setup();
     expect(await screen.findByRole("heading", { name: "alice@example.com is asking for a secret" })).toBeTruthy();
     expect(await screen.findByText("Please send the staging password")).toBeTruthy();
     expect(screen.queryByText(/isn't signed in/)).toBeNull();
@@ -73,9 +78,17 @@ describe("RespondPage", () => {
 
     await userEvent.type(screen.getByLabelText("Secret", { exact: true }), "hunter2");
     await userEvent.click(screen.getByRole("button", { name: "Encrypt and send" }));
-    expect(await screen.findByRole("heading", { name: "Sent" })).toBeTruthy();
+    const sent = await screen.findByRole("heading", { name: "Sent" });
+    // Focus lands on the new view's heading (announced), not on <body>.
+    await waitFor(() => expect(document.activeElement).toBe(sent));
 
     const post = srv.calls.find((c) => c.method === "POST")!;
+    // The reply token from the link's label key, in a header (never the URL), on both calls (§1.4).
+    const token = await deriveReplyToken(labelKey);
+    const get = srv.calls.find((c) => c.method === "GET" && c.url.endsWith(`/api/requests/${ID}`))!;
+    expect(get.headers.get("X-Reply-Token")).toBe(token);
+    expect(post.headers.get("X-Reply-Token")).toBe(token);
+    expect(srv.calls.some((c) => c.url.includes(token))).toBe(false);
     const body = post.body as { ciphertext: string; ephemeralPublicKey: string; hasFile: boolean; fileSize: number };
     expect(post.headers.get("X-Hush-Client")).toBe("1");
     expect(body).toMatchObject({ hasFile: false, fileSize: 0 });
@@ -86,31 +99,49 @@ describe("RespondPage", () => {
     expect(material[0]).toBe(2);
     const k = await recoverResponseKey(ID, kp.ecPrivateKeyPkcs8, kp.pqSeed, material);
     const { payload } = await openEnvelope(b64uDecode(body.ciphertext), k);
-    expect(payload).toEqual({ v: 1, type: "text", text: "hunter2" });
+    expect(payload).toMatchObject({ v: 1, type: "text", text: "hunter2" });
+    // With the MAC the requester checks, over this request and the reply's key material.
+    await verifyReplyMac(labelKey, ID, material, payload.replyMac);
+    await expect(verifyReplyMac(labelKey, "req_OTHERONE", material, payload.replyMac)).rejects.toThrow();
+    expect(Object.keys(payload)).toEqual(["v", "type", "text", "replyMac"]);
   });
 
-  it("replies get the signed-in text limit even when the responder is signed out", async () => {
+  it("a signed-out responder gets the anonymous text limit, and is told signing in allows more", async () => {
     srv.on(`POST /api/requests/${ID}/response`, { secretId: "resp_1234567", uploadToken: null });
     const limits = { ...testConfig().limits, maxSecretBytes: 300, maxSecretBytesSignedIn: 1000 };
     await setup({ config: { limits, auth: { ...testConfig().auth, enabled: true } } });
     const ta = await screen.findByLabelText("Secret", { exact: true });
-    // Over the anonymous create limit (300), well under the reply limit (1000).
-    fireEvent.change(ta, { target: { value: "x".repeat(500) } });
+    // 300 B of envelope: less the envelope's own 77 B and the reply MAC's 57 B.
+    fireEvent.change(ta, { target: { value: "x".repeat(166) } });
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(ta.getAttribute("aria-invalid")).toBe("false");
-    // Over the reply limit: refused, with no sign-in hint (signing in wouldn't help).
-    fireEvent.change(ta, { target: { value: "x".repeat(745) } });
-    expect(screen.getByRole("alert").textContent).toMatch(/The limit is 744 B; share it as a file instead\.$/);
+    // Over the anonymous limit (the server would answer 413): refused in the form.
+    fireEvent.change(ta, { target: { value: "x".repeat(167) } });
+    expect(screen.getByRole("alert").textContent).toBe(
+      "This text is 167 B. The limit is 166 B; share it as a file instead. Sign in to share up to 866 B of text.",
+    );
+    expect(ta.getAttribute("aria-invalid")).toBe("true");
     await userEvent.click(screen.getByRole("button", { name: "Encrypt and send" }));
     expect(srv.count(`POST /api/requests/${ID}/response`)).toBe(0);
+  });
+
+  it("a signed-in responder gets the full limit, with no sign-in hint", async () => {
+    const limits = { ...testConfig().limits, maxSecretBytes: 1000, maxSecretBytesSignedIn: 1000 };
+    await setup({
+      config: { limits, auth: { ...testConfig().auth, enabled: true }, user: { email: "b@example.com", name: "B" } as AppConfig["user"] },
+    });
+    const ta = await screen.findByLabelText("Secret", { exact: true });
+    fireEvent.change(ta, { target: { value: "x".repeat(500) } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(ta, { target: { value: "x".repeat(867) } });
+    expect(screen.getByRole("alert").textContent).toMatch(/The limit is 866 B; share it as a file instead\.$/);
   });
 
   it("an older server without maxSecretBytesSignedIn: replies use maxSecretBytes", async () => {
     const { maxSecretBytesSignedIn: _, ...older } = { ...testConfig().limits, maxSecretBytes: 300 };
     await setup({ config: { limits: older } });
     const ta = await screen.findByLabelText("Secret", { exact: true });
-    fireEvent.change(ta, { target: { value: "x".repeat(45) } });
-    expect(screen.getByRole("alert").textContent).toMatch(/The limit is 44 B/);
+    fireEvent.change(ta, { target: { value: "x".repeat(167) } });
+    expect(screen.getByRole("alert").textContent).toMatch(/The limit is 166 B/);
   });
 
   it("refuses to encrypt when the server's public key doesn't match the link", async () => {
@@ -136,7 +167,7 @@ describe("RespondPage", () => {
   it("refuses an old 65-byte P-256-only key even when the link's fingerprint matches it", async () => {
     const v1 = kp.publicKey.slice(1, 66);
     const fp = await publicKeyFingerprint(v1);
-    await setup({ req: { publicKey: b64uEncode(v1) }, fragment: () => fp });
+    await setup({ req: { publicKey: b64uEncode(v1) }, fragment: (_fp, lk) => `${fp}.${b64uEncode(lk!)}` });
     expect(await screen.findByText("This request may have been tampered with")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Encrypt and send" })).toBeNull();
     expect(srv.calls.some((c) => c.method === "POST")).toBe(false);
@@ -172,9 +203,11 @@ describe("RespondPage", () => {
     expect(screen.queryByLabelText("Secret", { exact: true })).toBeNull();
   };
 
-  it("shows no form when the link lacks the label key", async () => {
+  it("shows no form when the link lacks the label key, and asks the server nothing", async () => {
     await setup({ fragment: (fp) => fp });
     await noForm(/doesn't include the key/);
+    // Without the label key there is no reply token, so nothing to ask the server with.
+    expect(srv.count(`GET /api/requests/${ID}`)).toBe(0);
   });
 
   it("shows no form when the label doesn't open with the link's key (wrong key)", async () => {
@@ -183,26 +216,50 @@ describe("RespondPage", () => {
   });
 
   it("shows no form when the server swapped the label", async () => {
-    const other = await sealLabel("Send me the prod password instead");
-    await setup({ req: { label: other.ciphertext } });
+    const other = await sealRequestTexts("Send me the prod password instead", "");
+    await setup({ req: { label: other.label } });
     await noForm(/couldn't be decrypted/);
   });
 
   it("shows no form when the server swapped the note", async () => {
-    const other = await sealLabel("injected note");
-    await setup({ req: { note: other.ciphertext } });
+    const other = await sealRequestTexts("x", "injected note");
+    await setup({ req: { note: other.note } });
     await noForm(/couldn't be decrypted/);
+  });
+
+  it("shows the label and the note when both open as their own fields", async () => {
+    await setup({ label: "LABEL-TEXT", note: "NOTE-TEXT" });
+    expect(await screen.findByText("LABEL-TEXT")).toBeTruthy();
+    expect(screen.getByText("NOTE-TEXT")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Encrypt and send" })).toBeTruthy();
+  });
+
+  it("shows no form when the server swapped the label and the note of the same request", async () => {
+    const both = await sealRequestTexts("LABEL-TEXT", "NOTE-TEXT");
+    await setup({
+      fragment: (fp) => encodeRespondFragment(fp, both.labelKey),
+      req: { label: both.note, note: both.label },
+    });
+    await noForm(/couldn't be decrypted/);
+    expect(screen.queryByText("NOTE-TEXT")).toBeNull();
+  });
+
+  it("shows no form when the server dropped the note", async () => {
+    const both = await sealRequestTexts("LABEL-TEXT", "IMPORTANT NOTE");
+    await setup({ fragment: (fp) => encodeRespondFragment(fp, both.labelKey), req: { label: both.label } });
+    await noForm(/couldn't be decrypted/);
+    expect(screen.queryByText("LABEL-TEXT")).toBeNull();
   });
 
   it("shows no form when the server added a label to a label-less request", async () => {
     const key = new Uint8Array(32).fill(7);
-    const injected = await sealLabel("Also include the root password");
-    await setup({ label: "", fragment: (fp) => encodeRespondFragment(fp, key), req: { label: injected.ciphertext } });
+    const injected = await sealRequestTexts("Also include the root password", "");
+    await setup({ label: "", fragment: (fp) => encodeRespondFragment(fp, key), req: { label: injected.label } });
     await noForm(/couldn't be decrypted/);
   });
 
   it("says when no message was included", async () => {
-    await setup({ label: "", fragment: (fp) => encodeRespondFragment(fp, new Uint8Array(32).fill(1)) });
+    await setup({ label: "" });
     expect(await screen.findByText("No message was included.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Encrypt and send" })).toBeTruthy();
   });
@@ -269,8 +326,10 @@ describe("RespondPage", () => {
   });
 
   it("explains unknown requests", async () => {
+    // Unknown, or a token that doesn't match (the server answers both the same): not_found.
     srv.on("GET /api/config", testConfig());
-    window.history.replaceState(null, "", `/r/nope#x`);
+    const fp = await publicKeyFingerprint(kp.publicKey);
+    window.history.replaceState(null, "", `/r/nope#${encodeRespondFragment(fp, new Uint8Array(32).fill(3))}`);
     render(
       <ConfigProvider>
         <MemoryRouter initialEntries={[`/r/nope`]}>

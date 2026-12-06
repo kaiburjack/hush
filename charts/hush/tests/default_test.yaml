@@ -12,6 +12,10 @@ templates:
 release:
   name: rel
   namespace: ns
+# A fixed appVersion: release-please bumps Chart.yaml, and the image tag
+# default must not tie this suite to the current release.
+chart:
+  appVersion: 9.9.9
 tests:
   - it: renders one pod with Recreate rollouts and the hardened pod spec
     template: deployment.yaml
@@ -32,20 +36,65 @@ tests:
       - equal: {path: 'spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
       - equal: {path: 'spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation', value: false}
       - equal: {path: 'spec.template.spec.containers[0].securityContext.capabilities.drop', value: [ALL]}
-      - equal: {path: 'spec.template.spec.containers[0].image', value: ghcr.io/hbtgmbh/hush:0.0.0}
-  - it: probes /healthz (startup, liveness) and /readyz (readiness)
+      - equal: {path: 'spec.template.spec.containers[0].image', value: ghcr.io/hbtgmbh/hush:9.9.9}
+  - it: probes /livez (startup, liveness; never the store) and /readyz (readiness)
     template: deployment.yaml
     asserts:
-      - equal: {path: 'spec.template.spec.containers[0].startupProbe.httpGet.path', value: /healthz}
-      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet.path', value: /healthz}
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.httpGet.path', value: /livez}
+      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet.path', value: /livez}
       - equal: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet.path', value: /readyz}
       - notExists: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet.scheme'}
-  - it: switches the probes to HTTPS with tls.cert
+  - it: gives the startup probe startup_timeout (60s) plus 30s
     template: deployment.yaml
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.failureThreshold', value: 45}
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.periodSeconds', value: 2}
+  - it: derives the startup probe's budget from a longer startup_timeout
+    template: deployment.yaml
+    set:
+      config.startup_timeout: 5m
+    asserts:
+      # (300s + 30s) / 2s
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.failureThreshold', value: 165}
+  - it: rounds the startup budget up and follows the period
+    template: deployment.yaml
+    set:
+      config.startup_timeout: 1m30s
+      probes.startup.periodSeconds: 7
+    asserts:
+      # ceil((90s + 30s) / 7s)
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.failureThreshold', value: 18}
+  - it: keeps an explicit startup failureThreshold
+    template: deployment.yaml
+    set:
+      probes.startup.failureThreshold: 10
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.failureThreshold', value: 10}
+  - it: refuses a startup_timeout it cannot read
+    template: deployment.yaml
+    set:
+      config.startup_timeout: 1.5m
+    asserts:
+      - failedTemplate: {errorPattern: "config.startup_timeout \"1.5m\": use a Go duration"}
+  - it: switches the probes and the helm test to HTTPS with tls.cert
     set:
       config.tls: {cert: /tls/tls.crt, key: /tls/tls.key}
     asserts:
       - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet.scheme', value: HTTPS}
+        template: deployment.yaml
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.httpGet.scheme', value: HTTPS}
+        template: deployment.yaml
+      - contains: {path: 'spec.containers[0].env', content: {name: BASE, value: "https://rel-hush:80"}}
+        template: tests/test-connection.yaml
+      - contains: {path: 'spec.containers[0].env', content: {name: CURL_OPTS, value: --insecure}}
+        template: tests/test-connection.yaml
+  - it: sets deployment annotations (e.g. for Reloader)
+    template: deployment.yaml
+    set:
+      deploymentAnnotations:
+        secret.reloader.stakater.com/reload: hush-tls
+    asserts:
+      - equal: {path: 'metadata.annotations["secret.reloader.stakater.com/reload"]', value: hush-tls}
   - it: sets HUSH_CONFIG and GOMEMLIMIT (80% of the memory limit), no secrets in env
     template: deployment.yaml
     asserts:
@@ -66,6 +115,21 @@ tests:
       goMemLimit: 300MiB
     asserts:
       - contains: {path: 'spec.template.spec.containers[0].env', content: {name: GOMEMLIMIT, value: 300MiB}}
+  - it: labels the pods with the app version, not the chart version (a chart-only upgrade must not restart them)
+    template: deployment.yaml
+    chart:
+      version: 1.2.3
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: hush
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/managed-by: Helm
+            app.kubernetes.io/part-of: hush
+            app.kubernetes.io/version: 9.9.9
+            app.kubernetes.io/component: server
+      - equal: {path: 'metadata.labels["helm.sh/chart"]', value: hush-1.2.3}
   - it: rolls the pods when the config changes
     template: deployment.yaml
     asserts:
@@ -102,6 +166,28 @@ tests:
               path: /data/hush.db
             files:
               dir: /data/files
+  - it: uses the configured database path and file directory on the volume
+    set:
+      config.database.path: /data/db/secrets.db
+      config.files.dir: /data/blobs
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "database:\n  path: /data/db/secrets.db\n"}
+        template: configmap.yaml
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "files:\n  dir: /data/blobs\n"}
+        template: configmap.yaml
+      - contains: {path: 'spec.template.spec.containers[0].volumeMounts', content: {name: data, mountPath: /data}}
+        template: deployment.yaml
+      # The path comes from hush.yaml only, never from an environment override.
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: HUSH_DATABASE_PATH}, any: true}
+        template: deployment.yaml
+  - it: accepts a database path on an extra volume
+    template: configmap.yaml
+    set:
+      config.database.path: /var/lib/hush/hush.db
+      extraVolumes: [{name: db, persistentVolumeClaim: {claimName: db}}]
+      extraVolumeMounts: [{name: db, mountPath: /var/lib/hush/}]
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "path: /var/lib/hush/hush.db"}
   - it: passes the process sandbox switches through to hush.yaml
     template: configmap.yaml
     set:
@@ -147,6 +233,41 @@ tests:
     asserts:
       - equal: {path: 'metadata.annotations["helm.sh/hook"]', value: test}
       - matchRegex: {path: 'spec.containers[0].image', pattern: "^docker.io/curlimages/curl:[0-9.]+@sha256:[a-f0-9]{64}$"}
+      - equal: {path: 'spec.containers[0].imagePullPolicy', value: IfNotPresent}
+      - contains: {path: 'spec.containers[0].env', content: {name: BASE, value: "http://rel-hush:80"}}
       - equal: {path: 'spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
       - equal: {path: spec.automountServiceAccountToken, value: false}
       - matchRegex: {path: 'spec.containers[0].args[0]', pattern: "/api/config"}
+  - it: passes the test image's pull policy through
+    template: tests/test-connection.yaml
+    set:
+      test.image.pullPolicy: Always
+    asserts:
+      - equal: {path: 'spec.containers[0].imagePullPolicy', value: Always}
+  - it: takes a tag with its digest as the test image
+    template: tests/test-connection.yaml
+    set:
+      test.image.tag: 9.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    asserts:
+      - equal: {path: 'spec.containers[0].image', value: "docker.io/curlimages/curl:9.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111"}
+  - it: exposes a LoadBalancer with the client's address and source ranges
+    template: service.yaml
+    set:
+      service.type: LoadBalancer
+      service.externalTrafficPolicy: Local
+      service.loadBalancerSourceRanges: [203.0.113.0/24]
+    asserts:
+      - equal: {path: spec.externalTrafficPolicy, value: Local}
+      - equal: {path: spec.loadBalancerSourceRanges, value: [203.0.113.0/24]}
+  - it: sets neither for a ClusterIP Service
+    template: service.yaml
+    asserts:
+      - notExists: {path: spec.externalTrafficPolicy}
+      - notExists: {path: spec.loadBalancerSourceRanges}
+  - it: refuses a digest on top of a tag that has one
+    template: deployment.yaml
+    set:
+      image.tag: 1.2.3@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      image.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - failedTemplate: {errorPattern: "already has a digest; unset the digest"}

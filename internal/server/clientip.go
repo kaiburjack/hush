@@ -228,7 +228,9 @@ func (s *Server) peerTrusted(r *http.Request) bool {
 // directly, via a trusted PROXY protocol load balancer whose v2 header says
 // the client used TLS (PP2_TYPE_SSL), or via a trusted proxy that says so in
 // client_ip.proto_header (X-Forwarded-Proto by default; Forwarded's proto=
-// for header: Forwarded).
+// for header: Forwarded). Like the address headers, only the rightmost
+// value counts (the closest proxy's): a client-sent "https" left of it is
+// ignored.
 func (s *Server) secureRequest(r *http.Request) bool {
 	if r.TLS != nil || proxyprotocol.ClientTLS(r.Context()) {
 		return true
@@ -243,7 +245,19 @@ func (s *Server) secureRequest(r *http.Request) bool {
 	if proto == "Forwarded" {
 		return strings.EqualFold(s.forwardedProto(r), "https")
 	}
-	return strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get(proto), ",")[0]), "https")
+	return strings.EqualFold(lastValue(r.Header.Values(proto)), "https")
+}
+
+// lastValue returns the rightmost comma-separated element of the last
+// header line: the value the trusted proxy (the closest one) set or
+// appended. Anything left of it may have come from the client, as for the
+// address headers.
+func lastValue(vals []string) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	v := vals[len(vals)-1]
+	return strings.TrimSpace(v[strings.LastIndexByte(v, ',')+1:])
 }
 
 // forwardedProto returns the proto= of the Forwarded element that names

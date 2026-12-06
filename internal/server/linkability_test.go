@@ -55,7 +55,7 @@ func TestPIILinkability(t *testing.T) {
 	if r := bob.do("POST", "/api/secrets/"+rs.ID+"/open", nil); r.status != 200 {
 		t.Fatalf("bob open %d %s", r.status, r.body)
 	}
-	if r := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600, "notify": true}); r.status != 201 {
+	if r := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600, "notify": true}); r.status != 201 {
 		t.Fatalf("request: %d %s", r.status, r.body)
 	}
 	rs0.mu.Lock()

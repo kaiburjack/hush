@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"testing"
 	"time"
+
+	"github.com/HBTGmbH/hush/internal/config"
 )
 
 // fileState reads a secret's file state straight from the store.
@@ -112,7 +116,9 @@ func TestUploadConflictCodes(t *testing.T) {
 	e := newEnv(t, nil)
 	payload := []byte("0123456789abcdef")
 	c := createFile(t, e, false, len(payload))
-	mutateSecret(t, e, c.ID, func(sr *secretRec) { sr.FileState = fileUploading }) // no local attempt
+	mutateSecret(t, e, c.ID, func(sr *secretRec) { // no local attempt: another instance's, recent
+		sr.FileState, sr.UploadAttempt, sr.UploadProgress = fileUploading, "other", time.Now()
+	})
 	r := e.do("PUT", "/api/secrets/"+c.ID+"/file", payload, "X-Upload-Token", *c.UploadToken)
 	if r.status != 409 || !bytes.Contains(r.body, []byte(`"code":"upload_in_progress"`)) || r.header.Get("Retry-After") == "" {
 		t.Fatalf("in progress: %d %v %s", r.status, r.header, r.body)
@@ -121,5 +127,98 @@ func TestUploadConflictCodes(t *testing.T) {
 	r = e.do("PUT", "/api/secrets/"+c.ID+"/file", payload, "X-Upload-Token", *c.UploadToken)
 	if r.status != 409 || !bytes.Contains(r.body, []byte(`"code":"already_uploaded"`)) {
 		t.Fatalf("already uploaded: %d %s", r.status, r.body)
+	}
+}
+
+// trickle is an upload body that sends one byte every gap.
+type trickle struct {
+	data []byte
+	gap  time.Duration
+}
+
+func (b *trickle) Read(p []byte) (int, error) {
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	time.Sleep(b.gap)
+	p[0], b.data = b.data[0], b.data[1:]
+	return 1, nil
+}
+
+// A slow but progressing upload that runs longer than
+// http.transfer_idle_timeout is not taken over by a second PUT on another
+// instance (sharing the store): the takeover counts from the attempt's last
+// progress, not its start, so there are never two writers.
+func TestSlowUploadNotTakenOverElsewhere(t *testing.T) {
+	t.Parallel()
+
+	for name, mk := range storeBackends() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			st := mk(t)
+			shared := func(c *config.Config) { c.HTTP.TransferIdleTimeout = config.Duration(400 * time.Millisecond) }
+			a, b := newEnvWith(t, st, shared), newEnvWith(t, st, shared)
+			payload := bytes.Repeat([]byte("s"), 30) // 1.5 s at a byte per 50 ms
+			c := createFile(t, a, false, len(payload))
+			req, err := http.NewRequestWithContext(t.Context(), "PUT", a.ts.URL+"/api/secrets/"+c.ID+"/file", &trickle{data: payload, gap: 50 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = int64(len(payload))
+			req.Header.Set("X-Hush-Client", "1")
+			req.Header.Set("X-Upload-Token", *c.UploadToken)
+			slow := make(chan int, 1)
+			go func() {
+				res, err := a.client.Do(req)
+				if err != nil {
+					t.Errorf("slow upload: %v", err)
+					slow <- 0
+					return
+				}
+				_ = res.Body.Close() // the status is what counts
+				slow <- res.StatusCode
+			}()
+			// Well past transfer_idle_timeout (and staleUploadAfter) since
+			// the slow attempt started, while it is still sending.
+			time.Sleep(900 * time.Millisecond)
+			other := bytes.Repeat([]byte("o"), len(payload))
+			if r := b.do("PUT", "/api/secrets/"+c.ID+"/file", other, "X-Upload-Token", *c.UploadToken); r.status != 409 || errCode(r) != "upload_in_progress" {
+				t.Fatalf("second writer: %d %s", r.status, r.body)
+			}
+			if code := <-slow; code != 204 {
+				t.Fatalf("slow upload: %d", code)
+			}
+			if got := a.download(c.ID); !bytes.Equal(got, payload) {
+				t.Fatalf("stored %q", got)
+			}
+		})
+	}
+}
+
+// An upload that keeps progressing for longer than
+// http.transfer_idle_timeout gets its answer: the read progress also
+// extends the write deadline, which used to expire during the upload and
+// drop the 204 of a stored file.
+func TestLongUploadGetsItsAnswer(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, func(c *config.Config) { c.HTTP.TransferIdleTimeout = config.Duration(300 * time.Millisecond) })
+	payload := bytes.Repeat([]byte("s"), 20) // 1 s at a byte per 50 ms
+	c := createFile(t, e, false, len(payload))
+	req, err := http.NewRequestWithContext(t.Context(), "PUT", e.ts.URL+"/api/secrets/"+c.ID+"/file", &trickle{data: payload, gap: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(len(payload))
+	req.Header.Set("X-Hush-Client", "1")
+	req.Header.Set("X-Upload-Token", *c.UploadToken)
+	res, err := e.client.Do(req)
+	if err != nil {
+		t.Fatalf("no answer: %v (file state %s)", err, fileState(t, e, c.ID))
+	}
+	_ = res.Body.Close() // the status is what counts
+	if res.StatusCode != 204 {
+		t.Fatalf("status %d", res.StatusCode)
 	}
 }

@@ -342,7 +342,7 @@ func TestReadOnlyEverywhere(t *testing.T) {
 		body any
 	}{
 		{"POST", "/api/secrets", map[string]any{"ciphertext": envelope(false, 64), "expiresIn": 3600}},
-		{"POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600}},
+		{"POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600}},
 		{"POST", "/api/requests/" + cr.ID + "/response", map[string]any{"ciphertext": envelope(false, 64), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1}},
 		{"PUT", "/api/secrets/" + c.ID + "/file", []byte("0123456789abcdef")},
 	} {

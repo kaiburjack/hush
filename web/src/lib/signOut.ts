@@ -4,12 +4,18 @@
  * sessionStorage: per tab, so it doesn't leak into other tabs or survive the browser.
  */
 import { api } from "../api";
+import { forgetFragments } from "./fragment";
 
 const KEY = "hush:logout-revocation-failed";
 
-/** Signs out and returns where to go next. */
-export async function signOut(logoutUrl: string): Promise<string> {
+/**
+ * Signs out and returns where to go next. The tab's stored link fragments (keys, receipt tokens,
+ * request link keys; lib/fragment) are dropped with the session, except `keepFragmentFor`: the
+ * page that signs out only to come straight back with another account (a secret for someone else).
+ */
+export async function signOut(logoutUrl: string, keepFragmentFor?: string): Promise<string> {
   const { redirect, revoked } = await api.logout(logoutUrl);
+  forgetFragments(keepFragmentFor);
   try {
     if (revoked === false) sessionStorage.setItem(KEY, "1");
     else sessionStorage.removeItem(KEY);

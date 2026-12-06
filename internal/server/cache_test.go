@@ -92,8 +92,9 @@ func TestCachePolicyEveryRouteClass(t *testing.T) {
 		{"hashed asset gzip 304", "GET", "/assets/big-2.js", []string{"Accept-Encoding", "gzip", "If-None-Match", gz.gzET}, 304, ccImmutable, true, true},
 		{"hashed asset identity 304", "GET", "/assets/big-2.js", []string{"Accept-Encoding", "identity", "If-None-Match", gz.etag}, 304, ccImmutable, true, true},
 		{"index", "GET", "/", []string{"Accept-Encoding", "identity"}, 200, ccHTML, true, false},
-		{"spa secret route", "GET", "/s/abc", []string{"Accept-Encoding", "identity"}, 200, ccHTML, true, false},
-		{"spa request route", "GET", "/r/abc", []string{"Accept-Encoding", "identity"}, 200, ccHTML, true, false},
+		{"spa secret route", "GET", "/s/abc", []string{"Accept-Encoding", "identity"}, 200, ccPrivate, true, false},
+		{"spa request route", "GET", "/r/abc", []string{"Accept-Encoding", "identity"}, 200, ccPrivate, true, false},
+		{"spa secret route 304", "GET", "/s/abc", []string{"Accept-Encoding", "identity", "If-None-Match", e2.srv.indexA.etag}, 304, ccPrivate, true, false},
 		{"index 304", "GET", "/", []string{"Accept-Encoding", "identity", "If-None-Match", e2.srv.indexA.etag}, 304, ccHTML, true, false},
 		{"favicon", "GET", "/favicon.svg", nil, 200, ccRevalidate, true, false},
 		{"branding versioned", "GET", "/branding/custom.css?v=" + cssV, nil, 200, ccImmutable, true, false},
@@ -108,6 +109,7 @@ func TestCachePolicyEveryRouteClass(t *testing.T) {
 		{"api 404", "GET", "/api/secrets/nope", nil, 404, ccAPI, false, false},
 		{"api unknown", "GET", "/api/zzz", nil, 404, ccAPI, false, false},
 		{"auth redirect", "GET", "/auth/login", nil, 302, ccAPI, false, false},
+		{"livez", "GET", "/livez", nil, 200, ccNoStore, false, false},
 		{"healthz", "GET", "/healthz", nil, 200, ccNoStore, false, false},
 		{"readyz", "GET", "/readyz", nil, 200, ccNoStore, false, false},
 		{"mock idp page", "GET", "/mock-oidc/authorize", nil, 400, ccNoStore, false, false},
@@ -195,6 +197,11 @@ func TestCachePolicyEveryRouteClass(t *testing.T) {
 	if !strings.Contains(ready.body, `"status":"draining"`) {
 		t.Errorf("readyz body %s", ready.body)
 	}
+	// /livez (liveness) never touches the store: still 200 with the store
+	// failing and while draining.
+	if r := cacheFetch(t, e.ts.URL, "GET", "/livez", ""); r.status != 200 || r.body != "ok" || r.h.Get("Cache-Control") != ccNoStore {
+		t.Errorf("livez during a store outage and drain: %d %v %s", r.status, r.h, r.body)
+	}
 }
 
 // C7: http.html_cdn_max_age adds edge-cache headers to the shell only.
@@ -202,12 +209,18 @@ func TestHTMLCDNMaxAge(t *testing.T) {
 	t.Parallel()
 
 	e := newEnv(t, func(c *config.Config) { c.HTTP.HTMLCDNMaxAge = config.Duration(60e9) })
-	r := cacheFetch(t, e.ts.URL, "GET", "/s/x", "")
+	r := cacheFetch(t, e.ts.URL, "GET", "/", "")
 	if r.h.Get("CDN-Cache-Control") != "public, max-age=60" || r.h.Get("Surrogate-Control") != "max-age=60" || r.h.Get("Cache-Control") != ccHTML {
 		t.Fatalf("%v", r.h)
 	}
-	for _, p := range []string{"/assets/app-1.js", "/api/config", "/favicon.svg"} {
+	for _, p := range []string{"/assets/app-1.js", "/favicon.svg"} {
 		if h := cacheFetch(t, e.ts.URL, "GET", p, "").h; h.Get("CDN-Cache-Control") != "" || h.Get("Surrogate-Control") != "" {
+			t.Errorf("%s: edge headers %v", p, h)
+		}
+	}
+	// Pages and API paths that may carry an ID: never stored by an edge.
+	for _, p := range []string{"/s/x", "/api/config"} {
+		if h := cacheFetch(t, e.ts.URL, "GET", p, "").h; h.Get("CDN-Cache-Control") != ccNoStore || h.Get("Surrogate-Control") != ccNoStore {
 			t.Errorf("%s: edge headers %v", p, h)
 		}
 	}

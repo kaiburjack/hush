@@ -3,10 +3,13 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"mime"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -61,9 +64,13 @@ func jsonFieldNames(dst any) map[string]bool {
 // strictScan walks the token stream: no duplicate or case-variant keys in
 // any object, top-level keys must match dst's field names exactly, and
 // nothing may follow the value.
+//
+// It reads data in place (a bytes.Buffer lets jsontext parse without
+// copying) and never materialises string values, only object keys: a large
+// ciphertext costs one validating pass and no allocation. The options are
+// those of encoding/json's Decoder, which this scan used to run on.
 func strictScan(data []byte, fields map[string]bool) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
+	dec := jsontext.NewDecoder(bytes.NewBuffer(data), json.DefaultOptionsV1())
 	type frame struct {
 		obj    bool
 		keys   map[string]bool
@@ -72,8 +79,8 @@ func strictScan(data []byte, fields map[string]bool) error {
 	var stack []*frame
 	top := true
 	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
+		tok, err := dec.ReadToken()
+		if errors.Is(err, io.EOF) {
 			if len(stack) != 0 {
 				return io.ErrUnexpectedEOF
 			}
@@ -85,12 +92,13 @@ func strictScan(data []byte, fields map[string]bool) error {
 		if len(stack) == 0 && !top {
 			return errTrailing
 		}
+		kind := tok.Kind()
 		var cur *frame
 		if len(stack) > 0 {
 			cur = stack[len(stack)-1]
 		}
 		if cur != nil && cur.obj && cur.expect {
-			if d, ok := tok.(json.Delim); ok && d == '}' {
+			if kind == '}' {
 				stack = stack[:len(stack)-1]
 				top = false
 				if len(stack) > 0 && stack[len(stack)-1].obj {
@@ -98,7 +106,7 @@ func strictScan(data []byte, fields map[string]bool) error {
 				}
 				continue
 			}
-			key, _ := tok.(string)
+			key := tok.String() // jsontext only yields strings as names
 			folded := strings.ToLower(key)
 			if cur.keys[folded] {
 				return errors.New("duplicate field " + strconv.Quote(events.Clip(key, 64)))
@@ -111,19 +119,61 @@ func strictScan(data []byte, fields map[string]bool) error {
 			continue
 		}
 		top = false
-		switch tok {
-		case json.Delim('{'):
+		switch kind {
+		case '{':
 			stack = append(stack, &frame{obj: true, keys: map[string]bool{}, expect: true})
 			continue
-		case json.Delim('['):
+		case '[':
 			stack = append(stack, &frame{})
 			continue
-		case json.Delim('}'), json.Delim(']'):
+		case '}', ']':
 			stack = stack[:len(stack)-1]
+		default: // a scalar
 		}
 		// A value finished: an enclosing object expects a key next.
 		if len(stack) > 0 && stack[len(stack)-1].obj {
 			stack[len(stack)-1].expect = true
+		}
+	}
+}
+
+// strictUnmarshal decodes data (already checked by strictScan: one value,
+// nothing after it) into dst as encoding/json's Decoder with
+// DisallowUnknownFields does, but in place: the Decoder would first copy
+// the value into a buffer of its own, grown in steps.
+func strictUnmarshal(data []byte, dst any) error {
+	return jsonv2.Unmarshal(data, dst, json.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true))
+}
+
+// bodyPrealloc caps the buffer allocated up front for a declared
+// Content-Length: a client that declares a large body and then sends
+// nothing pins no more than this.
+const bodyPrealloc = 64 << 10
+
+// readBody reads body to its end. A declared length (Content-Length, or
+// -1) sizes the buffer so that a large body costs one or two allocations
+// and large reads instead of io.ReadAll's many small steps.
+func readBody(body io.Reader, declared int64) ([]byte, error) {
+	if declared <= 0 {
+		return io.ReadAll(body)
+	}
+	// +1: room for the read that reports EOF.
+	buf := make([]byte, 0, min(declared, bodyPrealloc)+1)
+	for {
+		if len(buf) == cap(buf) {
+			want := 2 * cap(buf)
+			if int64(cap(buf)) <= declared {
+				want = int(min(int64(want), declared+1))
+			}
+			buf = slices.Grow(buf, want-len(buf))
+		}
+		n, err := body.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return buf, err
 		}
 	}
 }

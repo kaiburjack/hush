@@ -1,18 +1,21 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react";
+import { flushSync } from "react-dom";
 import { Link, useLocation } from "react-router";
 import { ApiError, api, type SecretStatus } from "../api";
 import { useConfig } from "../config";
 import type { Bytes } from "../crypto/encoding";
 import { DecryptError, type FilePayload, type Payload, type SecretKeys } from "../crypto/envelope";
-import { describeError, type ErrorOverrides } from "../i18n/errors";
+import { UiError, describeError, type ErrorOverrides } from "../i18n/errors";
 import { useI18n, type I18n } from "../i18n/react";
+import { useHoldReload } from "../lib/buildWatch";
+import { heldSecrets, pendingOpens } from "../lib/heldSecrets";
 import { formatBytes, formatDateTime, formatRelative } from "../lib/format";
 import { keyFromPaste } from "../lib/fragment";
 import { signOut } from "../lib/signOut";
 import { safeFileName } from "../lib/validate";
 import { decryptSecret, downloadAndDecryptFile, fetchSecret, saveBlob, type FetchedSecret } from "../lib/secrets";
 import { PasswordField } from "./fields";
-import { CopyButton, ErrorNotice, Notice, ProgressBar, Spinner, StableLabel } from "./ui";
+import { CopyButton, ErrorNotice, Notice, ProgressBar, ReservedMessage, Spinner, StableLabel } from "./ui";
 
 /** Why opening needs an identity first (DESIGN §4.5). */
 type Gate = "signin" | "recipient" | "not_recipient";
@@ -33,8 +36,11 @@ type State =
   | { s: "ready"; status: Known }
   | { s: "opening"; status: Known }
   | { s: "gated"; status: Known; gate: Gate }
-  | { s: "locked"; status: Known; fetched: FetchedSecret; problem: string | null; busy: boolean }
+  /** `resumed`: fetched while the user was on another page, and shown again on coming back. */
+  | { s: "locked"; status: Known; fetched: FetchedSecret; problem: string | null; busy: boolean; resumed?: boolean }
   | { s: "text"; payload: Payload & { type: "text" } }
+  /** A request reply without a valid MAC (§1.4): opened (so gone from the server) but never shown. */
+  | { s: "unverified" }
   | {
       s: "file";
       payload: FilePayload;
@@ -65,23 +71,53 @@ function describeFileError(t: I18n["t"], e: unknown, canRetry: boolean, oneTime:
   const what =
     e instanceof DecryptError && (e.reason === "wrong_key" || e.reason === "malformed")
       ? t("open.fileIncomplete")
-      : describeError(e, { timeout: "err.downloadStalled", network: "err.downloadInterrupted" });
+      : describeError(e, { timeout: "err.downloadStalled", network: "err.downloadInterrupted", outcome_unknown: "err.outcomeUnknownDownload" });
   if (canRetry) return `${what} ${t("open.fileRetryHint")}`;
   if (oneTime) return `${what} ${t("open.fileOneTimeGone")}`;
   return `${what} ${t("open.fileReopen")}`;
 }
 
+/**
+ * The longest message describeFileError gives for what can go wrong with a download (a broken
+ * stream, a stall, a dropped connection, the server's answers to GET …/file): its space is
+ * reserved while downloading, so the failure moves nothing.
+ */
+function longestFileError(t: I18n["t"], oneTime: boolean): string {
+  const longest = (xs: string[]) => xs.reduce((a, b) => (b.length > a.length ? b : a), "");
+  const what = longest([
+    t("open.fileIncomplete"),
+    t("err.downloadStalled"),
+    t("err.downloadInterrupted"),
+    ...DOWNLOAD_FAILURES.map((k) => describeError(new UiError(k))),
+  ]);
+  const hint = longest([t("open.fileRetryHint"), oneTime ? t("open.fileOneTimeGone") : t("open.fileReopen")]);
+  return `${what} ${hint}`;
+}
+const DOWNLOAD_FAILURES = [
+  "err.notFound",
+  "err.unauthorized",
+  "err.forbidden",
+  "err.rateLimited",
+  "err.internal",
+  "err.unavailable",
+  "err.cancelled",
+  "err.tooSlow",
+  "err.outcomeUnknownDownload",
+] as const;
+
 /** A network failure or timeout on open leaves the outcome open: say so. */
-const OPEN_OVERRIDES: ErrorOverrides = { timeout: "open.openTimeout", network: "open.openTimeout" };
+const OPEN_OVERRIDES: ErrorOverrides = { timeout: "open.openTimeout", network: "open.openTimeout", outcome_unknown: "err.outcomeUnknownOpen" };
 /** Open failures that are safe to repeat by hand (never automatically). */
 const canRetryOpen = (e: unknown) =>
   e instanceof ApiError && ["timeout", "network", "unavailable", "rate_limited", "internal"].includes(e.code);
 
 export function SecretOpener({
   secretId,
-  linkKey,
+  linkKey: linkKeyProp,
   subject = "secret",
   onOpened,
+  onKeySpent,
+  verifyReply,
 }: {
   secretId: string;
   /** Key from the link fragment (or derived for request responses). Null = ask the recipient. */
@@ -89,11 +125,33 @@ export function SecretOpener({
   subject?: Subject;
   /** Called once the server has handed out the ciphertext (and counted the view / burned it). */
   onOpened?: () => void;
+  /**
+   * Called when the link's key can no longer open anything: a one-time secret was handed out
+   * (from then on it lives in this tab's memory only), or the server says the secret is gone.
+   */
+  onKeySpent?: () => void;
+  /**
+   * A request reply: checks the decrypted payload's MAC (§1.4 "Reply authorisation") and throws
+   * when it is not valid. Nothing of a reply that fails is shown or saved.
+   */
+  verifyReply?: (payload: Payload) => Promise<void>;
 }) {
   const cfg = useConfig();
   const { t } = useI18n();
   const blind = cfg.prefetchSecret === false;
-  const [state, setState] = useState<State>(() => (blind ? { s: "ready", status: blindStatus(secretId) } : { s: "loading" }));
+  const [state, setState] = useState<State>(() => {
+    // Fetched after the user left this page: offer it again (nothing is fetched twice).
+    const held = heldSecrets.get(secretId);
+    if (held) return { s: "locked", status: held.status, fetched: held.fetched, problem: null, busy: false, resumed: true };
+    // Still being opened by the page the user left: wait for that answer (see the mount effect).
+    if (pendingOpens.has(secretId)) return { s: "loading" };
+    return blind ? { s: "ready", status: blindStatus(secretId) } : { s: "loading" };
+  });
+  /** The link key held with a resumed secret (its stored copy is gone once a one-time secret is out). */
+  const [heldKey, setHeldKey] = useState<Bytes | null>(() => heldSecrets.get(secretId)?.linkKey ?? null);
+  const linkKey = linkKeyProp ?? heldKey;
+  const linkKeyRef = useRef(linkKey);
+  linkKeyRef.current = linkKey;
   const [password, setPassword] = useState("");
   const [keyInput, setKeyInput] = useState("");
   const [showText, setShowText] = useState(true);
@@ -102,14 +160,87 @@ export function SecretOpener({
   const inFlight = useRef(false);
   const download = useRef<AbortController | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  /** Failed unlock attempts: re-keys the error so a repeated identical message is announced again. */
+  const [attempt, setAttempt] = useState(0);
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const keyInputRef = useRef<HTMLInputElement>(null);
+  /**
+   * Set when the user acts (Reveal, Retry, Check again, unlocked by code): the view that results
+   * takes focus (its heading, or the field to correct), instead of focus falling to <body>.
+   */
+  const focusNextView = useRef(false);
+  const viewFocus = useRef<HTMLElement | null>(null);
+  const focusTarget = useCallback((el: HTMLElement | null) => {
+    viewFocus.current = el;
+  }, []);
+  /**
+   * Leaving the page hides what was revealed (pagehide, so a page restored from the back/forward
+   * cache never shows it): the plaintext leaves the DOM and "Show … again" takes its place, in the
+   * same space. Null while shown; else the height the hidden content took (kept as a spacer).
+   * Showing it again uses what this tab already holds: no request, nothing burned.
+   */
+  const [concealed, setConcealed] = useState<number | null>(null);
+  const revealedBody = useRef<HTMLDivElement>(null);
+  const showAgain = useRef<HTMLButtonElement>(null);
+  const revealedKind = state.s === "text" || state.s === "file" ? state.s : null;
+  // A reload would lose what was handed out (a one-time secret is burned once fetched) or typed.
+  useHoldReload(state.s === "opening" || state.s === "locked" || revealedKind !== null || password !== "" || keyInput !== "");
+  // A layout effect: armed in the same commit that puts the plaintext in the DOM, never after.
+  useLayoutEffect(() => {
+    if (!revealedKind) return;
+    const onHide = () => {
+      const height = revealedBody.current?.getBoundingClientRect().height ?? 0;
+      // Synchronously: the page is frozen (and its snapshot taken) right after this event.
+      flushSync(() => setConcealed((prev) => prev ?? height));
+    };
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted) showAgain.current?.focus();
+    };
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("pageshow", onShow);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("pageshow", onShow);
+    };
+  }, [revealedKind]);
+  const showConcealed = () => {
+    focusNextView.current = true;
+    setConcealed(null);
+  };
+  /** Stands in for the hidden content: a spacer of its height, with "Show … again" over it. */
+  const concealedLayers = (height: number | null) => (
+    <>
+      {height !== null && <div className="swap-layer" style={{ height }} aria-hidden="true" />}
+      <div className={height !== null ? "swap-layer concealed" : "swap-layer concealed is-off"} inert={height === null} aria-hidden={height === null ? true : undefined}>
+        <p className="field-hint">{t("open.hiddenOnLeave")}</p>
+        <button type="button" ref={height !== null ? showAgain : undefined} className="btn btn-primary" onClick={showConcealed}>
+          {t(`open.showAgain.${subject}`)}
+        </button>
+      </div>
+    </>
+  );
+
   const live = useRef(true);
+  const onKeySpentRef = useRef(onKeySpent);
+  onKeySpentRef.current = onKeySpent;
+  const current = useRef(state);
+  current.current = state;
   useEffect(() => {
     live.current = true;
     return () => {
       live.current = false;
       download.current?.abort();
+      // A fetched secret not yet revealed stays available for coming back (see heldSecrets).
+      const st = current.current;
+      if (st.s === "locked") heldSecrets.set(secretId, { status: st.status, fetched: st.fetched, linkKey: linkKeyRef.current });
     };
-  }, []);
+  }, [secretId]);
+  /** Keeps what the server handed out after the page was left (see heldSecrets). */
+  const hold = (status: Known, fetched: FetchedSecret) => heldSecrets.set(secretId, { status, fetched, linkKey: linkKeyRef.current });
+  // Revealed (or downloading): no longer held.
+  useEffect(() => {
+    if (state.s === "text" || state.s === "file") heldSecrets.delete(secretId);
+  }, [state.s, secretId]);
   const set = useCallback((s: State | ((prev: State) => State)) => {
     if (live.current) setState(s);
   }, []);
@@ -136,8 +267,10 @@ export function SecretOpener({
         set(gate ? { s: "gated", status, gate } : status.ready ? { s: "ready", status } : { s: "uploading", status });
       },
       (e: unknown) => {
-        if (e instanceof ApiError && e.code === "not_found") set({ s: "gone" });
-        else if (e instanceof ApiError && e.code === "unauthorized" && cfg.auth.enabled) {
+        if (e instanceof ApiError && e.code === "not_found") {
+          if (!e.uncoded) onKeySpentRef.current?.();
+          set({ s: "gone" });
+        } else if (e instanceof ApiError && e.code === "unauthorized" && cfg.auth.enabled) {
           // require_for_all: even the status needs a session.
           set({ s: "gated", gate: "signin", status: placeholderStatus(secretId) });
         } else set({ s: "error", error: e, title: "load", retry: loadStatus });
@@ -145,10 +278,32 @@ export function SecretOpener({
     );
   }, [secretId, gateFor, set, cfg.auth.enabled, blind]);
 
-  // Blind mode starts at "ready" without asking the server anything.
+  // Blind mode starts at "ready" without asking the server anything; a held secret (fetched after
+  // the user had left) needs no status either.
+  const resumedAtMount = useRef(state.s === "locked");
+  /** An open started on the page the user left and still unanswered: its outcome comes first. */
+  const [awaiting, setAwaiting] = useState(() => !resumedAtMount.current && pendingOpens.has(secretId));
   useEffect(() => {
-    if (!blind) loadStatus();
-  }, [loadStatus, blind]);
+    if (!awaiting) return;
+    let stop = false;
+    const done = () => {
+      if (stop) return;
+      const held = heldSecrets.get(secretId);
+      if (held) {
+        resumedAtMount.current = true;
+        setHeldKey(held.linkKey ?? null);
+        setState({ s: "locked", status: held.status, fetched: held.fetched, problem: null, busy: false, resumed: true });
+      } else if (blind) setState({ s: "ready", status: blindStatus(secretId) });
+      setAwaiting(false);
+    };
+    void (pendingOpens.get(secretId) ?? Promise.resolve()).then(done, done);
+    return () => {
+      stop = true;
+    };
+  }, [awaiting, secretId, blind]);
+  useEffect(() => {
+    if (!blind && !awaiting && !resumedAtMount.current) loadStatus();
+  }, [loadStatus, blind, awaiting]);
 
   const key = linkKey ?? keyFromPaste(keyInput);
   const keyInvalid = !linkKey && keyInput.trim() !== "" && !key;
@@ -170,6 +325,8 @@ export function SecretOpener({
         },
         { signal: ac.signal },
       );
+      // Never save on another page (the download is aborted when this one goes away).
+      if (!live.current) return;
       set((prev) => (prev.s === "file" ? { ...prev, blob, done: fetched.fileSize } : prev));
       saveBlob(blob, payload.name);
     } catch (e) {
@@ -187,38 +344,77 @@ export function SecretOpener({
     }
     try {
       const { payload, keys } = await decryptSecret(fetched, key, password);
+      if (verifyReply) {
+        try {
+          await verifyReply(payload);
+        } catch {
+          // Forged or altered: drop it (nothing to keep for coming back) and say so.
+          if (live.current) set({ s: "unverified" });
+          return;
+        }
+      }
+      if (!live.current) {
+        // Left meanwhile: show and download nothing; keep it for coming back.
+        hold(status, fetched);
+        return;
+      }
       if (payload.type === "text") set({ s: "text", payload });
       else await runDownload(fetched, payload, keys);
     } catch (e) {
-      // Blind mode learns that a password is needed only now: the field appearing is the prompt.
-      const firstPrompt = e instanceof DecryptError && e.reason === "password_required" && password === "";
+      if (!live.current) {
+        hold(status, fetched);
+        return;
+      }
+      // Blind mode learns that a password is needed only now (its field is there from the start,
+      // optional): say so in the reserved message line.
+      const passwordMissing = e instanceof DecryptError && e.reason === "password_required";
+      setAttempt((n) => n + 1);
       set({
         s: "locked",
         status,
         fetched,
         busy: false,
-        problem: firstPrompt ? null : describeDecryptError(t, e, status.passwordProtected || fetched.envelope[1] === 1, !!linkKey),
+        problem: passwordMissing ? t("open.passwordNeeded") : describeDecryptError(t, e, status.passwordProtected || fetched.envelope[1] === 1, !!linkKey),
       });
     }
   };
 
   const open = async (status: Known) => {
+    // Left meanwhile (e.g. an emailed code verified after the page went away): never fetch, which
+    // would burn a one-time secret for nobody.
+    if (!live.current) return;
     set({ s: "opening", status });
+    let settle!: () => void;
+    const pending = new Promise<void>((r) => (settle = r));
+    pendingOpens.set(secretId, pending);
     try {
       const fetched = await fetchSecret(secretId);
       onOpened?.();
+      // Out of the server's hands: the stored copy of the link's key has no more use.
+      if (fetched.oneTime) onKeySpentRef.current?.();
       // Blind: what the status would have said is only known now.
       const known: Known = status.blind
         ? { ...status, oneTime: fetched.oneTime, hasFile: fetched.downloadUrl !== null, fileSize: fetched.fileSize, passwordProtected: fetched.envelope[1] === 1 }
         : status;
+      if (!live.current) {
+        // The user left while it was being opened: it is already handed out (a one-time secret is
+        // burned), so don't lose it, but don't decrypt, download or save it on another page either.
+        hold(known, fetched);
+        return;
+      }
       await tryDecrypt(known, fetched);
     } catch (err) {
-      if (err instanceof ApiError && err.code === "not_found") set({ s: "gone" });
-      else if (err instanceof ApiError && err.code === "not_ready") set({ s: "uploading", status });
+      if (err instanceof ApiError && err.code === "not_found") {
+        if (!err.uncoded) onKeySpentRef.current?.();
+        set({ s: "gone" });
+      } else if (err instanceof ApiError && err.code === "not_ready") set({ s: "uploading", status });
       else if (err instanceof ApiError && err.code === "not_recipient") set({ s: "gated", status, gate: "not_recipient" });
       else if (err instanceof ApiError && (err.code === "recipient_required" || err.code === "unauthorized"))
         set({ s: "gated", status, gate: err.code === "recipient_required" ? "recipient" : "signin" });
       else set({ s: "error", error: err, title: "open", retry: canRetryOpen(err) ? () => set({ s: "ready", status }) : null });
+    } finally {
+      if (pendingOpens.get(secretId) === pending) pendingOpens.delete(secretId);
+      settle();
     }
   };
 
@@ -226,6 +422,7 @@ export function SecretOpener({
     e.preventDefault();
     if (inFlight.current) return;
     inFlight.current = true;
+    focusNextView.current = true;
     try {
       if (state.s === "locked") {
         if (state.busy) return;
@@ -239,6 +436,28 @@ export function SecretOpener({
     }
   };
 
+  // Which view is on screen; a new value after a user action moves focus (see focusNextView).
+  const view =
+    (state.s === "file" ? `file:${state.attempts}` : state.s === "locked" ? `locked:${attempt}` : state.s) +
+    (concealed !== null ? ":concealed" : "");
+  useEffect(() => {
+    if (!focusNextView.current || state.s === "loading" || state.s === "opening") return;
+    if (state.s === "locked" && state.busy) return;
+    focusNextView.current = false;
+    if (state.s === "locked") {
+      // Wrong password or key: the alert says why; focus goes to the field to correct, unless the
+      // user is still in a field (pressed Enter there). A disabled button has lost focus anyway.
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement && !active.disabled) return;
+      const field = passwordInput.current ?? keyInputRef.current;
+      field?.focus();
+      field?.select();
+      return;
+    }
+    viewFocus.current?.focus();
+    // `view` covers every change that matters; `state` itself changes with each progress tick.
+  }, [view]);
+
   switch (state.s) {
     case "loading":
       return <Spinner label={t(`open.lookingUp.${subject}`)} />;
@@ -246,7 +465,9 @@ export function SecretOpener({
     case "gone":
       return (
         <div className="panel">
-          <h2>{t(`open.goneTitle.${subject}`)}</h2>
+          <h2 ref={focusTarget} tabIndex={-1}>
+            {t(`open.goneTitle.${subject}`)}
+          </h2>
           <p>{t("open.goneBody")}</p>
           <Link className="btn" to="/">
             {t("open.shareOwn")}
@@ -254,9 +475,18 @@ export function SecretOpener({
         </div>
       );
 
+    case "unverified":
+      return (
+        <div className="stack focus-target" ref={focusTarget} tabIndex={-1}>
+          <Notice tone="error" title={t("open.unverifiedTitle")}>
+            {t("open.unverifiedBody")}
+          </Notice>
+        </div>
+      );
+
     case "error":
       return (
-        <div className="stack">
+        <div className="stack focus-target" ref={focusTarget} tabIndex={-1}>
           {state.title === "open" ? (
             <Notice tone="error" title={t("open.openError")}>
               {describeError(state.error, OPEN_OVERRIDES)}
@@ -266,7 +496,13 @@ export function SecretOpener({
           )}
           {state.retry && (
             <div className="form-actions">
-              <button className="btn" onClick={state.retry}>
+              <button
+                className="btn"
+                onClick={() => {
+                  focusNextView.current = true;
+                  state.retry?.();
+                }}
+              >
                 {t("open.tryAgain")}
               </button>
             </div>
@@ -275,14 +511,33 @@ export function SecretOpener({
       );
 
     case "gated":
-      return <GatePanel gate={state.gate} secretId={secretId} subject={subject} onUnlocked={() => open(state.status)} />;
+      return (
+        <GatePanel
+          gate={state.gate}
+          secretId={secretId}
+          subject={subject}
+          headingRef={focusTarget}
+          onUnlocked={() => {
+            focusNextView.current = true;
+            return open(state.status);
+          }}
+        />
+      );
 
     case "uploading":
       return (
         <div className="panel">
-          <h2>{t("open.uploadingTitle")}</h2>
+          <h2 ref={focusTarget} tabIndex={-1}>
+            {t("open.uploadingTitle")}
+          </h2>
           <p>{t("open.uploadingBody")}</p>
-          <button className="btn" onClick={loadStatus}>
+          <button
+            className="btn"
+            onClick={() => {
+              focusNextView.current = true;
+              loadStatus();
+            }}
+          >
             {t("open.checkAgain")}
           </button>
         </div>
@@ -295,13 +550,31 @@ export function SecretOpener({
       const busy = state.s === "opening" || (state.s === "locked" && state.busy);
       const fetched = state.s === "locked" ? state.fetched : null;
       const needsPassword = status.passwordProtected || (fetched ? fetched.envelope[1] === 1 : false);
-      const idleLabel = fetched ? t("open.tryAgain") : status.hasFile ? t("open.revealAndDownload") : t(`open.reveal.${subject}`);
+      const revealLabel = status.hasFile ? t("open.revealAndDownload") : t(`open.reveal.${subject}`);
+      const resumed = state.s === "locked" && !!state.resumed;
+      const idleLabel = fetched && !resumed ? t("open.tryAgain") : revealLabel;
       const busyLabel = fetched ? t("open.checking") : t("open.opening");
-      const heldInTab = fetched && fetched.oneTime && <Notice tone="warn">{t("open.heldInTab")}</Notice>;
+      const oneTime = status.oneTime || !!fetched?.oneTime;
+      const heldInTab = <Notice tone="warn">{t("open.heldInTab")}</Notice>;
+      // Where a typo can make unlocking fail, the error line's space is reserved from the start
+      // (sized to the message this context would show), so a slow "wrong password" moves nothing.
+      // Blind mode can't know whether a password is needed, so it reserves for both answers.
+      const canFail = needsPassword || !linkKey || !!status.blind;
+      const problem = state.s === "locked" ? state.problem : null;
+      const wrong = new DecryptError("wrong_key");
+      // Blind: the same set before and after fetching (whatever it turns out to need), so the
+      // reserved line keeps its height.
+      const reserve = !canFail
+        ? []
+        : status.blind
+          ? [describeDecryptError(t, wrong, false, !!linkKey), describeDecryptError(t, wrong, true, !!linkKey), t("open.passwordNeeded")]
+          : [describeDecryptError(t, wrong, needsPassword, !!linkKey)];
       return (
         <form className="panel sealed" onSubmit={reveal} aria-busy={busy}>
           <div className="sealed-head">
-            <h2>{status.hasFile && !status.blind ? t("open.waitingFile") : t(`open.waiting.${subject}`)}</h2>
+            <h2 ref={focusTarget} tabIndex={-1}>
+              {status.hasFile && !status.blind ? t("open.waitingFile") : t(`open.waiting.${subject}`)}
+            </h2>
             {!status.blind && (
               <dl className="facts">
                 {status.hasFile && (
@@ -329,12 +602,28 @@ export function SecretOpener({
           </div>
 
           {status.blind ? (
-            <Notice tone="warn">{t("open.blindWarning")}</Notice>
+            /* Nothing is known before fetching: the generic warning turns into "held in this tab"
+               once a one-time secret is out, in one cell sized to the larger. */
+            <div className="swap-slot">
+              <div className={fetched?.oneTime ? "swap-layer is-off" : "swap-layer"} aria-hidden={fetched?.oneTime ? true : undefined}>
+                <Notice tone="warn">{t("open.blindWarning")}</Notice>
+              </div>
+              <div className={fetched?.oneTime ? "swap-layer" : "swap-layer is-off"} aria-hidden={fetched?.oneTime ? undefined : true}>
+                {heldInTab}
+              </div>
+            </div>
           ) : (
-            <>
-              {status.oneTime && !fetched && <Notice tone="warn">{t("open.onceWarning")}</Notice>}
-              {heldInTab}
-            </>
+            oneTime && (
+              /* "Opens only once" turns into "held in this tab" once fetched: one cell sized to the larger. */
+              <div className="swap-slot">
+                <div className={fetched ? "swap-layer is-off" : "swap-layer"} aria-hidden={fetched ? true : undefined}>
+                  <Notice tone="warn">{t("open.onceWarning")}</Notice>
+                </div>
+                <div className={fetched ? "swap-layer" : "swap-layer is-off"} aria-hidden={fetched ? undefined : true}>
+                  {heldInTab}
+                </div>
+              </div>
+            )
           )}
 
           {!linkKey && (
@@ -344,6 +633,7 @@ export function SecretOpener({
               </label>
               <input
                 id={keyId}
+                ref={keyInputRef}
                 className="mono-input"
                 value={keyInput}
                 onChange={(e) => setKeyInput(e.target.value)}
@@ -360,34 +650,31 @@ export function SecretOpener({
             </div>
           )}
 
-          {/* Blind mode learns about the password only after fetching: everything new goes below
-              what is already on screen, so nothing that was visible moves. */}
-          {status.blind && heldInTab}
-
-          {needsPassword && (
+          {/* Blind mode learns whether a password is needed only after fetching, so its (optional)
+              field is there from the start: the answer arriving late moves nothing. */}
+          {(needsPassword || status.blind) && (
             <PasswordField
               label={t("open.password")}
               value={password}
               onChange={setPassword}
               autoComplete="off"
-              hint={t("open.passwordHint")}
-              autoFocus={!!linkKey}
+              hint={status.blind ? t("open.passwordHintBlind") : t("open.passwordHint")}
+              autoFocus={!!linkKey && needsPassword}
+              inputRef={passwordInput}
             />
           )}
 
-          {state.s === "locked" && state.problem && (
-            <p className="field-error" role="alert">
-              {state.problem}
-            </p>
-          )}
+          {(canFail || problem) && <ReservedMessage message={problem} reserve={[...new Set(reserve)]} attempt={attempt} />}
 
           <button
-            key={status.blind && fetched ? "unlock" : "reveal"}
             type="submit"
             className="btn btn-primary btn-large"
             disabled={busy || !key || (needsPassword && password === "")}
           >
-            <StableLabel current={busy ? busyLabel : idleLabel} variants={[idleLabel, busyLabel]} />
+            <StableLabel
+              current={busy ? busyLabel : idleLabel}
+              variants={[revealLabel, t("open.opening"), t("open.tryAgain"), t("open.checking")]}
+            />
           </button>
         </form>
       );
@@ -397,17 +684,27 @@ export function SecretOpener({
       return (
         <div className="panel revealed">
           <div className="revealed-head">
-            <h2>{t(`open.here.${subject}`)}</h2>
-            <div className="revealed-actions">
+            <h2 ref={focusTarget} tabIndex={-1}>
+              {t(`open.here.${subject}`)}
+            </h2>
+            {/* Kept in place (invisible) while hidden, so the heading doesn't move. */}
+            <div className={concealed !== null ? "revealed-actions is-off" : "revealed-actions"} inert={concealed !== null}>
               <button type="button" className="btn btn-quiet" onClick={() => setShowText((v) => !v)} aria-pressed={!showText}>
                 <StableLabel current={showText ? t("open.hide") : t("open.show")} variants={[t("open.hide"), t("open.show")]} />
               </button>
               <CopyButton text={state.payload.text} className="btn btn-primary" />
             </div>
           </div>
-          <pre className={`secret-reveal${showText ? "" : " is-masked"}`} tabIndex={0} aria-label={t("open.content")}>
-            {state.payload.text}
-          </pre>
+          <div className="swap-slot">
+            {concealed === null && (
+              <div className="swap-layer" ref={revealedBody}>
+                <pre className={`secret-reveal${showText ? "" : " is-masked"}`} tabIndex={0} aria-label={t("open.content")}>
+                  {state.payload.text}
+                </pre>
+              </div>
+            )}
+            {concealedLayers(concealed)}
+          </div>
           <p className="field-hint">{t("open.onlyCopy")}</p>
         </div>
       );
@@ -418,46 +715,81 @@ export function SecretOpener({
       // nothing (a storage hiccup), so retry is offered then. A 404 after a retry is final.
       const gone = error instanceof ApiError && error.code === "not_found" && attempts > 1;
       const canRetry = error != null && !gone && (!fetched.oneTime || failedAt === 0);
+      const title = blob ? t("open.fileReady") : error != null ? t("open.fileFailed") : t("open.fileDecrypting");
+      const downloading = !blob && error == null;
       return (
         <div className="panel revealed">
-          <h2>{blob ? t("open.fileReady") : error != null ? t("open.fileFailed") : t("open.fileDecrypting")}</h2>
-          <div className="file-chosen">
-            <span className="file-name">{safeFileName(payload.name)}</span>
-            <span className="field-hint">{formatBytes(payload.size)}</span>
+          <h2 ref={focusTarget} tabIndex={-1}>
+            <StableLabel current={title} variants={[t("open.fileDecrypting"), t("open.fileReady"), t("open.fileFailed")]} />
+          </h2>
+          {/* The file's name and the sender's note are part of the secret: hidden like a text. */}
+          <div className="swap-slot">
+            {concealed === null && (
+              <div className="swap-layer" ref={revealedBody}>
+                <div className="file-chosen">
+                  <span className="file-name">{safeFileName(payload.name)}</span>
+                  <span className="field-hint">{formatBytes(payload.size)}</span>
+                </div>
+                {payload.text && (
+                  <div className="file-note">
+                    <span className="field-label">{t("open.noteFromSender")}</span>
+                    <pre className="secret-reveal">{payload.text}</pre>
+                  </div>
+                )}
+              </div>
+            )}
+            {concealedLayers(concealed)}
           </div>
-          {payload.text && (
-            <div className="file-note">
-              <span className="field-label">{t("open.noteFromSender")}</span>
-              <pre className="secret-reveal">{payload.text}</pre>
+          {/* Progress, failure and "saved" share one cell sized to the largest (the longest failure
+              is laid out, hidden, from the start), so the outcome arriving late moves nothing. */}
+          <div className="swap-slot">
+            <div className={downloading ? "swap-layer" : "swap-layer is-off"} inert={!downloading} aria-hidden={downloading ? undefined : true}>
+              <ProgressBar
+                label={t("open.downloading")}
+                done={done}
+                total={fetched.fileSize}
+                cancelling={cancelling}
+                onCancel={() => {
+                  setCancelling(true);
+                  download.current?.abort();
+                }}
+              />
             </div>
-          )}
-          {!blob && !error && (
-            <ProgressBar
-              label={t("open.downloading")}
-              done={done}
-              total={fetched.fileSize}
-              cancelling={cancelling}
-              onCancel={() => {
-                setCancelling(true);
-                download.current?.abort();
-              }}
-            />
-          )}
-          {error != null && (
-            <Notice tone="error" title={t("open.fileErrorTitle")}>
-              {describeFileError(t, error, canRetry, fetched.oneTime)}
-            </Notice>
-          )}
-          {canRetry && (
-            <button type="button" className="btn btn-primary" onClick={() => runDownload(fetched, payload, keys, attempts + 1)}>
-              {t("open.retryDownload")}
-            </button>
-          )}
-          {blob && (
-            <button type="button" className="btn btn-primary" onClick={() => saveBlob(blob, payload.name)}>
-              {t("open.saveAgain")}
-            </button>
-          )}
+            {error != null && (
+              <div className="swap-layer">
+                <Notice tone="error" title={t("open.fileErrorTitle")}>
+                  {describeFileError(t, error, canRetry, fetched.oneTime)}
+                </Notice>
+                {canRetry && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      focusNextView.current = true;
+                      void runDownload(fetched, payload, keys, attempts + 1);
+                    }}
+                  >
+                    {t("open.retryDownload")}
+                  </button>
+                )}
+              </div>
+            )}
+            {/* Always there (hidden, unstyled by tone): the cell keeps this size whatever the outcome. */}
+            <div className="swap-layer is-off" aria-hidden="true" inert>
+              <div className="notice">
+                <p className="notice-title" data-reserve={t("open.fileErrorTitle")} />
+                <div className="notice-body" data-reserve={longestFileError(t, fetched.oneTime)} />
+              </div>
+              <span className="btn btn-primary" data-reserve={t("open.retryDownload")} />
+            </div>
+            {blob && (
+              <div className="swap-layer">
+                <button type="button" className="btn btn-primary" onClick={() => saveBlob(blob, payload.name)}>
+                  {t("open.saveAgain")}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       );
     }
@@ -474,7 +806,20 @@ function placeholderStatus(id: string): SecretStatus {
 }
 
 /** Sign-in / wrong-account / emailed-code screens for restricted and sign-in-only secrets. */
-function GatePanel({ gate, secretId, subject, onUnlocked }: { gate: Gate; secretId: string; subject: Subject; onUnlocked: () => void }) {
+function GatePanel({
+  gate,
+  secretId,
+  subject,
+  onUnlocked,
+  headingRef,
+}: {
+  gate: Gate;
+  secretId: string;
+  subject: Subject;
+  onUnlocked: () => void;
+  /** Takes focus when this gate appears after the user acted (see SecretOpener). */
+  headingRef: Ref<HTMLHeadingElement>;
+}) {
   const cfg = useConfig();
   const { t, tr } = useI18n();
   const loc = useLocation();
@@ -485,7 +830,9 @@ function GatePanel({ gate, secretId, subject, onUnlocked }: { gate: Gate; secret
   if (gate === "not_recipient") {
     return (
       <div className="panel">
-        <h2>{t(`open.forSomeoneElse.${subject}`)}</h2>
+        <h2 ref={headingRef} tabIndex={-1}>
+          {t(`open.forSomeoneElse.${subject}`)}
+        </h2>
         <p>
           {tr("open.notRecipientBody", {
             email: <strong className="break-anywhere">{cfg.user?.email ?? t("open.anotherAccount")}</strong>,
@@ -498,7 +845,8 @@ function GatePanel({ gate, secretId, subject, onUnlocked }: { gate: Gate; secret
             disabled={signingOut}
             onClick={async () => {
               setSigningOut(true);
-              const next = await signOut(cfg.auth.logoutUrl);
+              // Back to this page with another account: its stored key must survive the sign-out.
+              const next = await signOut(cfg.auth.logoutUrl, window.location.pathname);
               window.location.assign(next === "/" ? loc.pathname : next);
             }}
           >
@@ -511,7 +859,9 @@ function GatePanel({ gate, secretId, subject, onUnlocked }: { gate: Gate; secret
 
   return (
     <div className="panel signin">
-      <h2>{gate === "recipient" ? t(`open.forPerson.${subject}`) : t(`open.signInTo.${subject}`)}</h2>
+      <h2 ref={headingRef} tabIndex={-1}>
+        {gate === "recipient" ? t(`open.forPerson.${subject}`) : t(`open.signInTo.${subject}`)}
+      </h2>
       <p>{gate === "recipient" ? t("open.recipientBody") : t("open.signInBody", { app: cfg.appName })}</p>
       <div className="form-actions">
         <a className="btn btn-primary" href={signIn}>
@@ -524,7 +874,12 @@ function GatePanel({ gate, secretId, subject, onUnlocked }: { gate: Gate; secret
 }
 
 const CODE_RE = /^\d{6}$/;
-const CODE_OVERRIDES: ErrorOverrides = { invalid_code: "open.codeWrong", forbidden: "open.codeWrong", unauthorized: "err.unauthorized" };
+const CODE_OVERRIDES: ErrorOverrides = {
+  invalid_code: "open.codeWrong",
+  forbidden: "open.codeWrong",
+  unauthorized: "err.unauthorized",
+  outcome_unknown: "open.codeOutcomeUnknown",
+};
 
 /** Recipients outside the organization prove their address with a mailed code (§4.5). */
 function EmailCodeFlow({ secretId, onVerified }: { secretId: string; onVerified: () => void }) {
@@ -536,6 +891,7 @@ function EmailCodeFlow({ secretId, onVerified }: { secretId: string; onVerified:
   const [step, setStep] = useState<"email" | "code">("email");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  useHoldReload(email !== "" || code !== "");
 
   const send = async (e: FormEvent) => {
     e.preventDefault();

@@ -16,7 +16,7 @@ Exposed through the Gateway(s) {{ range .Values.httpRoute.parentRefs }}{{ .name 
 Try it locally:
 
   kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "hush.fullname" . }} 1337:{{ .Values.service.port }}
-  open http://localhost:1337
+  open {{ ternary "https" "http" (not (empty (dig "tls" "cert" "" $c))) }}://localhost:1337
 
 Check the release: helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }}
 
@@ -25,10 +25,40 @@ Check the release: helm test {{ .Release.Name }} --namespace {{ .Release.Namespa
 NOTE: config.public_url is not set. Set it to the public origin (https://host) for
 OIDC sign-in and for links in mails.
 {{- end }}
-{{- if and (or .Values.ingress.enabled .Values.httpRoute.enabled) (not (get $c "trusted_proxies")) (not (dig "proxy_protocol" "enabled" false $c)) }}
+{{- $proxied := or (get $c "trusted_proxies") (dig "proxy_protocol" "enabled" false $c) }}
+{{- if and (or .Values.ingress.enabled .Values.httpRoute.enabled) (not $proxied) }}
 
-NOTE: Hush sees the ingress controller's address as the client address until you list the
-controller (or its pod CIDR) in config.trusted_proxies; rate limits then count per client.
+NOTE: client addresses. Hush sees the ingress controller's (or gateway's) address as the
+client address until you list the controller's pods (or their CIDR) in
+config.trusted_proxies (and set config.client_ip.header if it does not send
+X-Forwarded-For). Until then every client shares one address: rate limits and the audit log
+count them as one, and once http.max_connections_per_ip (64) connections are open, further
+connections from the controller are closed. Trusted proxies are exempt from that cap.
+{{- else if and (ne .Values.service.type "ClusterIP") (ne (toString .Values.service.externalTrafficPolicy) "Local") (not $proxied) }}
+
+NOTE: client addresses. With service.type {{ .Values.service.type }} and externalTrafficPolicy Cluster,
+nodes may SNAT the client's address: set service.externalTrafficPolicy: Local, or put an
+ingress controller or a PROXY-protocol load balancer in front (config.trusted_proxies /
+config.proxy_protocol).
+{{- end }}
+{{- if dig "tls" "cert" "" $c }}
+
+NOTE: config.tls: Hush loads the certificate at startup only. A renewed certificate (e.g. from
+cert-manager) takes effect after a rollout: `kubectl rollout restart deployment/{{ include "hush.fullname" . }}`,
+or let Stakater Reloader do it (deploymentAnnotations:
+{"secret.reloader.stakater.com/reload": "<certificate Secret>"}).
+{{- end }}
+{{- with (.Values.frontendUrl | default (get $c "frontend_url")) }}
+
+Separate frontend: {{ . }}. With sign-in, register "{{ trimSuffix "/" . }}/" as the identity
+provider's post-logout redirect URI (sign-in and sign-out return there); the embedded UI now
+answers its pages with a 302 to {{ . }}.
+{{- end }}
+{{- if and (eq $mode.files "s3") (or (eq (toString (.Values.files | default dict).sweep) "false") (eq (toString (dig "files" "sweep" true $c)) "false")) }}
+
+NOTE: files.sweep is off: orphaned objects (a delete that failed during an outage, an
+interrupted upload) stay in the bucket. Add a lifecycle rule that expires objects after
+limits.max_expiry + 1 day; Hush logs the exact number of days at startup.
 {{- end }}
 {{- if and $mode.volume (not .Values.persistence.enabled) }}
 

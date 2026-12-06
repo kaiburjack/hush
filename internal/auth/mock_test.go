@@ -202,3 +202,79 @@ func TestMockClientRoutesInProcess(t *testing.T) {
 		t.Fatal("non-issuer request was served in-process")
 	}
 }
+
+// formActionOf returns the form-action sources of the sign-in page's CSP.
+func formActionOf(t *testing.T, m *MockProvider) []string {
+	t.Helper()
+	q := url.Values{"client_id": {mockClientID}, "response_type": {"code"}, "code_challenge_method": {"S256"},
+		"redirect_uri": {m.callbackURL()}, "state": {"s"}, "nonce": {"n"}, "code_challenge": {"c"}}
+	w := call(t, m, "GET", "/authorize?"+q.Encode(), nil)
+	if w.Code != 200 {
+		t.Fatalf("form: %d", w.Code)
+	}
+	for d := range strings.SplitSeq(w.Header().Get("Content-Security-Policy"), ";") {
+		if f := strings.Fields(d); len(f) > 0 && f[0] == "form-action" {
+			return f[1:]
+		}
+	}
+	t.Fatal("no form-action")
+	return nil
+}
+
+// The sign-in page's form-action covers the redirect chain after the POST
+// (Chrome enforces it there): itself, Hush's callback and the separate UI's
+// origin when there is one, and nothing else.
+func TestMockFormAction(t *testing.T) {
+	t.Parallel()
+
+	m := newMock(t)
+	if got := strings.Join(formActionOf(t, m), " "); got != "'self' http://localhost:9" {
+		t.Errorf("form-action without frontend: %q", got)
+	}
+	m.SetFrontend("https://UI.example.com:443/")
+	if got := strings.Join(formActionOf(t, m), " "); got != "'self' http://localhost:9 https://ui.example.com" {
+		t.Errorf("form-action with frontend: %q", got)
+	}
+	m.SetFrontend("http://localhost:9") // same origin as the callback: listed once
+	if got := strings.Join(formActionOf(t, m), " "); got != "'self' http://localhost:9" {
+		t.Errorf("form-action with same-origin frontend: %q", got)
+	}
+}
+
+// RP-initiated logout accepts exactly the registered post-logout URIs
+// (public_url/ and frontend_url/), and redirects to the registered value.
+func TestMockLogoutRegisteredURIs(t *testing.T) {
+	t.Parallel()
+
+	m := newMock(t)
+	logout := func(client, uri string) *httptest.ResponseRecorder {
+		return call(t, m, "GET", "/logout?"+url.Values{"client_id": {client}, "post_logout_redirect_uri": {uri}}.Encode(), nil)
+	}
+	ok := func(uri string) {
+		t.Helper()
+		if w := logout(mockClientID, uri); w.Code != http.StatusFound || w.Header().Get("Location") != uri {
+			t.Errorf("%q: %d %q", uri, w.Code, w.Header().Get("Location"))
+		}
+	}
+	refused := func(client, uri string) {
+		t.Helper()
+		if w := logout(client, uri); w.Code != http.StatusBadRequest || w.Header().Get("Location") != "" {
+			t.Errorf("client %q, %q: %d %q", client, uri, w.Code, w.Header().Get("Location"))
+		}
+	}
+
+	ok("http://localhost:9/")
+	refused(mockClientID, "https://ui.example.com/") // not registered yet
+	m.SetFrontend("https://ui.example.com/")
+	ok("http://localhost:9/")
+	ok("https://ui.example.com/")
+	for _, uri := range []string{"", "https://ui.example.com", "https://ui.example.com/x", "https://ui.example.com/?a=1",
+		"https://ui.example.com//evil.test/", "HTTPS://UI.EXAMPLE.COM/", "https://ui.example.com.evil.test/",
+		"http://ui.example.com/", "https://evil.test/", "http://localhost:9", "http://localhost:9/x", "javascript:alert(1)//"} {
+		refused(mockClientID, uri)
+	}
+	refused("other", "https://ui.example.com/")
+	refused("", "http://localhost:9/")
+	m.SetFrontend("")
+	refused(mockClientID, "https://ui.example.com/")
+}

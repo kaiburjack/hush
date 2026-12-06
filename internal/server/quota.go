@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/HBTGmbH/hush/internal/blob"
@@ -28,6 +29,8 @@ import (
 // limits.bytes_per_ip_per_hour: the same bytes per client (IPv4 address or
 // IPv6 /64) and, separately, per signed-in owner or API token, in a fixed
 // one-hour window (KindQuota, keyed by HMAC, never the address).
+// limits.bytes_per_ipv6_48_per_hour: the same for all clients in one IPv6
+// /48 together. A create that fails after charging refunds them all.
 //
 // limits.max_live_secrets_per_owner / max_live_requests_per_owner: an
 // owner's unexpired secrets / open requests.
@@ -42,6 +45,10 @@ const totalBytesTTL = 100 * 365 * 24 * time.Hour
 
 type quotaRec struct {
 	N int64 `json:"n"`
+	// R counts the re-derivations applied to the total counter: a
+	// correction applies only if R is still what its scan read, so the
+	// same correction never lands twice (RederiveTotalBytes).
+	R int64 `json:"r,omitempty"`
 }
 
 var (
@@ -54,25 +61,51 @@ var (
 // delta < 0 never refused; the counter never goes below 0). A missing
 // counter is created with the given lifetime.
 func (s *Server) addCounter(ctx context.Context, id string, delta, limit int64, ttl time.Duration) error {
+	return s.addWindowed(ctx, id, delta, limit, ttl, nil)
+}
+
+// addWindowed is addCounter for a counter of fixed windows (an hourly
+// quota: the counter expires at the end of its window, and the next charge
+// starts a new one). A window is identified by its end (the counter
+// record's expiry, Unix ms). With window non-nil, a zero *window charges
+// the current window and stores it in *window; a non-zero one changes only
+// that window's counter, so a refund never lands in a later window (it is
+// dropped once its window has ended: that count is gone anyway).
+func (s *Server) addWindowed(ctx context.Context, id string, delta, limit int64, ttl time.Duration, window *int64) error {
 	for range 3 {
-		_, err := updateTyped(ctx, s.store, store.KindQuota, id, func(cur *quotaRec, _ store.Record) (*quotaRec, *time.Time, error) {
+		var at int64
+		_, err := updateTyped(ctx, s.store, store.KindQuota, id, func(cur *quotaRec, rec store.Record) (*quotaRec, *time.Time, error) {
+			at = rec.ExpiresAt.UnixMilli()
+			if window != nil && *window != 0 && at != *window {
+				return nil, nil, errSkip // a later window
+			}
 			if delta > 0 && limit > 0 && cur.N+delta > limit {
 				return nil, nil, errQuota
 			}
 			cur.N = max(cur.N+delta, 0)
 			return cur, nil, nil
 		})
+		if errors.Is(err, errSkip) {
+			return nil
+		}
 		if !errors.Is(err, store.ErrNotFound) {
+			if err == nil && window != nil {
+				*window = at
+			}
 			return err
 		}
-		if delta <= 0 {
+		if delta <= 0 || (window != nil && *window != 0) {
 			return nil
 		}
 		if limit > 0 && delta > limit {
 			return errQuota
 		}
-		err = s.store.Create(ctx, store.Record{Kind: store.KindQuota, ID: id, Data: encodeRec(quotaRec{N: delta}), ExpiresAt: time.Now().Add(ttl)})
+		exp := time.Now().Add(ttl)
+		err = s.store.Create(ctx, store.Record{Kind: store.KindQuota, ID: id, Data: encodeRec(quotaRec{N: delta}), ExpiresAt: exp})
 		if !errors.Is(err, store.ErrExists) {
+			if err == nil && window != nil {
+				*window = exp.UnixMilli()
+			}
 			return err
 		}
 	}
@@ -86,60 +119,113 @@ func (s *Server) quotaKey(scope, v string) string {
 	return scope + ":" + hex.EncodeToString(m.Sum(nil)[:16])
 }
 
+// reservation is what reserveBytes charged for one new secret: size bytes
+// on each hourly counter in hourly (in the window it was charged to) and,
+// when total is set, on max_total_bytes.
+type reservation struct {
+	hourly []hourlyCharge
+	size   int64
+	total  bool
+}
+
+// hourlyCharge is a charge to an hourly counter: its ID and window (see
+// addWindowed).
+type hourlyCharge struct {
+	id     string
+	window int64
+}
+
+// refund returns a reservation whose secret was not stored (a store
+// error, a failed receipt, a lost reply race): the hourly counters and the
+// total. A secret that was stored and is deleted later releases only the
+// total (releaseSecret): the hourly quotas count what was sent.
+func (s *Server) refund(ctx context.Context, res *reservation) {
+	if res == nil {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	for _, c := range res.hourly {
+		// Into the window charged only: a window that has ended since
+		// counts nothing any more, and the next one never had this charge.
+		if err := s.addWindowed(ctx, c.id, -res.size, 0, time.Hour, &c.window); err != nil {
+			slog.ErrorContext(ctx, "quota refund", "err", err)
+		}
+	}
+	if res.total {
+		s.releaseBytes(ctx, res.size)
+	}
+}
+
+// hourlyQuotas lists the hourly byte counters a create from r by ownerID
+// is charged to, with their limits: the client (IPv4 address or IPv6 /64)
+// and the signed-in owner (limits.bytes_per_ip_per_hour), and the client's
+// IPv6 /48 (limits.bytes_per_ipv6_48_per_hour).
+func (s *Server) hourlyQuotas(r *http.Request, ownerID string) (ids []string, limits []int64) {
+	l := s.cfg.Limits
+	ip := s.clientIP(r)
+	if n := l.BytesPerIPPerHour; n > 0 {
+		ids, limits = append(ids, s.quotaKey("ip", limitKey(ip))), append(limits, n)
+		if ownerID != "" {
+			ids, limits = append(ids, s.quotaKey("owner", ownerID)), append(limits, n)
+		}
+	}
+	if n := l.BytesPerIPv6PrefixPerHour; n > 0 {
+		if pk := prefixKey(ip, false); pk != "" { // IPv6 only
+			ids, limits = append(ids, s.quotaKey("ip48", pk)), append(limits, n)
+		}
+	}
+	return ids, limits
+}
+
 // reserveBytes charges a new secret's text and declared file size against
 // every byte quota, and checks free disk space for the file. On failure
-// nothing stays charged; the returned status/code/message describe the
-// refusal.
-func (s *Server) reserveBytes(r *http.Request, ownerID string, textBytes, fileBytes int64) (int, string, string) {
+// nothing stays charged and the returned status/code/message describe the
+// refusal; on success the reservation is returned for refund.
+func (s *Server) reserveBytes(r *http.Request, ownerID string, textBytes, fileBytes int64) (*reservation, int, string, string) {
 	ctx := r.Context()
-	l := s.cfg.Limits
 	size := textBytes + fileBytes
 	if fileBytes > 0 {
 		if err := s.checkFreeSpace(fileBytes); err != nil {
-			return http.StatusInsufficientStorage, "storage_full", "not enough free storage for this file; try again later"
+			return nil, http.StatusInsufficientStorage, "storage_full", "not enough free storage for this file; try again later"
 		}
 	}
+	res := &reservation{size: size}
 	if size <= 0 {
-		return 0, "", ""
+		return res, 0, "", ""
 	}
-	var charged []string
-	undo := func() {
-		for _, id := range charged {
-			if err := s.addCounter(context.WithoutCancel(ctx), id, -size, 0, time.Hour); err != nil {
-				slog.Error("quota release", "err", err)
-			}
-		}
-	}
-	if n := l.BytesPerIPPerHour; n > 0 {
-		keys := []string{s.quotaKey("ip", limitKey(s.clientIP(r)))}
-		if ownerID != "" {
-			keys = append(keys, s.quotaKey("owner", ownerID))
-		}
-		for _, id := range keys {
-			if err := s.addCounter(ctx, id, size, n, time.Hour); err != nil {
-				undo()
-				if errors.Is(err, errQuota) {
-					s.emit(r, events.Event{Type: events.AccessDenied, Details: map[string]any{"reason": "byte_quota", "path": r.URL.Path}}) //nolint:contextcheck // emit derives its context from r
-					return http.StatusTooManyRequests, "quota_exceeded", "storage quota for this hour reached (limits.bytes_per_ip_per_hour)"
+	ids, limits := s.hourlyQuotas(r, ownerID)
+	for i, id := range ids {
+		var window int64
+		if err := s.addWindowed(ctx, id, size, limits[i], time.Hour, &window); err != nil {
+			s.refund(ctx, res)
+			if errors.Is(err, errQuota) {
+				s.emit(r, events.Event{Type: events.AccessDenied, Details: map[string]any{"reason": "byte_quota", "path": r.URL.Path}}) //nolint:contextcheck // emit derives its context from r
+				setting := "limits.bytes_per_ip_per_hour"
+				if strings.HasPrefix(id, "ip48:") {
+					setting = "limits.bytes_per_ipv6_48_per_hour"
 				}
-				return s.storeStatus(r, err)
+				return nil, http.StatusTooManyRequests, "quota_exceeded", "storage quota for this hour reached (" + setting + ")"
 			}
-			charged = append(charged, id)
+			st, code, msg := s.storeStatus(r, err)
+			return nil, st, code, msg
 		}
+		res.hourly = append(res.hourly, hourlyCharge{id: id, window: window})
 	}
-	if n := l.MaxTotalBytes; n > 0 {
+	if n := s.cfg.Limits.MaxTotalBytes; n > 0 {
 		if err := s.addCounter(ctx, totalBytesID, size, n, totalBytesTTL); err != nil {
-			undo()
+			s.refund(ctx, res)
 			if errors.Is(err, errQuota) {
 				if ok, n := s.totalFullLog.Allow(time.Now()); ok {
 					slog.Warn("limits.max_total_bytes reached: refusing new secrets", "suppressed", n)
 				}
-				return http.StatusInsufficientStorage, "storage_full", "storage is full; try again later"
+				return nil, http.StatusInsufficientStorage, "storage_full", "storage is full; try again later"
 			}
-			return s.storeStatus(r, err)
+			st, code, msg := s.storeStatus(r, err)
+			return nil, st, code, msg
 		}
+		res.total = true
 	}
-	return 0, "", ""
+	return res, 0, "", ""
 }
 
 // secretBytes is what a secret counts against the byte quotas: its

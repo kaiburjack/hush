@@ -40,6 +40,7 @@ export const create = {
   "create.submitUploading": "Wird hochgeladen…",
   "create.tooBig": "Dieses Geheimnis ist verschlüsselt {size} groß; erlaubt sind {max}. Teilen Sie es stattdessen als Datei.",
   "create.tooBigSignIn": "Dieses Geheimnis ist verschlüsselt {size} groß; erlaubt sind {max}. Teilen Sie es stattdessen als Datei, oder melden Sie sich an, um Geheimnisse bis zu {signedIn} zu teilen.",
+  "create.outcomeUnknown": "Der Server konnte nicht bestätigen, ob der Link erstellt wurde. Es wurde kein Link angezeigt, daher lässt sich damit nichts öffnen: Erstellen Sie ihn erneut.",
   "create.notRestricted": "Der Server hat dieses Geheimnis nicht auf den Empfänger beschränkt, daher wurde es wieder gelöscht. Es wurde nichts geteilt.",
   "create.uploadUnfinished": "Der Upload wurde nicht abgeschlossen",
   "create.uploadUnfinishedBody": "Ihre Datei ist verschlüsselt und ihr Link ist reserviert. Wiederholen Sie den Upload, um ihn abzuschließen; es wird nichts doppelt verschlüsselt.",

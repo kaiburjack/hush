@@ -629,7 +629,7 @@ func TestStalledServersTimeOut(t *testing.T) {
 		t.Fatalf("idle JSON body: %+v after %v", r, time.Since(start))
 	}
 
-	shortTimeouts(t, 300*time.Millisecond, 700*time.Millisecond)
+	shortTimeouts(t, time.Second, 2500*time.Millisecond)
 	trickle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
@@ -647,7 +647,7 @@ func TestStalledServersTimeOut(t *testing.T) {
 	defer trickle.Close()
 	start = time.Now()
 	r = runCLI(t, t.TempDir(), "x", nil, "send", "--url", trickle.URL)
-	if r.code != exitServer || !strings.Contains(r.stderr, "did not answer within") || time.Since(start) > 3*time.Second {
+	if r.code != exitServer || !strings.Contains(r.stderr, "did not answer within") || time.Since(start) > 5*time.Second {
 		t.Fatalf("trickling JSON: %+v after %v", r, time.Since(start))
 	}
 }

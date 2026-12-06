@@ -183,14 +183,33 @@ test.describe("expiry choices", () => {
 
   test("text over a small server limit is refused in the form, and the UI explains the limit", async ({ page }) => {
     await page.goto(SMALL + "/");
-    await page.getByLabel("Secret", { exact: true }).fill("x".repeat(4000));
-    await expect(page.getByRole("alert")).toContainText("The limit is 3.8 KB");
-    await expect(page.getByRole("button", { name: "Encrypt and create link" })).toBeDisabled();
-    await page.getByLabel("Secret", { exact: true }).fill("x".repeat(3000));
-    await expect(page.getByRole("alert")).toHaveCount(0);
-    await page.getByRole("button", { name: "Encrypt and create link" }).click();
-    await expect(page.getByRole("heading", { name: "Your link is ready" })).toBeVisible();
+    const secret = page.getByLabel("Secret", { exact: true });
+    const create = page.getByRole("button", { name: "Encrypt and create link" });
+    // 4096 bytes of envelope: 77 go to header, salt, IV, tag and JSON wrapping, 4019 to the text.
+    await secret.fill("x".repeat(4020));
+    await expect(page.getByRole("alert")).toContainText("This text is 3.9 KB. The limit is 3.9 KB");
+    await expect(create).toBeDisabled();
+    // Escapes count as sent: 2010 quotes are 4020 bytes of JSON.
+    await secret.fill('"'.repeat(2010));
+    await expect(page.getByRole("alert")).toContainText("share it as a file instead");
+    await expect(create).toBeDisabled();
   });
+
+  for (const [what, text] of [
+    ["plain text", "x".repeat(4019)],
+    ["text full of escapes (newlines, quotes, backslashes, control characters)", "\n\"\\".repeat(668) + "\u0001xxxxx"],
+  ] as const) {
+    test(`${what} exactly at the limit is accepted by the form and the server, with a password`, async ({ page }) => {
+      expect(JSON.stringify(text).length - 2).toBe(4019);
+      await page.goto(SMALL + "/");
+      await page.getByLabel("Secret", { exact: true }).fill(text);
+      await page.getByRole("switch", { name: /Require a password/ }).check();
+      await page.getByLabel("Password", { exact: true }).fill("pw");
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await page.getByRole("button", { name: "Encrypt and create link" }).click();
+      await expect(page.getByRole("heading", { name: "Your link is ready" })).toBeVisible({ timeout: 30_000 });
+    });
+  }
 });
 
 test.describe("keyboard-only use", () => {

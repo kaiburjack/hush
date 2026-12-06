@@ -125,7 +125,7 @@ func TestRequestRoundTripCLIToCLI(t *testing.T) {
 		t.Fatalf("key file mode: %v %v", st.Mode(), err)
 	}
 	rec := loadRec(t, keyPath)
-	if rec.ID != m[2] || hushcrypto.Fingerprint(rec.pub) != m[3] || *rec.LabelKey != m[4] ||
+	if rec.ID != m[2] || hushcrypto.Fingerprint(rec.pub) != m[3] || rec.LabelKey != m[4] ||
 		rec.Label != "DB password for ticket #4711 ✓" || rec.Note != "read-only user, please\nthanks" {
 		t.Fatalf("record does not match the link: %+v", rec)
 	}
@@ -207,21 +207,29 @@ func TestRespondEscapesLabelAndNote(t *testing.T) {
 	h := newHarness(t, nil, nil)
 	priv, _ := hushcrypto.GenerateRequestKey(nil)
 	lk := hushcrypto.NewLinkKey()
-	label, _ := sealText("pay me\x1b]0;pwned\x07\x1b[2J\rLabel: fake\u202e", lk)
-	note, _ := sealText("note\x9b31m\u2066x", lk)
-	id, _ := rawCreateRequest(t, h, priv.PublicKey(), label, note)
+	// U+009B is the C1 CSI (as a rune: "\x9b" alone would not be valid UTF-8 and couldn't be sealed).
+	label, note, err := sealRequestTexts("pay me\x1b]0;pwned\x07\x1b[2J\rLabel: fake\u202e", "note\u009b31m\u2066x", lk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := rawCreateRequest(t, h, priv.PublicKey(), lk, label, note)
 	link := h.ts.URL + "/r/" + id + "#" + hushcrypto.Fingerprint(priv.PublicKey()) + "." + hushcrypto.B64.EncodeToString(lk)
 	r := h.respond(link, "x")
-	if r.code != 0 || hasTerminalControl(r.stderr) || !strings.Contains(r.stderr, `\x1b]0;pwned\x07`) {
+	if r.code != 0 || hasTerminalControl(r.stderr) || !strings.Contains(r.stderr, `\x1b]0;pwned\x07`) || !strings.Contains(r.stderr, "Note:  note") {
 		t.Fatalf("label not escaped: %+v", r)
 	}
 }
 
 // rawCreateRequest creates a request through the API directly (as a browser
 // would) and returns its ID and manage token.
-func rawCreateRequest(t *testing.T, h *harness, pub []byte, label, note string) (string, string) {
+func rawCreateRequest(t *testing.T, h *harness, pub, labelKey []byte, label, note string) (string, string) {
 	t.Helper()
-	body := mustJSON(t, createRequestBody{PublicKey: hushcrypto.B64.EncodeToString(pub), Label: label, Note: note, ExpiresIn: 86400, ResponseExpiresIn: 3600})
+	tok, err := hushcrypto.ReplyToken(labelKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := mustJSON(t, createRequestBody{PublicKey: hushcrypto.B64.EncodeToString(pub), Label: label, Note: note, ExpiresIn: 86400, ResponseExpiresIn: 3600,
+		ReplyVerifier: hushcrypto.B64.EncodeToString(hushcrypto.ReplyVerifier(tok))})
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, h.ts.URL+"/api/requests", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Hush-Client", "1")
@@ -245,11 +253,23 @@ type browserFixture struct {
 	LabelCiphertext string `json:"labelCiphertext"`
 	NoteCiphertext  string `json:"noteCiphertext"`
 	Fingerprint     string `json:"fingerprint"`
+	// The web's reply token and verifier for the export's label key, and a
+	// reply sealed by the web's respond code (with its MAC, §1.4).
+	ReplyToken    string       `json:"replyToken"`
+	ReplyVerifier string       `json:"replyVerifier"`
+	Reply         fixtureReply `json:"reply"`
+}
+
+// fixtureReply is a request reply sealed by one implementation for the other.
+type fixtureReply struct {
+	Ciphertext          string `json:"ciphertext"`
+	ResponseKeyMaterial string `json:"responseKeyMaterial"`
+	Text                string `json:"text"`
 }
 
 func loadBrowserFixture(t *testing.T) browserFixture {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "browser-request-v2.json"))
+	raw, err := os.ReadFile(filepath.Join(pkgDir, "testdata", "browser-request-v2.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,14 +315,14 @@ func TestBrowserRequestAnsweredAndCollectedByCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, tok := rawCreateRequest(t, h, brec.pub, f.LabelCiphertext, f.NoteCiphertext)
+	id, tok := rawCreateRequest(t, h, brec.pub, brec.labelKey, f.LabelCiphertext, f.NoteCiphertext)
 	// The browser stores the server's ID and token in the same record.
 	var m map[string]any
 	_ = json.Unmarshal([]byte(f.Export), &m)
 	m["id"], m["manageToken"] = id, tok
 	exp := mustJSON(t, m) // another serialisation of the same JSON (Go's escaping and key order)
 	keyPath := writeFile(t, t.TempDir(), "browser-export.json", exp)
-	link := h.ts.URL + "/r/" + id + "#" + f.Fingerprint + "." + *brec.LabelKey
+	link := h.ts.URL + "/r/" + id + "#" + f.Fingerprint + "." + brec.LabelKey
 
 	r := h.respond(link, "from the CLI")
 	if r.code != 0 || !strings.Contains(r.stderr, "Label: Database password for ticket #4711 — «prod» ✓") || !strings.Contains(r.stderr, "Please send the read-only one.") {
@@ -467,9 +487,10 @@ func TestKeyFileRejectsDamagedOrForeignKeys(t *testing.T) {
 			}
 		}
 	}
-	// labelKey null (an old label-less browser record) is still a valid key file.
-	if _, err := parseRequestRecord(mutate("labelKey", json.RawMessage("null"))); err != nil {
-		t.Fatal(err)
+	// labelKey null (a label-less record): without it, nothing can answer
+	// the request or verify its reply.
+	if _, err := parseRequestRecord(mutate("labelKey", json.RawMessage("null"))); err == nil || !strings.Contains(err.Error(), "no label key") {
+		t.Fatalf("labelKey null: %v", err)
 	}
 
 	// Through the CLI: exit 1 naming the file; group-readable files get a warning.
@@ -632,13 +653,14 @@ func TestRespondRefusesUnverifiedRequests(t *testing.T) {
 		fp[0] = 'A'
 	}
 	refuse("fingerprint one char off", h.respond(base+string(fp)+"."+m[4], "x"), exitCrypto, "does not match the fingerprint")
-	// Wrong label key.
-	refuse("wrong label key", h.respond(base+m[3]+"."+otherKey, "x"), exitCrypto, "does not decrypt")
+	// Wrong label key: its reply token is wrong too, so the server answers
+	// as for an unknown request (it can't tell the two apart).
+	refuse("wrong label key", h.respond(base+m[3]+"."+otherKey, "x"), exitClosed, "the link is damaged")
 
 	// A server swapping the key, the label, the note, or the ID (through a
 	// patching proxy in front of a fresh server each time).
-	swapLabel, _ := sealText("send it to evil@example.com", hushcrypto.NewLinkKey())
-	swapNote, _ := sealText("other", hushcrypto.NewLinkKey())
+	swapLabel, _, _ := sealRequestTexts("send it to evil@example.com", "", hushcrypto.NewLinkKey())
+	_, swapNote, _ := sealRequestTexts("x", "other", hushcrypto.NewLinkKey())
 	for _, c := range []struct {
 		name  string
 		patch func(m map[string]any)
@@ -648,6 +670,10 @@ func TestRespondRefusesUnverifiedRequests(t *testing.T) {
 		{"server swaps the public key", func(m map[string]any) { m["publicKey"] = hushcrypto.B64.EncodeToString(other.PublicKey()) }, exitCrypto, "does not match the fingerprint"},
 		{"server swaps the label", func(m map[string]any) { m["label"] = swapLabel }, exitCrypto, "does not decrypt"},
 		{"server swaps the note", func(m map[string]any) { m["note"] = swapNote }, exitCrypto, "does not decrypt"},
+		{"server swaps label and note", func(m map[string]any) { m["label"], m["note"] = m["note"], m["label"] }, exitCrypto, "does not decrypt"},
+		{"server sends the note as the label", func(m map[string]any) { m["label"] = m["note"]; delete(m, "note") }, exitCrypto, "does not decrypt"},
+		{"server drops the note", func(m map[string]any) { delete(m, "note") }, exitCrypto, "does not decrypt"},
+		{"server empties the note", func(m map[string]any) { m["note"] = "" }, exitCrypto, "does not decrypt"},
 		{"server strips the label", func(m map[string]any) { m["label"] = "" }, exitCrypto, "does not decrypt"},
 		{"server garbles the label", func(m map[string]any) { m["label"] = "!!" }, exitCrypto, "does not decrypt"},
 		{"server answers for another request", func(m map[string]any) { m["id"] = "SomeOtherId1" }, exitCrypto, "different request"},
@@ -675,6 +701,26 @@ func TestRespondRefusesUnverifiedRequests(t *testing.T) {
 	t.Cleanup(proxy.Close)
 	r := runCLI(t, t.TempDir(), strings.Replace(tl, th.ts.URL, proxy.URL, 1)+"\nx", nil, "respond", "-")
 	expectCode(t, r, exitCrypto, "does not decrypt")
+
+	// Even a note sealed with the request's own label key: the label says there is none.
+	th2 := newHarness(t, nil, nil)
+	tl2, tk2 := th2.mustCreateRequest("label only")
+	rec2 := loadRec(t, tk2)
+	lk2, err := hushcrypto.DecodeB64Strict(rec2.LabelKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ownNote, err := sealRequestTexts("x", "added with the right key", lk2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy2 := httptest.NewServer(jsonPatch("/api/requests/"+rec2.ID, func(m map[string]any) { m["note"] = ownNote })(proxyTo(th2.ts.URL)))
+	t.Cleanup(proxy2.Close)
+	r = runCLI(t, t.TempDir(), strings.Replace(tl2, th2.ts.URL, proxy2.URL, 1)+"\nx", nil, "respond", "-")
+	expectCode(t, r, exitCrypto, "does not decrypt")
+	if th2.count("POST", "/response") != 0 {
+		t.Fatal("reply sent to a request with an added note")
+	}
 }
 
 func TestRespondLinkSources(t *testing.T) {
@@ -918,8 +964,8 @@ func TestRotateWritesKeyBeforePut(t *testing.T) {
 	}
 	newLink := strings.TrimSpace(r.stdout)
 	after := loadRec(t, kp)
-	if newLink == oldLink || after.PublicKey == before.PublicKey || after.ManageToken != before.ManageToken || *after.LabelKey != *before.LabelKey ||
-		!strings.HasSuffix(newLink, hushcrypto.Fingerprint(after.pub)+"."+*after.LabelKey) {
+	if newLink == oldLink || after.PublicKey == before.PublicKey || after.ManageToken != before.ManageToken || after.LabelKey != before.LabelKey ||
+		!strings.HasSuffix(newLink, hushcrypto.Fingerprint(after.pub)+"."+after.LabelKey) {
 		t.Fatalf("new link %q", newLink)
 	}
 	if st, _ := os.Stat(kp); st.Mode().Perm() != 0o600 {
@@ -1176,5 +1222,229 @@ func TestHelpDocumentsRequests(t *testing.T) {
 		if !strings.Contains(r.stdout, want) {
 			t.Errorf("help lacks %q", want)
 		}
+	}
+}
+
+// ---- request texts: field binding and browser interop (DESIGN §1.4) ----
+
+// The CLI writes the same payload bytes as the web's sealRequestTexts, and
+// opening checks each text's field and the label's note flag.
+func TestRequestTextsBoundToTheirField(t *testing.T) {
+	t.Parallel()
+
+	lk := hushcrypto.NewLinkKey()
+	label, note, err := sealRequestTexts("the label ✓", "the \"note\"\n", lk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := func(ct string) string {
+		t.Helper()
+		env, derr := hushcrypto.DecodeB64Strict(ct)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		p, _, oerr := hushcrypto.OpenEnvelope(env, lk, "")
+		if oerr != nil {
+			t.Fatal(oerr)
+		}
+		return string(p)
+	}
+	if got := plain(label); got != `{"v":1,"type":"text","text":"the label ✓","field":"label","hasNote":true}` {
+		t.Fatalf("label payload %s", got)
+	}
+	if got := plain(note); got != `{"v":1,"type":"text","text":"the \"note\"\n","field":"note"}` {
+		t.Fatalf("note payload %s", got)
+	}
+	if l, n, oerr := openSealedRequestTexts(label, note, lk); oerr != nil || l != "the label ✓" || n != "the \"note\"\n" {
+		t.Fatalf("open: %q %q %v", l, n, oerr)
+	}
+	bare, none, err := sealRequestTexts("", "", lk)
+	if err != nil || none != "" || !strings.Contains(plain(bare), `"hasNote":false`) {
+		t.Fatalf("empty: %q %q %v", bare, none, err)
+	}
+	if l, n, err := openSealedRequestTexts(bare, "", lk); err != nil || l != "" || n != "" {
+		t.Fatalf("open empty: %q %q %v", l, n, err)
+	}
+	// Unbound (pre-binding) and foreign payloads under the right key.
+	seal := func(payload string) string {
+		env, _, err := hushcrypto.SealEnvelope([]byte(payload), lk, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hushcrypto.B64.EncodeToString(env)
+	}
+	for name, c := range map[string][2]string{
+		"swapped":                 {note, label},
+		"note sent as label":      {note, ""},
+		"label sent twice":        {label, label},
+		"note dropped":            {label, ""},
+		"note added":              {bare, note},
+		"no label":                {"", note},
+		"unbound label":           {seal(`{"v":1,"type":"text","text":"old"}`), ""},
+		"label without hasNote":   {seal(`{"v":1,"type":"text","text":"x","field":"label"}`), ""},
+		"hasNote not a bool":      {seal(`{"v":1,"type":"text","text":"x","field":"label","hasNote":"no"}`), ""},
+		"file payload as label":   {seal(`{"v":1,"type":"file","name":"a","mime":"b","size":0,"chunkSize":1,"nonce":"AAAAAAAAAAA","field":"label","hasNote":false}`), ""},
+		"label under another key": {func() string { l, _, _ := sealRequestTexts("x", "", hushcrypto.NewLinkKey()); return l }(), ""},
+	} {
+		if _, _, err := openSealedRequestTexts(c[0], c[1], lk); !errors.Is(err, errRequestTexts) {
+			t.Errorf("%s: want errRequestTexts, got %v", name, err)
+		}
+	}
+}
+
+// cliRequestTexts is testdata/cli-request-texts.json: a label and note sealed
+// by the CLI, which the web's tests open (web/src/crypto/crypto.edge.test.ts).
+type cliRequestTexts struct {
+	LabelKey  string `json:"labelKey"`
+	Label     string `json:"label"`
+	Note      string `json:"note"`
+	LabelText string `json:"labelText"`
+	NoteText  string `json:"noteText"`
+	// The CLI's reply token and verifier for labelKey, and a reply sealed by
+	// the CLI's respond code to the browser fixture's request
+	// (browser-request-v2.json), which the web opens with that export's keys.
+	ReplyToken    string       `json:"replyToken"`
+	ReplyVerifier string       `json:"replyVerifier"`
+	Reply         fixtureReply `json:"reply"`
+}
+
+// The CLI-sealed fixture still opens here. Regenerate it (after
+// browser-request-v2.json, whose request its reply answers) with
+// HUSH_UPDATE_CLI_FIXTURES=1 go test -run TestCLIRequestTextsFixture ./cmd/hush-cli
+func TestCLIRequestTextsFixture(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(pkgDir, "testdata", "cli-request-texts.json")
+	browser := loadBrowserFixture(t)
+	brec, err := parseRequestRecord([]byte(browser.Export))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("HUSH_UPDATE_CLI_FIXTURES") == "1" {
+		lk := hushcrypto.NewLinkKey()
+		f := cliRequestTexts{LabelKey: hushcrypto.B64.EncodeToString(lk), LabelText: "Database password for ticket #4711 — «prod» ✓", NoteText: "Please send the read-only one.\nThanks!"}
+		if f.Label, f.Note, err = sealRequestTexts(f.LabelText, f.NoteText, lk); err != nil {
+			t.Fatal(err)
+		}
+		tok, terr := hushcrypto.ReplyToken(lk)
+		if terr != nil {
+			t.Fatal(terr)
+		}
+		f.ReplyToken, f.ReplyVerifier = hushcrypto.B64.EncodeToString(tok), hushcrypto.B64.EncodeToString(hushcrypto.ReplyVerifier(tok))
+		// A reply to the browser's request, sealed by the respond command's own code.
+		f.Reply.Text = "Reply sealed by hush-cli — «ok» ✓\n"
+		sr, serr := sealReply(env{stdin: strings.NewReader(f.Reply.Text), stderr: io.Discard, isTTY: func(io.Reader) bool { return false }},
+			serverConfig{}, requestLinkParts{id: brec.ID, labelKey: brec.labelKey}, brec.pub, 1, nil, "")
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		f.Reply.Ciphertext, f.Reply.ResponseKeyMaterial = sr.body.Ciphertext, sr.body.EphemeralPublicKey
+		data, merr := json.MarshalIndent(f, "", "  ")
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		if werr := os.WriteFile(path, append(data, '\n'), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(pkgDir, "testdata", "cli-request-texts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f cliRequestTexts
+	if err = json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	lk, err := hushcrypto.DecodeB64Strict(f.LabelKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, n, err := openSealedRequestTexts(f.Label, f.Note, lk); err != nil || l != f.LabelText || n != f.NoteText {
+		t.Fatalf("fixture: %q %q %v", l, n, err)
+	}
+	tok, _ := hushcrypto.ReplyToken(lk)
+	if hushcrypto.B64.EncodeToString(tok) != f.ReplyToken || hushcrypto.B64.EncodeToString(hushcrypto.ReplyVerifier(tok)) != f.ReplyVerifier {
+		t.Fatal("reply token or verifier differs from the fixture")
+	}
+	if got := openFixtureReply(t, brec, f.Reply); got != f.Reply.Text {
+		t.Fatalf("CLI reply: %q", got)
+	}
+}
+
+// openFixtureReply opens a sealed reply with a request record's keys and
+// checks its MAC, as `request fetch` does (and the web's inbox).
+func openFixtureReply(t *testing.T, rec *requestRecord, r fixtureReply) string {
+	t.Helper()
+	material, err := hushcrypto.DecodeB64Strict(r.ResponseKeyMaterial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envlp, err := hushcrypto.DecodeB64Strict(r.Ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := hushcrypto.RecoverResponseKey(rec.ID, rec.priv, material)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _, err := hushcrypto.OpenEnvelope(envlp, k, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := hushcrypto.ParsePayload(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp, ok := p.(*hushcrypto.TextPayload)
+	if !ok {
+		t.Fatalf("reply payload %T", p)
+	}
+	if err := hushcrypto.VerifyReplyMAC(rec.labelKey, rec.ID, material, tp.ReplyMAC); err != nil {
+		t.Fatalf("reply MAC: %v", err)
+	}
+	if err := hushcrypto.VerifyReplyMAC(rec.labelKey, rec.ID+"x", material, tp.ReplyMAC); err == nil {
+		t.Fatal("MAC verified for another request")
+	}
+	return tp.Text
+}
+
+// The browser's fixture: the CLI derives the same reply token and verifier
+// from the export's label key, and a reply the web sealed opens with a valid
+// MAC (the browser → CLI direction of cli-request-texts.json's reply).
+func TestBrowserReplyAuthFixture(t *testing.T) {
+	t.Parallel()
+
+	f := loadBrowserFixture(t)
+	rec, err := parseRequestRecord([]byte(f.Export))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := hushcrypto.ReplyToken(rec.labelKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hushcrypto.B64.EncodeToString(tok) != f.ReplyToken || hushcrypto.B64.EncodeToString(hushcrypto.ReplyVerifier(tok)) != f.ReplyVerifier {
+		t.Fatalf("reply token/verifier differ from the browser's: %+v", f)
+	}
+	if got := openFixtureReply(t, rec, f.Reply); got != f.Reply.Text || !strings.Contains(got, "browser") {
+		t.Fatalf("browser reply: %q", got)
+	}
+}
+
+// The follow-up command suggested by `request status` names the server the
+// user passed with --url: key files name no server, so a bare
+// `request fetch --key FILE` fails without HUSH_URL or a config file.
+func TestStatusFetchHintRepeatsURL(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, nil, nil)
+	link, keyPath := h.mustCreateRequest("a password please")
+	if r := h.respond(link, "the reply"); r.code != 0 {
+		t.Fatalf("respond: %+v", r)
+	}
+	r := h.request("", nil, "status", "--key", keyPath)
+	want := "hush-cli request fetch --url " + h.ts.URL + " --key " + keyPath
+	if r.code != 0 || !strings.Contains(r.stderr, want) {
+		t.Fatalf("status hint: want %q in %+v", want, r)
 	}
 }

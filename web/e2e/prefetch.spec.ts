@@ -56,19 +56,38 @@ for (const where of ["top", "policy"] as const) {
       expect(status.calls).toBe(0);
     });
 
-    test("password: asked after fetching; a wrong one is re-entered without fetching again", async ({ page }) => {
+    test("password: optional field from the start, asked for after fetching without moving the button; a wrong one is re-entered without fetching again", async ({ page }) => {
       const s = await createSecret(page, OPEN, { text: "blind with password", password: "right" });
       const status = await blind(page, where);
       let opens = 0;
       page.on("request", (r) => {
         if (r.method() === "POST" && r.url().endsWith(`/api/secrets/${s.id}/open`)) opens++;
       });
+      // A slow open: the answer (a password is needed) arrives well after the click.
+      await page.route(/\/api\/secrets\/[^/]+\/open$/, async (route) => {
+        await new Promise((r) => setTimeout(r, 1500));
+        await route.continue();
+      });
       await openFresh(page, s.link);
-      await expect(page.getByLabel("Password", { exact: true })).toHaveCount(0);
-      await page.getByRole("button", { name: "Reveal secret" }).click();
       const pw = page.getByLabel("Password", { exact: true });
+      // Nothing is known before fetching: the (optional) field is there from the start.
       await expect(pw).toBeVisible();
+      await expect(pw).toBeEmpty();
+      const button = page.locator("form.sealed button[type=submit]");
+      // Page coordinates: on a short screen the click scrolls the button into view.
+      const buttonAt = () =>
+        button.evaluate((b) => {
+          const r = b.getBoundingClientRect();
+          return { x: r.left + window.scrollX, y: r.top + window.scrollY };
+        });
+      const before = await buttonAt();
+      await page.getByRole("button", { name: "Reveal secret" }).click();
+      await expect(page.getByRole("alert")).toContainText("protected with a password");
       await expect(page.getByText(/held only in this tab/)).toBeVisible();
+      // The late answer moves nothing: the button is where it was (CLS misses a replaced element).
+      const after = await buttonAt();
+      expect(Math.abs(after.y - before.y), `button moved from y=${before.y} to y=${after.y}`).toBeLessThan(1);
+      expect(Math.abs(after.x - before.x), `button moved from x=${before.x} to x=${after.x}`).toBeLessThan(1);
       await check(page, "blind: password asked");
       await pw.fill("wrong");
       await page.getByRole("button", { name: "Try again" }).click();

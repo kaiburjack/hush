@@ -21,9 +21,10 @@ func TestOpenStore(t *testing.T) {
 
 	mr := miniredis.RunT(t)
 	cases := map[string]config.Database{
-		"memory": {Driver: "memory"},
-		"sqlite": {Driver: "sqlite", Path: filepath.Join(t.TempDir(), "h.db")},
-		"redis":  {Driver: "redis", URL: "redis://" + mr.Addr(), Prefix: "t:"},
+		"memory":                    {Driver: "memory"},
+		"sqlite":                    {Driver: "sqlite", Path: filepath.Join(t.TempDir(), "h.db")},
+		"sqlite in a new directory": {Driver: "sqlite", Path: filepath.Join(t.TempDir(), "data", "h.db")},
+		"redis":                     {Driver: "redis", URL: "redis://" + mr.Addr(), Prefix: "t:"},
 	}
 	for name, c := range cases {
 		st, err := openStore(c)
@@ -35,10 +36,14 @@ func TestOpenStore(t *testing.T) {
 		}
 		_ = st.Close()
 	}
+	// A missing directory is created (the default data/hush.db); one that
+	// cannot be (a file in the way) is an error.
+	notDir := filepath.Join(t.TempDir(), "file")
+	writeTestFile(t, notDir, nil)
 	for name, c := range map[string]config.Database{
 		"unknown":   {Driver: "mysql"},
 		"bad redis": {Driver: "redis", URL: "not-a-url"},
-		"bad path":  {Driver: "sqlite", Path: filepath.Join(t.TempDir(), "missing", "dir", "h.db")},
+		"bad path":  {Driver: "sqlite", Path: filepath.Join(notDir, "dir", "h.db")},
 	} {
 		if st, err := openStore(c); err == nil {
 			_ = st.Close()

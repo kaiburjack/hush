@@ -15,7 +15,7 @@ import { ConfigProvider } from "../config";
 import { b64uDecode, b64uEncode } from "../crypto/encoding";
 import { generateLinkKey, sealEnvelope, type FilePayload } from "../crypto/envelope";
 import { encryptFile, encryptedSize, generateFileNonce } from "../crypto/file";
-import { encodeRespondFragment, generateRequestKeyPair, publicKeyFingerprint, requestPublicKeyFromPrivate, sealLabel } from "../crypto/request";
+import { encodeRespondFragment, generateRequestKeyPair, publicKeyFingerprint, requestPublicKeyFromPrivate, sealRequestTexts } from "../crypto/request";
 import { setLang } from "../i18n/core";
 import { listReceipts } from "../lib/receiptStore";
 import { resetStatuses } from "../lib/requestStatus";
@@ -44,6 +44,9 @@ class PlannedXHR {
   responseText = "";
   open() {}
   setRequestHeader() {}
+  getAllResponseHeaders() {
+    return "";
+  }
   send() {
     xhrSends++;
     const outcome = xhrPlan.shift() ?? "ok";
@@ -201,8 +204,8 @@ describe("bug #1: an interrupted upload is retried without a new secret", () => 
     const ID = "req_ABCDEFGH";
     const kp = await generateRequestKeyPair();
     const fp = await publicKeyFingerprint(kp.publicKey);
-    const sealed = await sealLabel("the file, please");
-    srv.on(`GET /api/requests/${ID}`, { id: ID, label: sealed.ciphertext, publicKey: b64uEncode(kp.publicKey), expiresAt: future(86400), status: "open", requestedBy: "a@b.c" });
+    const sealed = await sealRequestTexts("the file, please", "");
+    srv.on(`GET /api/requests/${ID}`, { id: ID, label: sealed.label, publicKey: b64uEncode(kp.publicKey), expiresAt: future(86400), status: "open", requestedBy: "a@b.c" });
     srv.on(`POST /api/requests/${ID}/response`, () => Response.json({ secretId: "resp_1234567", uploadToken: "upload-token-xyz" }, { status: 201 }));
     xhrPlan = ["fail"];
     mountApp(`/r/${ID}#${encodeRespondFragment(fp, sealed.labelKey)}`);
@@ -227,7 +230,33 @@ describe("bug #1: an interrupted upload is retried without a new secret", () => 
     expect(xhrSends).toBe(3);
   });
 
-  it("CreatePage 'Start over' deletes the half-created secret", async () => {
+  it("CreatePage 'Start over' deletes the half-created secret with its upload token", async () => {
+    srv.on("POST /api/secrets", { id: SID, expiresAt: future(86400), receiptToken: "rcpt-token-0123456789", uploadToken: "upl" });
+    srv.on(`DELETE /api/secrets/${SID}`, () => new Response(null, { status: 204 }));
+    xhrPlan = ["fail"];
+    mountApp("/");
+    await pickFile();
+    await userEvent.click(screen.getByRole("button", { name: "Encrypt and create link" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Start over" }));
+    await waitFor(() => expect(srv.count(`DELETE /api/secrets/${SID}`)).toBe(1));
+    const del = srv.calls.find((c) => c.method === "DELETE" && c.url === `/api/secrets/${SID}`)!;
+    expect(new Headers(del.headers).get("X-Upload-Token")).toBe("upl");
+    expect(srv.count("DELETE /api/receipts")).toBe(0);
+    expect(screen.getByRole("button", { name: "Encrypt and create link" })).toBeTruthy();
+  });
+
+  it("CreatePage 'Start over' deletes the half-created secret without read receipts", async () => {
+    srv.on("POST /api/secrets", { id: SID, expiresAt: future(86400), receiptToken: null, uploadToken: "upl" });
+    srv.on(`DELETE /api/secrets/${SID}`, () => new Response(null, { status: 204 }));
+    xhrPlan = ["fail"];
+    mountApp("/");
+    await pickFile();
+    await userEvent.click(screen.getByRole("button", { name: "Encrypt and create link" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Start over" }));
+    await waitFor(() => expect(srv.count(`DELETE /api/secrets/${SID}`)).toBe(1));
+  });
+
+  it("CreatePage 'Start over' falls back to the receipt on servers without the endpoint", async () => {
     srv.on("POST /api/secrets", { id: SID, expiresAt: future(86400), receiptToken: "rcpt-token-0123456789", uploadToken: "upl" });
     srv.on("DELETE /api/receipts", () => new Response(null, { status: 204 }));
     xhrPlan = ["fail"];
@@ -236,7 +265,54 @@ describe("bug #1: an interrupted upload is retried without a new secret", () => 
     await userEvent.click(screen.getByRole("button", { name: "Encrypt and create link" }));
     await userEvent.click(await screen.findByRole("button", { name: "Start over" }));
     await waitFor(() => expect(srv.count("DELETE /api/receipts")).toBe(1));
-    expect(screen.getByRole("button", { name: "Encrypt and create link" })).toBeTruthy();
+  });
+
+  async function fileReplyThatFails(deleteStatus = 204) {
+    const ID = "req_ABCDEFGH";
+    const kp = await generateRequestKeyPair();
+    const fp = await publicKeyFingerprint(kp.publicKey);
+    const sealed = await sealRequestTexts("the file, please", "");
+    srv.on(`GET /api/requests/${ID}`, { id: ID, label: sealed.label, publicKey: b64uEncode(kp.publicKey), expiresAt: future(86400), status: "open", requestedBy: "a@b.c" });
+    let n = 0;
+    srv.on(`POST /api/requests/${ID}/response`, () => Response.json({ secretId: `resp_123456${n++}`, uploadToken: `upl-${n}` }, { status: 201 }));
+    srv.on("DELETE /api/secrets/resp_1234560", () =>
+      deleteStatus === 204 ? new Response(null, { status: 204 }) : Response.json({ error: "x", code: "internal" }, { status: deleteStatus }),
+    );
+    xhrPlan = ["fail"];
+    const view = mountApp(`/r/${ID}#${encodeRespondFragment(fp, sealed.labelKey)}`);
+    await pickFile();
+    await userEvent.click(screen.getByRole("button", { name: "Encrypt and send" }));
+    await screen.findByRole("button", { name: "Retry upload" });
+    return { ID, view };
+  }
+
+  it("RespondPage 'Start over' withdraws the unfinished reply with its upload token; a new one can be sent", async () => {
+    const { ID } = await fileReplyThatFails();
+    await userEvent.click(screen.getByRole("button", { name: "Start over" }));
+    await waitFor(() => expect(srv.count("DELETE /api/secrets/resp_1234560")).toBe(1));
+    const del = srv.calls.find((c) => c.method === "DELETE")!;
+    expect(del.headers.get("X-Upload-Token")).toBe("upl-1");
+    // The form is usable again and sending makes a new reply (the request was reopened).
+    const send = await screen.findByRole("button", { name: "Encrypt and send" });
+    expect(screen.queryByRole("button", { name: "Retry upload" })).toBeNull();
+    xhrPlan = ["ok"];
+    await userEvent.click(send);
+    expect(await screen.findByRole("heading", { name: "Sent" })).toBeTruthy();
+    expect(srv.count(`POST /api/requests/${ID}/response`)).toBe(2);
+  });
+
+  it("RespondPage keeps the reply (Retry stays) when withdrawing it fails, and says why", async () => {
+    await fileReplyThatFails(500);
+    await userEvent.click(screen.getByRole("button", { name: "Start over" }));
+    expect(await screen.findByText(/Something went wrong on the server/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry upload" })).toBeTruthy();
+  });
+
+  it("RespondPage: leaving the page with an unfinished file reply withdraws it", async () => {
+    const { view } = await fileReplyThatFails();
+    expect(srv.count("DELETE /api/secrets/resp_1234560")).toBe(0);
+    view.unmount();
+    await waitFor(() => expect(srv.count("DELETE /api/secrets/resp_1234560")).toBe(1));
   });
 });
 
@@ -361,7 +437,7 @@ async function storedReq(id: string, over: Partial<StoredRequest> = {}): Promise
     pqSeed: b64uEncode(kp.pqSeed),
     publicKey: b64uEncode(kp.publicKey),
     manageToken: "manage-token-0123456789",
-    labelKey: null,
+    labelKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     label: "x",
     createdAt: new Date().toISOString(),
     expiresAt: future(86400),
@@ -412,7 +488,7 @@ describe("bug #8: expiry shown == expiry sent", () => {
 describe("bug #9: bad dates and render errors", () => {
   it("import rejects records with unparseable dates", async () => {
     const kp = await generateRequestKeyPair();
-    const text = JSON.stringify({ v: 2, id: "req_BADDATE1", privateKey: b64uEncode(kp.ecPrivateKeyPkcs8), pqSeed: b64uEncode(kp.pqSeed), publicKey: b64uEncode(kp.publicKey), manageToken: "manage-token-0123456789", labelKey: null, label: "x", createdAt: "2026-12-05 10:00", expiresAt: "next week" });
+    const text = JSON.stringify({ v: 2, id: "req_BADDATE1", privateKey: b64uEncode(kp.ecPrivateKeyPkcs8), pqSeed: b64uEncode(kp.pqSeed), publicKey: b64uEncode(kp.publicKey), manageToken: "manage-token-0123456789", labelKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", label: "x", createdAt: "2026-12-05 10:00", expiresAt: "next week" });
     expect(() => parseImport(text)).toThrow();
   });
 
@@ -548,6 +624,20 @@ describe("parity: restricted, sign-in and notify on create (§4.4, §4.6)", () =
     expect(await screen.findByText(/didn't restrict this secret/)).toBeTruthy();
     expect(srv.count("DELETE /api/receipts")).toBe(1);
     expect(screen.queryByRole("heading", { name: "Your link is ready" })).toBeNull();
+  });
+
+  it("without a receipt, an unrestricted file secret is deleted with its upload token (never uploaded)", async () => {
+    srv.on("POST /api/secrets", { id: SID, expiresAt: future(), receiptToken: null, uploadToken: "upl", restricted: false });
+    srv.on(`DELETE /api/secrets/${SID}`, () => new Response(null, { status: 204 }));
+    mountApp("/", signedIn({ features: { files: true, requests: true, receipts: false, readOnly: false, restrictedRecipients: true } }));
+    await pickFile();
+    await userEvent.type(screen.getByLabelText(/Restrict to recipient/), "bob@example.com");
+    await userEvent.click(screen.getByRole("button", { name: "Encrypt and create link" }));
+    expect(await screen.findByText(/didn't restrict this secret/)).toBeTruthy();
+    expect(srv.count(`DELETE /api/secrets/${SID}`)).toBe(1);
+    const del = srv.calls.find((c) => c.method === "DELETE")!;
+    expect(del.headers.get("X-Upload-Token")).toBe("upl");
+    expect(xhrSends).toBe(0);
   });
 
   it("hides notify unless the email is verified, and sends requireAuth when chosen", async () => {
@@ -727,7 +817,9 @@ describe("parity: requests (§4.7)", () => {
     expect(updated.pqSeed).not.toBe(rec.pqSeed);
     expect(await requestPublicKeyFromPrivate(b64uDecode(updated.privateKey), b64uDecode(updated.pqSeed))).toEqual(b64uDecode(updated.publicKey));
     expect(srv.calls.find((c) => c.method === "PUT")!.body).toEqual({ publicKey: updated.publicKey });
-    const fp = encodeRespondFragment(await publicKeyFingerprint(Uint8Array.from(atob(updated.publicKey.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))), null);
+    const fp = encodeRespondFragment(await publicKeyFingerprint(Uint8Array.from(atob(updated.publicKey.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))), b64uDecode(updated.labelKey));
+    // The label key (so the reply token) stays: only the public key changed.
+    expect(updated.labelKey).toBe(rec.labelKey);
     await waitFor(() => expect((within(row).getByLabelText("Link to send") as HTMLInputElement).value).toBe(`${window.location.origin}/r/req_KEYS0001#${fp}`));
   });
 

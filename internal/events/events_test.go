@@ -95,6 +95,9 @@ func TestEmitFingerprintsIDs(t *testing.T) {
 	}
 }
 
+// testID is shaped like a secret ID (22 base64url characters).
+const testID = "AbCdEfGhIjKlMnOpQrSt-_"
+
 func TestRedactPath(t *testing.T) {
 	t.Parallel()
 
@@ -106,6 +109,13 @@ func TestRedactPath(t *testing.T) {
 		"/api/secrets/":             "/api/secrets/",
 		"/api/config":               "/api/config",
 		"/static/secrets/not-an-id": "/static/secrets/not-an-id",
+		// Info 1: empty or "." segments must not hide the ID.
+		"/api/secrets//abc/open":                   "/api/secrets//~" + Fingerprint("abc") + "/open",
+		"//api//secrets///abc":                     "//api//secrets///~" + Fingerprint("abc"),
+		"/api/./requests/./xyz":                    "/api/./requests/./~" + Fingerprint("xyz"),
+		"/api/me//secrets/abc":                     "/api/me//secrets/~" + Fingerprint("abc"),
+		"/x/../api/secrets/../" + testID + "/open": "/x/../api/secrets/../~" + Fingerprint(testID) + "/open",
+		"/anything/" + testID:                      "/anything/~" + Fingerprint(testID),
 	} {
 		if got := RedactPath(in); got != want {
 			t.Errorf("RedactPath(%q) = %q, want %q", in, got, want)

@@ -21,7 +21,9 @@ defaults:
     shell: bash --noprofile --norc -euo pipefail {0}
 
 # Caches: scheduled and manual runs run on main and may save. Jobs restore
-# CI's Go caches (.github/actions/setup), the fuzz jobs keep their own.
+# CI's Go caches (.github/actions/setup) and BuildKit scopes; the fuzz jobs
+# keep their own: a build cache saved once per Go version and go.sum, and
+# the rolling corpora (one new entry per target and night, small).
 
 jobs:
   # Everything, including the timing-sensitive perf project (Core Web Vitals,
@@ -135,7 +137,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       # Coverage-instrumented fuzz builds (and the modules), shared by all
       # targets; the corpora under GOCACHE/fuzz are excluded here and cached
-      # per target below. Saved by one matrix job per run (the first wins).
+      # per target below. Saved once per key (no exact hit; when several
+      # targets race for it, the first wins).
       - name: Restore the fuzz build cache
         id: fuzz-build
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -144,9 +147,9 @@ jobs:
             ${{ steps.paths.outputs.gomodcache }}
             ${{ steps.paths.outputs.gocache }}
             !${{ steps.paths.outputs.gocache }}/fuzz
-          key: go-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', '**/go.sum') }}-${{ github.run_id }}
+          key: go-fuzz-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-${{ hashFiles('go.mod', '**/go.sum') }}
           restore-keys: |
-            go-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', '**/go.sum') }}-
+            go-fuzz-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-
             go-fuzz-${{ runner.os }}-${{ runner.arch }}-
       # Rolling corpus: each night starts from the previous night's corpus.
       - name: Fuzz corpus cache
@@ -161,7 +164,7 @@ jobs:
       - name: Fuzz
         run: go test -run='^$' -fuzz="^${TARGET}\$" -fuzztime="$FUZZTIME" "./$PKG"
       - name: Save the fuzz build cache
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.fuzz-build.outputs.cache-hit != 'true' }}
         continue-on-error: true # another target of this run may have saved it first
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -277,30 +280,25 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ steps.pins.outputs.buildkit }}
-      # Own cache scopes, seeded from CI's compose scopes on main.
-      - name: Build hush:local
+      # CI's BuildKit scopes (ci.yml), read only: a nightly export would add
+      # the changed build layers every night.
+      - name: Build hush:smoke
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          tags: hush:local
+          tags: hush:smoke
           load: true
           push: false
-          cache-from: |
-            type=gha,scope=nightly-compose-hush
-            type=gha,scope=compose-hush
-          cache-to: type=gha,scope=nightly-compose-hush,mode=max
-      - name: Build hush-seaweedfs:local
+          cache-from: type=gha,scope=ci-hush-${{ hashFiles('Dockerfile', '.dockerignore', 'go.mod', 'go.sum', 'web/package.json', 'web/package-lock.json') }}
+      - name: Build hush-seaweedfs:smoke
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: examples/compose
           file: examples/compose/seaweedfs.Dockerfile
-          tags: hush-seaweedfs:local
+          tags: hush-seaweedfs:smoke
           load: true
           push: false
-          cache-from: |
-            type=gha,scope=nightly-compose-seaweedfs
-            type=gha,scope=compose-seaweedfs
-          cache-to: type=gha,scope=nightly-compose-seaweedfs,mode=max
+          cache-from: type=gha,scope=compose-seaweedfs
       - name: Compose up, CLI round trips, down
         env:
           COMPOSE_BUILD: "0"

@@ -1,0 +1,78 @@
+# Hush's web UI on a static host (README "Hosting the UI separately"), with Caddy 2.
+#
+#   ui.example.com   this site: the contents of web/dist, plus config.json
+#   api.example.com  Hush (public_url), with frontend_url: https://ui.example.com
+#
+# Deploy append-only: copy each release's dist/assets/ next to the old files (never delete
+# them while a cached index.html may still name them), then replace index.html last.
+# config.json (example in this directory) goes next to index.html.
+
+# The UI's security headers (Hush sends the same for its embedded UI), imported by the site and
+# by its error handler: Caddy applies a `header` block that deletes a field (-Server) only when
+# the response is written, so for an error (a missing asset or config.json) the main route's
+# block never runs and handle_errors needs its own copy. connect-src, style-src, img-src and
+# font-src name the API: calls, the operator's custom CSS, logo and fonts come from there.
+# form-action 'self': the UI submits no forms anywhere.
+(hush_security_headers) {
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://api.example.com; img-src 'self' data: blob: https://api.example.com; connect-src 'self' https://api.example.com; font-src 'self' https://api.example.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'; upgrade-insecure-requests"
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Embedder-Policy "require-corp"
+		Cross-Origin-Resource-Policy "same-origin"
+		Origin-Agent-Cluster "?1"
+		Permissions-Policy "accelerometer=(), autoplay=(), bluetooth=(), browsing-topics=(), camera=(), clipboard-write=(self), display-capture=(), encrypted-media=(), fullscreen=(), gamepad=(), geolocation=(), gyroscope=(), hid=(), idle-detection=(), local-fonts=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), speaker-selection=(), usb=(), web-share=(), xr-spatial-tracking=()"
+		Strict-Transport-Security "max-age=63072000"
+		-Server
+	}
+}
+
+ui.example.com {
+	root * /srv/hush-ui
+
+	import hush_security_headers
+
+	# Caching. Pages such as /s/<id>, /r/<id> and /inbox/<id> carry a secret's or request's ID in
+	# their path: no shared cache or CDN may store them. Default deny: only these ID-free pages
+	# (Hush's own list) and the hashed assets may be cached.
+	@assets path /assets/*
+	@config path /config.json
+	@idfree path / /index.html /receipt /receipt/ /request /request/ /dashboard /dashboard/ /receipts /receipts/ /help /help/
+	@private not path /assets/* /config.json / /index.html /receipt /receipt/ /request /request/ /dashboard /dashboard/ /receipts /receipts/ /help /help/
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+	header @config Cache-Control "no-store"
+	header @idfree Cache-Control "no-cache"
+	header @private {
+		Cache-Control "private, no-cache"
+		CDN-Cache-Control "no-store"
+		Surrogate-Control "no-store"
+	}
+
+	# Caddy matches paths decoded and cleaned (/assets/..%2fs%2f<id> is /s/<id>, private), the
+	# same way it serves them, so @assets only ever covers real files below /assets/. But the
+	# Cache-Control lines above apply to error responses too: without this, a missing asset's 404
+	# would be cached for a year. Every error (a missing asset or config.json) is never stored,
+	# and gets the security headers (and no Server header) like every other response.
+	handle_errors {
+		import hush_security_headers
+		header Cache-Control "no-store"
+		header CDN-Cache-Control "no-store"
+		header Surrogate-Control "no-store"
+		respond "{err.status_code} {err.status_text}"
+	}
+
+	# A missing asset or config.json is a real 404 (never the app shell).
+	handle /assets/* {
+		file_server
+	}
+	handle /config.json {
+		file_server
+	}
+	# Every other path is a page of the single-page app.
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}

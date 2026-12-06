@@ -1,9 +1,15 @@
 /**
  * Live status of the requests stored in this browser, shared by the /request list and the nav
- * badge ("replies waiting"). One status lookup per request at a time; terminal states are cached.
+ * badge ("replies waiting"). One status lookup per request at a time, at most
+ * STATUS_CHECK_CONCURRENCY at once (a long list must not trip the server's rate limit); terminal
+ * states are cached, also across page loads (localStorage), and never looked up again. Only the
+ * server's own answers count as terminal: a 404/403/401 without one of its error codes (a proxy,
+ * an ingress default backend during a rollout) says nothing about the request. A failed lookup is
+ * tried again, backing off.
  */
 import { useEffect, useState } from "react";
 import { ApiError, api, type RequestStatus } from "../api";
+import { STATUS_CHECK_CONCURRENCY, forEachLimited } from "./pool";
 import { REQUESTS_CHANGED, listRequests, type StoredRequest } from "./requestStore";
 
 export type LocalStatus = RequestStatus | "gone";
@@ -42,8 +48,71 @@ function emit() {
 
 const terminal = (s: LocalStatus | undefined) => s === "cancelled" || s === "expired" || s === "gone";
 
+/**
+ * Terminal statuses of stored requests, kept across page loads: `{ [id]: status }`. Versioned:
+ * the unversioned key could hold a "gone" learnt from a proxy's stray 404, so it is dropped.
+ */
+export const TERMINAL_KEY = "hush:request-terminal:v2";
+const LEGACY_TERMINAL_KEY = "hush:request-terminal";
+let terminalLoaded = false;
+
+function readTerminal(): Record<string, LocalStatus> {
+  try {
+    const v = JSON.parse(localStorage.getItem(TERMINAL_KEY) ?? "{}") as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, LocalStatus>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Seeds the in-memory statuses with the remembered terminal ones (once per page load). */
+function loadTerminal(): void {
+  if (terminalLoaded) return;
+  terminalLoaded = true;
+  try {
+    localStorage.removeItem(LEGACY_TERMINAL_KEY);
+  } catch {
+    /* storage disabled */
+  }
+  for (const [id, s] of Object.entries(readTerminal())) if (terminal(s) && !statuses.has(id)) statuses.set(id, s);
+}
+
+/**
+ * Remembers a terminal status, or forgets a remembered one when the request turns out not to be
+ * terminal after all; entries of requests no longer stored here are dropped.
+ */
+function rememberTerminal(id: string, s: LocalStatus): void {
+  try {
+    const known = readTerminal();
+    if (!terminal(s) && !(id in known)) return;
+    const stored = new Set(listRequests().map((r) => r.id));
+    const all: Record<string, LocalStatus> = { ...known, [id]: s };
+    const kept = Object.fromEntries(Object.entries(all).filter(([k, v]) => stored.has(k) && terminal(v)));
+    localStorage.setItem(TERMINAL_KEY, JSON.stringify(kept));
+  } catch {
+    /* storage full or disabled: the status is looked up again next time */
+  }
+}
+
+/** Failed lookups per request: the next try waits RETRY_BASE_MS · 2^(n-1), at most RETRY_MAX_MS. */
+const failures = new Map<string, { n: number; next: number }>();
+export const RETRY_BASE_MS = 60_000;
+export const RETRY_MAX_MS = 30 * 60_000;
+
+/** A request whose status couldn't be read: is another try due? */
+function retryDue(id: string, now = Date.now()): boolean {
+  const f = failures.get(id);
+  return !f || now >= f.next;
+}
+
+/** The server's own "this request is gone for you" (never a proxy's bare 404/403/401). */
+export function isGoneAnswer(e: unknown): boolean {
+  return e instanceof ApiError && !e.uncoded && (e.code === "not_found" || e.code === "forbidden" || e.code === "unauthorized");
+}
+
 /** Fetches the status of one stored request (deduplicated). */
 export function checkStatus(rec: StoredRequest, force = false): Promise<void> {
+  loadTerminal();
   if (!force && terminal(statuses.get(rec.id))) return Promise.resolve();
   const running = inflight.get(rec.id);
   if (running) return running;
@@ -51,12 +120,20 @@ export function checkStatus(rec: StoredRequest, force = false): Promise<void> {
     .requestResponse(rec.id, rec.manageToken)
     .then(
       (r) => {
+        failures.delete(rec.id);
         statuses.set(rec.id, r.status);
+        rememberTerminal(rec.id, r.status);
       },
       (e: unknown) => {
-        if (e instanceof ApiError && (e.code === "not_found" || e.code === "forbidden" || e.code === "unauthorized")) {
+        if (isGoneAnswer(e)) {
+          failures.delete(rec.id);
           statuses.set(rec.id, "gone");
+          rememberTerminal(rec.id, "gone");
+          return;
         }
+        // Unknown for now: keep what was known, and try again later (backing off).
+        const n = (failures.get(rec.id)?.n ?? 0) + 1;
+        failures.set(rec.id, { n, next: Date.now() + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (n - 1)) });
       },
     )
     .finally(() => {
@@ -69,13 +146,16 @@ export function checkStatus(rec: StoredRequest, force = false): Promise<void> {
 
 export function setStatus(id: string, status: LocalStatus) {
   statuses.set(id, status);
+  rememberTerminal(id, status);
   emit();
 }
 
-/** For tests. */
+/** For tests: forget what this page load knows (the remembered terminal statuses are read again). */
 export function resetStatuses() {
   statuses.clear();
   inflight.clear();
+  failures.clear();
+  terminalLoaded = false;
 }
 
 function needsCheck(rec: StoredRequest): boolean {
@@ -89,7 +169,8 @@ export const waitingForReply = (s: LocalStatus | undefined) => s === "open" || s
 
 /**
  * Stored requests plus their live statuses. Re-checks open requests every minute while the page is
- * visible, and immediately when the stored set changes.
+ * visible (and requests whose status couldn't be read, backing off), and immediately when the
+ * stored set changes.
  */
 export function useLocalRequests(enabled = true): { recs: StoredRequest[]; status: (id: string) => LocalStatus | undefined } {
   const [recs, setRecs] = useState<StoredRequest[]>(listRequests);
@@ -110,18 +191,33 @@ export function useLocalRequests(enabled = true): { recs: StoredRequest[]; statu
 
   useEffect(() => {
     if (!enabled) return;
-    const check = () => {
-      for (const r of recs) if (needsCheck(r)) void checkStatus(r);
-    };
-    check();
+    loadTerminal();
+    let stopped = false;
+    const stop = () => stopped;
+    void forEachLimited(
+      recs.filter((r) => needsCheck(r) && !terminal(statuses.get(r.id))),
+      STATUS_CHECK_CONCURRENCY,
+      (r) => checkStatus(r),
+      stop,
+    );
     const t = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        for (const r of recs) if (needsCheck(r) && waitingForReply(statuses.get(r.id))) void checkStatus(r, true);
+        // Waiting for a reply, or not known at all (the last lookup failed; backing off).
+        const due = recs.filter((r) => {
+          if (!needsCheck(r)) return false;
+          const s = statuses.get(r.id);
+          return waitingForReply(s) || (s === undefined && retryDue(r.id));
+        });
+        void forEachLimited(due, STATUS_CHECK_CONCURRENCY, (r) => checkStatus(r, true), stop);
       }
     }, POLL_MS);
-    return () => window.clearInterval(t);
+    return () => {
+      stopped = true;
+      window.clearInterval(t);
+    };
   }, [recs, enabled]);
 
+  loadTerminal();
   return { recs, status: (id) => statuses.get(id) };
 }
 

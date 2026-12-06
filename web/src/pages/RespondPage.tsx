@@ -1,25 +1,26 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 import { ApiError, api, isGatewayFailure, type PublicRequest } from "../api";
 import { SecretInput } from "../components/fields";
-import { ErrorNotice, Notice, PageHeader, ProgressBar, Spinner, StableLabel, NeedsCrypto } from "../components/ui";
+import { ErrorNotice, ErrorSlot, Notice, PageHeader, ProgressBar, Spinner, StableLabel, NeedsCrypto } from "../components/ui";
 import { useConfig } from "../config";
-import { UPLOAD_OVERRIDES, UiError, longestUploadError } from "../i18n/errors";
+import { DELETE_OVERRIDES, UPLOAD_OVERRIDES, UiError, longestErrorMessage, longestUploadError } from "../i18n/errors";
 import { useI18n } from "../i18n/react";
 import { b64uDecode, b64uEncode } from "../crypto/encoding";
 import {
-  createResponseKey,
   decodeRespondFragment,
+  deriveReplyToken,
   fingerprintsMatch,
-  openLabel,
+  openRequestTexts,
   parseRequestPublicKey,
   publicKeyFingerprint,
 } from "../crypto/request";
-import { useSecretFragment } from "../lib/fragment";
+import { forgetFragment, useSecretFragment } from "../lib/fragment";
 import { formatBytes, formatRelative } from "../lib/format";
-import { replyLimit } from "../lib/limits";
+import { replyFormLimit, replyLimit, signInLimit } from "../lib/limits";
 import { toTopBeforeSwap } from "../lib/scroll";
-import { sealSecret, uploadSealedFile, type Phase, type SealedSecret, type SecretContent } from "../lib/secrets";
+import { sealReply, uploadSealedFile, type Phase, type SealedSecret, type SecretContent } from "../lib/secrets";
+import { useHoldReload } from "../lib/buildWatch";
 
 /**
  * An encrypted reply kept for a manual retry. Requests are one-shot, so a retry must send the
@@ -29,9 +30,12 @@ interface SealedReply {
   content: SecretContent;
   sealed: SealedSecret;
   responseKeyMaterial: Uint8Array;
-  /** An earlier POST failed without a clear answer, so it may have arrived. */
-  uncertain: boolean;
 }
+
+/** A failure of the reply POST that leaves open whether the server stored the reply. */
+const unclearOutcome = (err: unknown) =>
+  (err instanceof ApiError && (err.code === "timeout" || err.code === "network" || err.code === "outcome_unknown")) ||
+  isGatewayFailure(err);
 
 const validFragment = (raw: string) => decodeRespondFragment(raw) !== null;
 /** A link from before the post-quantum upgrade (32 hex fingerprint chars, §1.4 v1). */
@@ -56,6 +60,8 @@ function RespondPageBody() {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ phase: Phase; done: number; total: number } | null>(null);
   const [error, setError] = useState<unknown>(null);
+  /** What failed: sending the reply, its file upload, or withdrawing it ("Start over"). */
+  const [errorFrom, setErrorFrom] = useState<"send" | "upload" | "startOver">("send");
   const [sent, setSent] = useState(false);
   const fragment = useSecretFragment(validFragment);
   /** The reply exists on the server but its file upload failed: retry only the upload. */
@@ -63,39 +69,93 @@ function RespondPageBody() {
   const [hasPending, setHasPending] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const link = useMemo(() => decodeRespondFragment(fragment), [fragment]);
-  /** null while checking; "missing" = no usable fingerprint in the link; "outdated" = a pre-v2 link. */
   /**
-   * null while checking; "missing" = no usable fingerprint; "outdated" = a pre-v2 link; "nokey" =
-   * the link lacks the label key; "undecryptable" = the label or note doesn't open with it
-   * (incomplete link, or text swapped or added by the server). Only "ok" shows the form.
+   * What the link alone says is wrong, before anything is fetched: "missing" = no usable
+   * fingerprint; "outdated" = a pre-v2 link; "nokey" = no label key, so no reply token either
+   * (the server would answer as for an unknown request, §1.4).
    */
-  const [verified, setVerified] = useState<"ok" | "mismatch" | "missing" | "outdated" | "nokey" | "undecryptable" | null>(null);
+  const linkProblem: "missing" | "outdated" | "nokey" | null = !link
+    ? legacyFragment(fragment)
+      ? "outdated"
+      : "missing"
+    : !link.labelKey
+      ? "nokey"
+      : null;
+  /** The reply token from the link's label key (X-Reply-Token), once derived. */
+  const [replyToken, setReplyToken] = useState<string | null>(null);
+  /**
+   * null while checking; "mismatch" = the key doesn't match the link's fingerprint;
+   * "undecryptable" = the label or note doesn't open with the link's key (text swapped or added
+   * by the server). Only "ok" shows the form.
+   */
+  const [verified, setVerified] = useState<"ok" | "mismatch" | "undecryptable" | null>(null);
   /** Decrypted label; null when it can't be shown. */
   const [label, setLabel] = useState<string | null>(null);
   const reply = useRef<SealedReply | null>(null);
+  /**
+   * An earlier send ended without a clear answer, so it may have arrived; kept whatever is typed or
+   * picked afterwards (another text, the other tab), until a send gets a clear answer. `file`: every
+   * such send carried a file.
+   */
+  const [maybeArrived, setMaybeArrived] = useState<{ file: boolean } | null>(null);
   const upload = useRef<AbortController | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  useEffect(() => () => upload.current?.abort(), []);
+  /** False once the page is left: running work stops at its next step and starts nothing new. */
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      upload.current?.abort();
+      // Leaving with an unfinished file upload withdraws the reply, so the request reopens.
+      const p = pending.current;
+      if (p?.uploadToken) void api.deletePendingSecret(p.secretId, p.uploadToken).catch(() => undefined);
+    };
+  }, []);
   const [note, setNote] = useState<string>("");
+  // The reply being typed, encrypted or uploaded.
+  useHoldReload(busy || hasPending || (content !== null && !sent));
 
+  /** Reads the request with the reply token from the link (the server knows the request only so). */
+  const load = useCallback(
+    (live: () => boolean) => {
+      const lk = link?.labelKey;
+      if (!lk) return;
+      deriveReplyToken(lk)
+        .then((tok) => {
+          if (live()) setReplyToken(tok);
+          return api.getRequest(id, tok);
+        })
+        .then(
+          (r) => live() && setReq(r),
+          (e: unknown) => live() && setLoadError(e),
+        );
+    },
+    [id, link],
+  );
   useEffect(() => {
     let live = true;
-    api.getRequest(id).then(
-      (r) => live && setReq(r),
-      (e: unknown) => live && setLoadError(e),
-    );
+    load(() => live);
     return () => {
       live = false;
     };
-  }, [id]);
+  }, [load]);
+
+  // Done (answered, closed for good, or unknown to the server): the stored copy of the link's
+  // fingerprint and label key has no more use. A reply whose file is still uploading may still be
+  // withdrawn and the request reopen, so "fulfilling" keeps it.
+  const path = window.location.pathname;
+  const done =
+    sent ||
+    (req !== null && req.id === id && (req.status === "fulfilled" || req.status === "cancelled" || req.status === "expired")) ||
+    (loadError instanceof ApiError && loadError.code === "not_found" && !loadError.uncoded);
+  useEffect(() => {
+    if (done) forgetFragment(path);
+  }, [done, path]);
 
   // Pin the requester's public key: the server-supplied key must match the fingerprint in the link.
   useEffect(() => {
-    if (!req) return;
-    if (!link) {
-      setVerified(legacyFragment(fragment) ? "outdated" : "missing");
-      return;
-    }
+    if (!req || !link?.labelKey) return;
     let live = true;
     (async () => {
       // The route id is what the link names: a server answering for another request is tampering.
@@ -113,31 +173,26 @@ function RespondPageBody() {
         return;
       }
       // Decrypt label and note before showing the form, so nothing reflows afterwards.
-      // Every request link carries the label key; without it nothing the server says can be trusted.
-      const lk = link.labelKey;
-      if (!lk) {
-        if (live) setVerified("nokey");
-        return;
-      }
-      // Both texts must open with the key from the link: a label or note the server swapped in,
-      // or added to a label-less request, fails here and no form is shown.
-      const open = async (ct: string | undefined) => (ct ? openLabel(ct, lk) : "");
-      let texts: [string, string];
+      const lk = link.labelKey!;
+      // Both texts must open with the key from the link, each as the field it is sent as, and the
+      // note must be there exactly when the label says so: a label or note the server replaced,
+      // swapped, dropped or added fails here and no form is shown.
+      let texts: { label: string; note: string };
       try {
-        texts = await Promise.all([open(req.label), open(req.note)]);
+        texts = await openRequestTexts(req.label, req.note, lk);
       } catch {
         if (live) setVerified("undecryptable");
         return;
       }
       if (!live) return;
-      setLabel(texts[0]);
-      setNote(texts[1]);
+      setLabel(texts.label);
+      setNote(texts.note);
       setVerified("ok");
     })();
     return () => {
       live = false;
     };
-  }, [req, link, fragment, id]);
+  }, [req, link, id]);
 
   const from = req?.requestedBy ?? t("respond.fromUnknown");
 
@@ -166,6 +221,7 @@ function RespondPageBody() {
       setHasPending(false);
       setSent(true);
     } catch (err) {
+      setErrorFrom("upload");
       setError(err);
     } finally {
       setBusy(false);
@@ -173,28 +229,54 @@ function RespondPageBody() {
     }
   };
 
+  /**
+   * Withdraws a reply whose file upload didn't finish (DELETE with its upload token): the server
+   * deletes it and reopens the request, so something else can be sent. Not on Cancel: Retry needs it.
+   */
+  const startOver = async () => {
+    const p = pending.current;
+    if (!p || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      if (p.uploadToken) await api.deletePendingSecret(p.secretId, p.uploadToken);
+      pending.current = null;
+      reply.current = null;
+      setHasPending(false);
+    } catch (err) {
+      // Still reserved for this reply: keep Retry available and say why starting over failed.
+      setErrorFrom("startOver");
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!req || !content || verified !== "ok" || busy || pending.current) return;
+    const lk = link?.labelKey;
+    if (!req || !content || verified !== "ok" || busy || pending.current || !replyToken || !lk) return;
+    const sentFrom = window.location.pathname;
     setBusy(true);
     setError(null);
     try {
       // Reuse the reply encrypted for an earlier, failed attempt with the same content.
       let r = reply.current?.content === content ? reply.current : null;
       if (!r) {
-        // HKDF info binds the reply to the request named by the link (the route id).
-        const { linkKey, responseKeyMaterial } = await createResponseKey(id, b64uDecode(req.publicKey));
-        const sealed = await sealSecret(content, linkKey, undefined, progressFn);
+        // To the route id's key, with the MAC under the link's label key that the requester checks.
+        const { sealed, responseKeyMaterial } = await sealReply(content, id, b64uDecode(req.publicKey), lk, progressFn);
+        // Left while encrypting: nothing was sent, and nothing will be.
+        if (!alive.current) return;
         if (sealed.envelopeBytes > replyLimit(cfg)) {
           throw new UiError("respond.tooBig", { size: formatBytes(sealed.envelopeBytes), max: formatBytes(replyLimit(cfg)) });
         }
-        r = { content, sealed, responseKeyMaterial, uncertain: false };
+        r = { content, sealed, responseKeyMaterial };
         reply.current = r;
       }
       const { sealed } = r;
       let res: { secretId: string; uploadToken: string | null };
       try {
-        res = await api.respondToRequest(id, {
+        res = await api.respondToRequest(id, replyToken, {
           ciphertext: sealed.ciphertext,
           ephemeralPublicKey: b64uEncode(r.responseKeyMaterial),
           hasFile: sealed.file !== null,
@@ -203,11 +285,27 @@ function RespondPageBody() {
           ...(typeof req.keyVersion === "number" ? { keyVersion: req.keyVersion } : {}),
         });
       } catch (err) {
-        // No clear answer (including a proxy's 502/504): the reply may have been stored anyway.
-        if ((err instanceof ApiError && (err.code === "timeout" || err.code === "network")) || isGatewayFailure(err)) r.uncertain = true;
+        // No clear answer (a timeout, a connection lost, a proxy's 502/504, or the server's own
+        // outcome_unknown): the reply may have been stored anyway. Say so, whatever the cause.
+        if (unclearOutcome(err)) {
+          const file = sealed.file !== null;
+          setMaybeArrived((prev) => ({ file: file && (prev?.file ?? true) }));
+          if (err instanceof ApiError && err.code !== "outcome_unknown") {
+            throw new ApiError(err.status, "outcome_unknown", err.message, err.retryAfter, err.uncoded);
+          }
+        }
         throw err;
       }
       reply.current = null;
+      // A clear answer: this send arrived, so none before it did (the request takes only one).
+      setMaybeArrived(null);
+      if (!alive.current) {
+        // Left while the reply was being sent: a text reply is delivered (the user sent it), but a
+        // file can no longer be uploaded from here, so withdraw it and the request reopens.
+        if (sealed.file && res.uploadToken) void api.deletePendingSecret(res.secretId, res.uploadToken).catch(() => undefined);
+        else if (!sealed.file) forgetFragment(sentFrom);
+        return;
+      }
       if (sealed.file) {
         pending.current = { secretId: res.secretId, uploadToken: res.uploadToken, sealed };
         setHasPending(true);
@@ -219,12 +317,36 @@ function RespondPageBody() {
       setHasPending(false);
       setSent(true);
     } catch (err) {
+      setErrorFrom(pending.current ? "upload" : "send");
       setError(err);
     } finally {
       setBusy(false);
       setProgress(null);
     }
   };
+
+  if (linkProblem === "missing" || linkProblem === "outdated") {
+    const outdated = linkProblem === "outdated";
+    return (
+      <div className="page">
+        <PageHeader title={t("respond.title")} />
+        <Notice tone="error" title={outdated ? t("respond.outdatedTitle") : t("respond.missingTitle")}>
+          {outdated ? t("respond.outdatedBody") : t("respond.missingBody")}
+        </Notice>
+      </div>
+    );
+  }
+
+  if (linkProblem === "nokey") {
+    return (
+      <div className="page">
+        <PageHeader title={t("respond.title")} />
+        <Notice tone="error" title={t("respond.incompleteTitle")}>
+          {t("respond.labelNoKey")} {t("respond.incompleteBody")}
+        </Notice>
+      </div>
+    );
+  }
 
   if (loadError) {
     return (
@@ -239,7 +361,7 @@ function RespondPageBody() {
             error={loadError}
             onRetry={() => {
               setLoadError(null);
-              api.getRequest(id).then(setReq, setLoadError);
+              load(() => true);
             }}
           />
         )}
@@ -257,7 +379,7 @@ function RespondPageBody() {
   if (sent) {
     return (
       <div className="page">
-        <PageHeader title={t("respond.sentTitle")}>{t("respond.sentBody", { from })}</PageHeader>
+        <PageHeader key="sent" title={t("respond.sentTitle")} focus>{t("respond.sentBody", { from })}</PageHeader>
       </div>
     );
   }
@@ -294,34 +416,12 @@ function RespondPageBody() {
     );
   }
 
-  if (verified === "missing") {
-    return (
-      <div className="page">
-        <PageHeader title={t("respond.title")} />
-        <Notice tone="error" title={t("respond.missingTitle")}>
-          {t("respond.missingBody")}
-        </Notice>
-      </div>
-    );
-  }
-
-  if (verified === "outdated") {
-    return (
-      <div className="page">
-        <PageHeader title={t("respond.title")} />
-        <Notice tone="error" title={t("respond.outdatedTitle")}>
-          {t("respond.outdatedBody")}
-        </Notice>
-      </div>
-    );
-  }
-
-  if (verified === "nokey" || verified === "undecryptable") {
+  if (verified === "undecryptable") {
     return (
       <div className="page">
         <PageHeader title={t("respond.title")} />
         <Notice tone="error" title={t("respond.incompleteTitle")}>
-          {t(verified === "nokey" ? "respond.labelNoKey" : "respond.labelBroken")} {t("respond.incompleteBody")}
+          {t("respond.labelBroken")} {t("respond.incompleteBody")}
         </Notice>
       </div>
     );
@@ -338,9 +438,10 @@ function RespondPageBody() {
     );
   }
 
+  const signInMax = signInLimit(cfg);
   const phaseLabels = { encrypting: t("respond.encrypting"), uploading: t("respond.uploadingFile"), waiting: t("ui.uploadWaiting") };
-  const uncertain = reply.current?.uncertain ?? false;
-  const uncertainFile = uncertain && reply.current?.sealed.file != null;
+  const uncertain = maybeArrived !== null;
+  const uncertainFile = maybeArrived?.file ?? false;
   const failed = hasPending && !busy;
   // Sending a file: from the click until it is sent, or until the user picks something else.
   const fileFlow = content?.kind === "file" && (busy || hasPending || error != null);
@@ -369,6 +470,9 @@ function RespondPageBody() {
       <button type="button" className="btn btn-primary btn-large" onClick={retryUpload}>
         {t("respond.retryUpload")}
       </button>
+      <button type="button" className="btn btn-quiet" onClick={startOver}>
+        {t("respond.startOver")}
+      </button>
     </div>
   );
   const submitRow = (
@@ -382,20 +486,39 @@ function RespondPageBody() {
       <span className="field-hint">{t("respond.closes", { when: formatRelative(req.expiresAt) })}</span>
     </div>
   );
+  const big = "999.9 KB";
+  const longestReplyError = longestErrorMessage(lang, [
+    t("respond.tooBig", { size: big, max: big }),
+    t("respond.alreadyAnswered"),
+    t("respond.alreadyAnsweredMaybeYours"),
+    t("respond.alreadyAnsweredMaybeYoursFile"),
+    t("respond.outcomeUnknown"),
+    t("err.outcomeUnknownDelete"),
+    t("err.keyChanged"),
+  ]);
   const errorNotice = (err: unknown) => (
     <ErrorNotice
       error={err}
-      overrides={{
-        conflict: uncertainFile
-          ? "respond.alreadyAnsweredMaybeYoursFile"
-          : uncertain
-            ? "respond.alreadyAnsweredMaybeYours"
-            : "respond.alreadyAnswered",
-        key_changed: "err.keyChanged",
-        // Only uploads time out "without progress"; the reply POST keeps the generic text.
-        ...(hasPending ? UPLOAD_OVERRIDES : {}),
-      }}
+      overrides={
+        errorFrom === "send"
+          ? {
+              // A 409 after an attempt without a clear answer: most likely that attempt arrived.
+              conflict: uncertainFile
+                ? "respond.alreadyAnsweredMaybeYoursFile"
+                : uncertain
+                  ? "respond.alreadyAnsweredMaybeYours"
+                  : "respond.alreadyAnswered",
+              key_changed: "err.keyChanged",
+              outcome_unknown: "respond.outcomeUnknown",
+            }
+          : // Only uploads time out "without progress"; withdrawing a reply is a deletion.
+            errorFrom === "upload"
+            ? UPLOAD_OVERRIDES
+            : DELETE_OVERRIDES
+      }
       onRetry={hasPending ? undefined : () => formRef.current?.requestSubmit()}
+      // Sending again reuses the same encrypted reply: if the first one arrived, the answer is a 409.
+      retryOn={["outcome_unknown"]}
       retryLabel={t("respond.retrySend")}
     />
   );
@@ -423,7 +546,9 @@ function RespondPageBody() {
           onChange={setContent}
           allowFiles={cfg.features.files}
           disabled={busy || hasPending}
-          maxEnvelopeBytes={replyLimit(cfg)}
+          // Room is kept for the reply's MAC, which sealing adds (§1.4).
+          maxEnvelopeBytes={replyFormLimit(replyLimit(cfg))}
+          signInMaxBytes={signInMax === null ? null : replyFormLimit(signInMax)}
         />
         {fileFlow ? (
           /*
@@ -446,9 +571,11 @@ function RespondPageBody() {
           <>
             {progressBar}
             {failed ? pendingRow : submitRow}
-            {/* Below the actions, so an error arriving late moves nothing on screen. Sending again
-                reuses the same encrypted reply (never a second, different one). */}
-            {error != null && errorNotice(error)}
+            {/* Below the actions, in space held from the click on, so an error arriving late moves
+                nothing. Sending again reuses the same encrypted reply (never a second, different one). */}
+            <ErrorSlot active={busy || error != null} longest={longestReplyError} retryLabel={t("respond.retrySend")}>
+              {error != null && errorNotice(error)}
+            </ErrorSlot>
           </>
         )}
       </form>

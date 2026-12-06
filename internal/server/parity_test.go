@@ -452,7 +452,7 @@ func TestPIINotStoredInPlaintext(t *testing.T) {
 	bob := e.signedIn(t, "bob@example.com")
 	c := mustCreate(t, alice, map[string]any{"recipient": "bob@example.com", "notify": true, "notifyLabel": "LabelXYZ", "oneTime": false})
 	var rq struct{ ID, ManageToken string }
-	alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600, "notify": true}).json(&rq)
+	alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600, "notify": true}).json(&rq)
 	if rq.ID == "" {
 		t.Fatal("request not created")
 	}
@@ -930,8 +930,8 @@ func TestNotifications(t *testing.T) {
 
 	// Request fulfilled: one mail, no request ID.
 	var rq struct{ ID, ManageToken string }
-	alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600, "notify": true}).json(&rq)
-	if r := e.fresh(t).do("POST", "/api/requests/"+rq.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1}); r.status != 201 {
+	alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600, "notify": true}).json(&rq)
+	if r := e.fresh(t).do("POST", "/api/requests/"+rq.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1}, replyAuth()...); r.status != 201 {
 		t.Fatalf("respond: %d %s", r.status, r.body)
 	}
 	msgs := sink.Wait(5, 5*time.Second)
@@ -1008,20 +1008,23 @@ func TestRequireForAllRouteMatrix(t *testing.T) {
 	restricted := mustCreate(t, alice, map[string]any{"recipient": "bob@example.com", "oneTime": false})
 	reqAuth := mustCreate(t, alice, map[string]any{"requireAuth": true, "oneTime": false})
 	var rq struct{ ID, ManageToken string }
-	alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600}).json(&rq)
+	alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600}).json(&rq)
 	rcpt := []string{"X-Receipt-Token", *plain.ReceiptToken}
-	newReq := map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600}
+	newReq := map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600}
 	S := "/api/secrets/"
 
 	runRoutes(t, e, alice, []routeCase{
 		// exempt
 		{"anon", "GET", "/api/config", nil, nil, 200},
 		{"anon", "GET", "/api/me", nil, nil, 200},
-		{"anon", "GET", "/api/requests/" + rq.ID, nil, nil, 200},
+		{"anon", "GET", "/api/requests/" + rq.ID, nil, replyAuth(), 200},
+		{"anon", "GET", "/api/requests/" + rq.ID, nil, nil, 404}, // the reply token authorises, not a sign-in
 		{"anon", "POST", S + restricted.ID + "/code", map[string]any{"email": "x@partner.test"}, nil, 202},
 		{"anon", "POST", S + restricted.ID + "/code/verify", map[string]any{"email": "x@partner.test", "code": "123456"}, nil, 403},
 		{"anon", "PUT", S + plain.ID + "/file", []byte("x"), []string{"X-Upload-Token", "nope"}, 404},
+		{"anon", "DELETE", S + plain.ID, nil, []string{"X-Upload-Token", "nope"}, 404}, // with an upload token only
 		// anonymous: everything else needs sign-in
+		{"anon", "DELETE", S + plain.ID, nil, nil, 401},
 		{"anon", "POST", "/api/secrets", secretBody(nil), nil, 401},
 		{"anon", "POST", "/api/requests", newReq, nil, 401},
 		{"anon", "GET", S + plain.ID, nil, nil, 401},
@@ -1065,6 +1068,44 @@ func TestRequireForAllRouteMatrix(t *testing.T) {
 	}
 }
 
+// An anonymous responder may answer a request with a file under
+// require_for_all, so it may also take that reply back ("Start over": DELETE
+// with the upload token). It used to get 401, and the request stayed
+// "fulfilling", refusing any new reply until limits.upload_window passed.
+func TestRequireForAllResponderCanStartOver(t *testing.T) {
+	t.Parallel()
+
+	e, _ := parityEnv(t, func(c *config.Config) { c.Auth.RequireForAll = true })
+	alice := e.signedIn(t, "alice@example.com")
+	r := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600})
+	if r.status != 201 {
+		t.Fatalf("create request: %d %s", r.status, r.body)
+	}
+	var cr struct{ ID, ManageToken string }
+	r.json(&cr)
+	anon := e.fresh(t)
+	reply := map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1}
+	r = anon.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 80),
+		"ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1, "hasFile": true, "fileSize": 100}, replyAuth()...)
+	if r.status != 201 {
+		t.Fatalf("respond: %d %s", r.status, r.body)
+	}
+	var rr struct {
+		SecretID    string `json:"secretId"`
+		UploadToken string `json:"uploadToken"`
+	}
+	r.json(&rr)
+	if d := anon.do("DELETE", "/api/secrets/"+rr.SecretID, nil); d.status != 401 {
+		t.Fatalf("delete without an upload token: %d %s", d.status, d.body)
+	}
+	if d := anon.do("DELETE", "/api/secrets/"+rr.SecretID, nil, "X-Upload-Token", rr.UploadToken); d.status != 204 {
+		t.Fatalf("start over: %d %s", d.status, d.body)
+	}
+	if again := anon.do("POST", "/api/requests/"+cr.ID+"/response", reply, replyAuth()...); again.status != 201 {
+		t.Fatalf("new reply after starting over: %d %s", again.status, again.body)
+	}
+}
+
 func TestRequireForAllGrantAndResponder(t *testing.T) {
 	t.Parallel()
 
@@ -1087,8 +1128,8 @@ func TestRequireForAllGrantAndResponder(t *testing.T) {
 	}
 	// Anonymous responders can still answer a request.
 	var rq struct{ ID, ManageToken string }
-	alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600}).json(&rq)
-	if r := e.fresh(t).do("POST", "/api/requests/"+rq.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1}); r.status != 201 {
+	alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600}).json(&rq)
+	if r := e.fresh(t).do("POST", "/api/requests/"+rq.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1}, replyAuth()...); r.status != 201 {
 		t.Fatalf("respond: %d %s", r.status, r.body)
 	}
 }
@@ -1104,7 +1145,7 @@ func TestAPITokenWithRequireForCreate(t *testing.T) {
 		{"service", "POST", "/api/secrets", secretBody(nil), nil, 201},
 		{"badtoken", "POST", "/api/secrets", secretBody(nil), nil, 401},
 		{"service", "GET", "/api/me", nil, nil, 200},
-		{"service", "POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600}, nil, 201},
+		{"service", "POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600}, nil, 201},
 		{"anon", "GET", "/api/config", []byte(nil), []string{"Authorization", "Basic YTpi"}, 200}, // non-bearer schemes ignored
 		{"anon", "GET", "/api/config", nil, []string{"Authorization", "Bearer"}, 401},
 		{"anon", "GET", "/api/config", nil, []string{"Authorization", "bearer " + parityToken}, 200},
@@ -1161,7 +1202,7 @@ func TestRequestNote(t *testing.T) {
 			t.Parallel()
 
 			e := newEnv(t, func(c *config.Config) { c.Requests.MaxNoteLength = tc.max })
-			body := map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600}
+			body := map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600}
 			if tc.note != "" {
 				body["note"] = tc.note
 			}
@@ -1175,7 +1216,7 @@ func TestRequestNote(t *testing.T) {
 			var cr struct{ ID string }
 			r.json(&cr)
 			var pub map[string]any
-			e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+			e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 			if pub["note"] != tc.note {
 				t.Fatalf("note %v", pub["note"])
 			}
@@ -1193,7 +1234,7 @@ func TestRequestKeyReplace(t *testing.T) {
 
 	e := newEnv(t, nil)
 	var cr struct{ ID, ManageToken string }
-	e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600}).json(&cr)
+	e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600}).json(&cr)
 	path := "/api/requests/" + cr.ID + "/key"
 	tok := []string{"X-Request-Token", cr.ManageToken}
 	key := requestKey()
@@ -1214,7 +1255,7 @@ func TestRequestKeyReplace(t *testing.T) {
 		}
 	}
 	var pub map[string]any
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub["publicKey"] != key {
 		t.Fatal("key not replaced")
 	}
@@ -1224,7 +1265,7 @@ func TestRequestKeyReplace(t *testing.T) {
 	if pub["keyVersion"] != float64(2) {
 		t.Fatalf("keyVersion after replace = %v", pub["keyVersion"])
 	}
-	if r := e.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 2}); r.status != 201 {
+	if r := e.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 2}, replyAuth()...); r.status != 201 {
 		t.Fatalf("respond to the new key: %d %s", r.status, r.body)
 	}
 	if r := e.do("PUT", path, map[string]any{"publicKey": requestKey()}, tok...); r.status != 409 {
@@ -1239,7 +1280,7 @@ func TestRequestKeyReplace(t *testing.T) {
 func TestRequestNotifyValidation(t *testing.T) {
 	t.Parallel()
 
-	body := map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600, "notify": true}
+	body := map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600, "notify": true}
 	if r := newEnv(t, nil).do("POST", "/api/requests", body); r.status != 400 {
 		t.Fatalf("notify without smtp: %d", r.status)
 	}

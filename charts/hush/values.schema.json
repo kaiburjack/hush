@@ -158,15 +158,106 @@
             }
           },
           "additionalProperties": false
+        },
+        "frontend_url": {
+          "type": "string"
         }
       },
       "additionalProperties": false,
       "description": "Hush's hush.yaml without addr (set by containerPort) and without secrets (see secrets)."
     },
+    "frontendUrl": {
+      "type": "string",
+      "description": "frontend_url: https origin (http only for loopback), no path",
+      "anyOf": [
+        {
+          "const": ""
+        },
+        {
+          "pattern": "^(https://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:]+\\])(:[0-9]{1,5})?|http://(localhost|127(\\.[0-9]{1,3}){3}|\\[::1\\])(:[0-9]{1,5})?)/?$"
+        }
+      ]
+    },
+    "cors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowedOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "exact origin; * and null are refused",
+            "pattern": "^(https://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:]+\\])(:[0-9]{1,5})?|http://(localhost|127(\\.[0-9]{1,3}){3}|\\[::1\\])(:[0-9]{1,5})?)/?$"
+          }
+        }
+      }
+    },
+    "assetsUrl": {
+      "type": "string",
+      "description": "http.assets_url: https base URL (http only for loopback), optional path, no query or fragment",
+      "anyOf": [
+        {
+          "const": ""
+        },
+        {
+          "pattern": "^(https://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:]+\\])(:[0-9]{1,5})?|http://(localhost|127(\\.[0-9]{1,3}){3}|\\[::1\\])(:[0-9]{1,5})?)(/[A-Za-z0-9._~!$&()*+=:@%-]+)*/?$"
+        }
+      ]
+    },
+    "htmlCacheControl": {
+      "type": "string",
+      "description": "http.html_cache_control: Cache-Control directives for the HTML shell (immutable is refused); Hush also refuses contradictions",
+      "anyOf": [
+        {
+          "const": ""
+        },
+        {
+          "pattern": "^ *(public|private|no-cache|no-store|must-revalidate|proxy-revalidate|no-transform|(max-age|s-maxage|stale-while-revalidate|stale-if-error)=[0-9]{1,10})( *, *(public|private|no-cache|no-store|must-revalidate|proxy-revalidate|no-transform|(max-age|s-maxage|stale-while-revalidate|stale-if-error)=[0-9]{1,10}))* *$"
+        }
+      ]
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sweep": {
+          "type": "boolean"
+        },
+        "sweepInterval": {
+          "type": "string",
+          "pattern": "^(([0-9]+h)?([0-9]+m)?([0-9]+s)?)?$",
+          "description": "Go duration, 1m to 24h"
+        }
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sentinelUsername": {
+          "type": "string"
+        }
+      }
+    },
     "secrets": {
       "type": "object",
       "properties": {
         "databasePassword": {
+          "type": "object",
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "sentinelPassword": {
           "type": "object",
           "properties": {
             "existingSecret": {
@@ -300,6 +391,21 @@
         },
         "annotations": {
           "type": "object"
+        },
+        "externalTrafficPolicy": {
+          "type": "string",
+          "enum": [
+            "",
+            "Cluster",
+            "Local"
+          ]
+        },
+        "loadBalancerSourceRanges": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F.:]+/[0-9]{1,3}$"
+          }
         }
       },
       "additionalProperties": false
@@ -476,6 +582,12 @@
       },
       "additionalProperties": false
     },
+    "deploymentAnnotations": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "extraEnv": {
       "type": "array",
       "items": {
@@ -651,14 +763,9 @@
               "minLength": 1
             },
             "tag": {
-              "type": [
-                "string",
-                "number"
-              ]
-            },
-            "digest": {
               "type": "string",
-              "pattern": "^(sha256:[a-f0-9]{64})?$"
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}@sha256:[a-f0-9]{64}$",
+              "description": "tag@sha256:digest (Dependabot's docker ecosystem updates both)"
             },
             "pullPolicy": {
               "type": "string",
@@ -689,9 +796,16 @@
           "additionalProperties": false
         },
         "maxmemory": {
-          "type": [
-            "string",
-            "integer"
+          "description": "Kubernetes quantity (200Mi, 1Gi) or bytes; empty: half the memory limit",
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|K|M|G|T)?)?$"
+            }
           ]
         },
         "timeout": {
@@ -749,14 +863,9 @@
               "minLength": 1
             },
             "tag": {
-              "type": [
-                "string",
-                "number"
-              ]
-            },
-            "digest": {
               "type": "string",
-              "pattern": "^(sha256:[a-f0-9]{64})?$"
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}@sha256:[a-f0-9]{64}$",
+              "description": "tag@sha256:digest (Dependabot's docker ecosystem updates both)"
             },
             "pullPolicy": {
               "type": "string",

@@ -20,10 +20,12 @@ You need:
 - **Google Chrome**: for the Playwright end-to-end suite (it uses the
   installed Chrome; no `playwright install` needed);
 - optional: Docker or Podman for the image and the Compose example;
-  [golangci-lint](https://golangci-lint.run/) v2, shellcheck, hadolint,
-  yamllint and [zizmor](https://docs.zizmor.sh/) for the linters (CI's
-  versions are in `tools/images.Dockerfile`); kind and kubectl for the
-  chart's cluster test.
+  [golangci-lint](https://golangci-lint.run/) v2, hadolint and
+  [zizmor](https://docs.zizmor.sh/) for the linters (CI's versions are in
+  `tools/images.Dockerfile`), shellcheck, yamllint and jq (CI uses the
+  versions preinstalled on its GitHub runner image, not pinned; jq is needed
+  by `scripts/check-version-sync.sh`); kind and kubectl for the chart's
+  cluster test.
 
 The other tools (actionlint, gitleaks, gotestsum, go-test-coverage,
 govulncheck, helm, helm-unittest, helm-docs, kubeconform, kube-linter) are
@@ -57,8 +59,8 @@ go tool -modfile=tools/go.mod go-test-coverage --config .testcoverage.yml   # co
 golangci-lint run ./...                             # Go lint (.golangci.yml)
 go tool -modfile=tools/go.mod govulncheck ./...     # known vulnerabilities in called code
 make e2e                                            # Playwright e2e (builds everything)
-npm --prefix web run test:perf                      # Core Web Vitals + Lighthouse only
-scripts/compose-smoke.sh                            # Compose stack + CLI round trip
+npm --prefix web run test:perf                      # Core Web Vitals + Lighthouse only; after make e2e (needs its bin/hush-smtp-sink)
+scripts/compose-smoke.sh                            # Compose stack + CLI round trip (project hush-smoke-<pid>)
 make snapshot                                       # release dry run (GoReleaser) into dist/
 ```
 
@@ -113,6 +115,35 @@ both catalogs (`web/src/i18n/en/`, `web/src/i18n/de/`; the compiler rejects
 a missing key). German uses the formal "Sie". Server error codes are mapped
 to translated messages, never shown raw.
 
+### API compatibility
+
+During a rolling update, and for as long as a tab stays open afterwards, the
+previous release's web UI (and older `hush-cli` builds) call the new API. So:
+
+- API changes are additive: new endpoints, new optional request fields, new
+  response fields. Clients ignore response fields they don't know.
+- A renamed or removed field or endpoint, or a changed meaning, stays supported
+  for at least one minor release, next to its replacement. Note the removal in
+  the changelog when it happens.
+- Crypto formats are versioned, and old versions stay readable for as long as
+  data in them can exist. Write the new version, keep decoding the old one, and
+  add test vectors for both in `testdata/`. Versions today (DESIGN §1): the secret
+  envelope's first byte (`0x01`) plus `"v": 1` in its encrypted metadata, which also
+  versions the file stream (§1.3 has no version byte of its own: its parameters
+  travel in that metadata); the request key format's first byte (`0x02`; requests
+  are short-lived, so v1 was dropped with the switch to post-quantum keys);
+  `"v"` in browser-stored records (request keys, receipts) and in the audit log.
+- `X-Hush-Build` and `/api/config` `build` identify the UI bundle. An open tab
+  offers a reload when they change, but it may still make calls before the user
+  reloads.
+- Every API change updates `docs/openapi.yaml` in the same change: routes,
+  parameters, request and response fields, statuses and error codes, headers.
+  The contract test (`internal/server/openapi_test.go`, part of `go test ./...`)
+  fails when a server route is missing from the spec or the other way round,
+  when traffic does not match it, or when a documented status is never
+  exercised (provoke it in the test, or add it to `contractAllowlist` with a
+  reason). Fields are deprecated there (`deprecated: true`) before they go.
+
 ### Workflows, secrets and licences
 
 Workflow changes are checked with zizmor (pedantic persona), actionlint,
@@ -122,10 +153,10 @@ agree; gitleaks scans the whole git history for secrets:
 ```sh
 zizmor --persona pedantic .github/
 go tool -modfile=tools/go.mod actionlint
-shellcheck scripts/*.sh examples/compose/*.sh
+git ls-files -z -- '*.sh' | xargs -0 shellcheck   # every shell script, as CI
 hadolint Dockerfile examples/compose/seaweedfs.Dockerfile tools/images.Dockerfile
 yamllint --strict .
-scripts/check-version-sync.sh    # Go/Node, compose vs chart images, release version
+scripts/check-version-sync.sh    # Go (also tools/), Node, compose vs chart images, release version
 go tool -modfile=tools/go.mod gitleaks git --redact .
 ```
 
@@ -163,12 +194,22 @@ scripts/chart-smoke.sh charts/hush/ci/valkey-values.yaml \
   --set image.repository=hush --set image.tag=dev --set image.pullPolicy=Never
 ```
 
+`chart-smoke.sh` only runs when the current kube context is a kind cluster
+(`kind-*`), or against a context you name with `--kube-context` (or
+`KUBE_CONTEXT`); it prints the context, refuses a namespace that already
+exists and only deletes what it created.
+
 New values need a schema entry (`values.schema.json`), a helm-unittest case
 in `charts/hush/tests/` and a regenerated README (`helm-docs`, from
 `README.md.gotmpl`). `scripts/chart-smoke.sh` installs the chart, runs
 `helm test` and a hush-cli round trip; it runs for every
-`charts/hush/ci/*-values.yaml` file in CI. kind on a Podman machine (macOS)
-does not enforce NetworkPolicies statefully (replies are dropped), so add
+`charts/hush/ci/*-values.yaml` file in CI. With bundled Valkey and
+`networkPolicy.enabled`, it also checks that a pod without Hush's labels
+gets no connection to Valkey (with the helm test's curl image); where that
+pod gets through, the cluster may not enforce NetworkPolicies, so it only
+warns, unless `NETPOL_CHECK=require` (CI) makes that a failure
+(`NETPOL_CHECK=off` skips it). kind on a Podman machine (macOS) does not
+enforce NetworkPolicies statefully (replies are dropped), so add
 `--set networkPolicy.enabled=false` there; CI runs with them on.
 
 ## Commit messages and pull requests
@@ -201,10 +242,21 @@ both).
 Dependabot proposes updates weekly (with a cooldown) for every pin: Go
 modules, npm, actions (also in `.github/actions/`), the Dockerfiles' base
 images, the compose and chart images, the CI tools in `tools/go.mod` and the
-images and tool versions in `tools/images.Dockerfile`. Its patch and minor
-updates are approved and set to auto-merge (squash) by the "Dependabot
-auto-merge" workflow, so they land once the required checks pass; majors
+images and tool versions in `tools/images.Dockerfile`. Groups bundle minor
+and patch updates; a major gets a PR of its own (except in the compose/chart
+image group, whose copies must move together). Patch and minor updates, and
+digest-only refreshes of an image (same tag, new digest), are approved by
+the "Dependabot auto-merge" workflow and, with the repository's GitHub App,
+set to auto-merge, so they land through the merge queue once the required
+checks pass (without the App a maintainer enqueues them,
+[docs/REPOSITORY_SETUP.md](docs/REPOSITORY_SETUP.md) section 3a); majors
 need a review.
+
+The chart's own image pins in `charts/hush/values.yaml` (Valkey, the test
+pod's curl) are written as `tag: X@sha256:...`: Dependabot's `docker`
+ecosystem rewrites tag and digest together in that form (it would not touch
+a separate `digest:` key). `scripts/check-version-sync.sh` requires the same
+references in `examples/compose/docker-compose.yml`.
 
 What Dependabot can't bump:
 

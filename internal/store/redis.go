@@ -20,7 +20,9 @@ import (
 	"github.com/HBTGmbH/hush/internal/logging"
 )
 
-// Redis is a Store backed by Redis or Valkey (single node / sentinel; not cluster).
+// Redis is a Store backed by a standalone Redis or Valkey, or by a
+// primary that Redis/Valkey Sentinel finds (database.url with master_name).
+// Redis Cluster is not supported.
 //
 // Layout (P = prefix):
 //
@@ -28,9 +30,22 @@ import (
 //	                         (KindMeta records: no TTL and not in P exp)
 //	P exp                    zset member "{kind}:{id}" score expiry ms (drives Sweep)
 //	P own:{kind}:{owner}     set of ids
+//	P scan:{kind}:epoch      the last snapshot scan's number (ScanSnapshot)
+//	P scan:{kind}:active     the running scan's number, with a lease TTL
+//	P scan:{kind}:gone       list of (id, data, expiry, owner): records removed
+//	                         during a scan before it reached them
+//
+// A record hash also has c (the number of the scan that counted it, or
+// during which it was created) once a snapshot scan has run.
 type Redis struct {
 	c      *redis.Client
 	prefix string
+	// scanBatch bounds the records one scanPageScript call marks (tests
+	// lower it).
+	scanBatch int
+	// scanKeys runs one SCAN step of ScanSnapshot (nil: the real SCAN;
+	// tests replace it to simulate a large keyspace).
+	scanKeys func(ctx context.Context, cursor uint64, match string) ([]string, uint64, error)
 }
 
 // redisGrace is a safety net only: Sweep normally removes expired records
@@ -42,10 +57,16 @@ const redisGrace = 7 * 24 * time.Hour
 
 // RedisOptions configures OpenRedisWith.
 type RedisOptions struct {
-	URL      string // redis:// or rediss://
-	Username string // overrides the URL's user when set
-	Password string // overrides the URL's password when set
-	Prefix   string
+	// URL: redis:// or rediss://. With a master_name query parameter the
+	// host (and each addr parameter) is a Sentinel; see SentinelURL.
+	URL      string
+	Username string // overrides the URL's user (Sentinel: its username parameter) when set
+	Password string // overrides the URL's password (Sentinel: its password parameter) when set
+	// SentinelUsername/SentinelPassword override the URL's userinfo, which
+	// authenticates against the Sentinels (Sentinel mode only).
+	SentinelUsername string
+	SentinelPassword string
+	Prefix           string
 	// ConnMaxIdleTime closes pooled connections idle this long (keep it
 	// below the server's "timeout"); 0 = go-redis default.
 	ConnMaxIdleTime time.Duration
@@ -58,6 +79,15 @@ func OpenRedis(url, prefix string) (*Redis, error) {
 // errBadRedisURL never echoes the URL, which may contain a password.
 var errBadRedisURL = errors.New("invalid redis URL (value not shown: it may contain credentials)")
 
+// SentinelURL reports whether a redis URL names a Sentinel-managed primary
+// (a non-empty master_name query parameter, Yopass's syntax).
+func SentinelURL(u *neturl.URL) bool { return u.Query().Get("master_name") != "" }
+
+// RefusedSentinelOptions are go-redis failover options Hush refuses: they
+// send commands to replicas, but Hush writes on every request (a one-time
+// read deletes the secret), so it must always talk to the primary.
+var RefusedSentinelOptions = []string{"replica_only", "route_by_latency", "route_randomly", "use_disconnected_replicas"}
+
 // redisOptions parses o into go-redis options. Credentials are applied to
 // the parsed options rather than spliced into the URL text, so no escaping
 // can go wrong, and errors never include the URL.
@@ -65,6 +95,12 @@ func redisOptions(o RedisOptions) (*redis.Options, error) {
 	u, err := neturl.Parse(o.URL)
 	if err != nil || (u.Scheme != "redis" && u.Scheme != "rediss") || u.Host == "" {
 		return nil, errBadRedisURL
+	}
+	if SentinelURL(u) {
+		return nil, errors.New("redis URL has master_name: use the Sentinel client")
+	}
+	if o.SentinelUsername != "" || o.SentinelPassword != "" {
+		return nil, errors.New("Sentinel credentials are set but the redis URL has no master_name")
 	}
 	opt, err := redis.ParseURL(o.URL)
 	if err != nil {
@@ -91,6 +127,81 @@ func redisOptions(o RedisOptions) (*redis.Options, error) {
 	return opt, nil
 }
 
+// failoverOptions parses a Sentinel URL (master_name set) into go-redis
+// failover options: the URL's host and every addr parameter are Sentinels,
+// its userinfo authenticates against them, and the username/password
+// parameters (or o.Username/o.Password) against the primary. Errors never
+// include the URL or a password.
+func failoverOptions(o RedisOptions) (*redis.FailoverOptions, error) {
+	u, err := neturl.Parse(o.URL)
+	if err != nil || (u.Scheme != "redis" && u.Scheme != "rediss") || u.Host == "" || !SentinelURL(u) {
+		return nil, errBadRedisURL
+	}
+	q := u.Query()
+	for _, k := range RefusedSentinelOptions {
+		if q.Has(k) {
+			return nil, fmt.Errorf("redis URL option %s is not supported: Hush writes on every request and must always use the primary", k)
+		}
+	}
+	opt, err := redis.ParseFailoverURL(o.URL)
+	if err != nil {
+		// go-redis names options and addresses, never their values except
+		// numbers; scrub the passwords anyway.
+		return nil, fmt.Errorf("invalid Sentinel redis URL: %s", scrub(err.Error(), urlSecrets(u)...))
+	}
+	if o.Username != "" {
+		opt.Username = o.Username
+	}
+	if o.Password != "" {
+		opt.Password = o.Password
+	}
+	if o.SentinelUsername != "" {
+		opt.SentinelUsername = o.SentinelUsername
+	}
+	if o.SentinelPassword != "" {
+		opt.SentinelPassword = o.SentinelPassword
+	}
+	if o.ConnMaxIdleTime > 0 {
+		opt.ConnMaxIdleTime = o.ConnMaxIdleTime
+	}
+	// The same explicit settings as a standalone client (see redisOptions);
+	// they also apply to the connections to the Sentinels.
+	opt.MaxRetries = -1
+	opt.DialTimeout = 5 * time.Second
+	opt.ReadTimeout = 3 * time.Second
+	opt.WriteTimeout = 3 * time.Second
+	opt.PoolTimeout = 4 * time.Second
+	opt.ContextTimeoutEnabled = true
+	return opt, nil
+}
+
+// urlSecrets returns the passwords in a redis URL: the userinfo password
+// and every query parameter whose name contains "password".
+func urlSecrets(u *neturl.URL) []string {
+	var out []string
+	if u.User != nil {
+		if p, ok := u.User.Password(); ok {
+			out = append(out, p)
+		}
+	}
+	for k, vs := range u.Query() {
+		if strings.Contains(strings.ToLower(k), "password") {
+			out = append(out, vs...)
+		}
+	}
+	return out
+}
+
+// scrub replaces every non-empty secret in msg.
+func scrub(msg string, secrets ...string) string {
+	for _, s := range secrets {
+		if s != "" {
+			msg = strings.ReplaceAll(msg, s, "REDACTED")
+		}
+	}
+	return msg
+}
+
 // transient reports connection-level failures (dial errors, timeouts,
 // pool timeouts, a connection closed before the reply): no reply was
 // received, so the command's effect is unknown.
@@ -104,14 +215,37 @@ func transient(err error) bool {
 		errors.Is(err, syscall.EPIPE) || errors.As(err, &ne)
 }
 
-// readRetries bounds retries of idempotent reads.
+// rejected reports an error reply that refused a command without running
+// it, so retrying it cannot apply it twice: READONLY (a primary demoted by a
+// Sentinel failover; go-redis then drops that connection and the next one
+// asks Sentinel for the new primary, also for a Lua script whose write was
+// refused), MASTERDOWN, LOADING, and EXECABORT (a transaction discarded
+// before anything in it ran).
+func rejected(err error) bool {
+	return err != nil && (redis.IsReadOnlyError(err) || redis.IsMasterDownError(err) ||
+		redis.IsLoadingError(err) || redis.IsExecAbortError(err))
+}
+
+// readRetries bounds retries of idempotent reads (and of rejected writes).
 const readRetries = 2
 
-// retryRead runs an idempotent read, retrying transient failures up to
-// readRetries times with full-jitter backoff (10 ms .. 200 ms), bounded by ctx.
+// retryRead runs an idempotent read, retrying transient failures and
+// rejections up to readRetries times with full-jitter backoff (10 ms ..
+// 200 ms), bounded by ctx.
 func retryRead(ctx context.Context, fn func() error) error {
+	return retryWhile(ctx, func(err error) bool { return transient(err) || rejected(err) }, fn)
+}
+
+// retryRejected runs a mutation, retrying only when the server refused it
+// without running it (rejected): never after a transient failure, whose
+// effect is unknown.
+func retryRejected(ctx context.Context, fn func() error) error {
+	return retryWhile(ctx, rejected, fn)
+}
+
+func retryWhile(ctx context.Context, retry func(error) bool, fn func() error) error {
 	err := fn()
-	for i := 0; i < readRetries && transient(err) && ctx.Err() == nil; i++ {
+	for i := 0; i < readRetries && retry(err) && ctx.Err() == nil; i++ {
 		ceil := min(200*time.Millisecond, 10*time.Millisecond<<i)
 		sleep := 10*time.Millisecond + time.Duration(rand.Int64N(int64(ceil))) //nolint:gosec // G404: backoff jitter needs no unpredictability
 		select {
@@ -142,7 +276,9 @@ func oom(err error) error {
 	return err
 }
 
-// RedactURL returns s with any userinfo replaced, for logs and errors.
+// RedactURL returns s with its userinfo and every query parameter whose
+// name contains "password" (a Sentinel URL's primary password) replaced,
+// for logs and errors.
 func RedactURL(s string) string {
 	u, err := neturl.Parse(s)
 	if err != nil {
@@ -150,6 +286,15 @@ func RedactURL(s string) string {
 	}
 	if u.User != nil {
 		u.User = neturl.User("REDACTED")
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			if strings.Contains(strings.ToLower(k), "password") {
+				q[k] = []string{"REDACTED"}
+			}
+		}
+		u.RawQuery = q.Encode()
 	}
 	return u.String()
 }
@@ -181,23 +326,36 @@ func InstallRedisLogger() {
 	redisLoggerOnce.Do(func() { redis.SetLogger(redisLogger{s: &logging.Sampler{Interval: 30 * time.Second}}) })
 }
 
-// OpenRedisWith connects and pings. Errors never contain the password.
+// OpenRedisWith connects and pings. A URL with master_name connects to the
+// primary that the Sentinels name, and follows failovers. Errors never
+// contain a password.
 func OpenRedisWith(o RedisOptions) (*Redis, error) {
 	InstallRedisLogger()
-	opt, err := redisOptions(o)
+	u, err := neturl.Parse(o.URL)
 	if err != nil {
-		return nil, err
+		return nil, errBadRedisURL
 	}
-	r := &Redis{c: redis.NewClient(opt), prefix: o.Prefix}
+	secrets := append(urlSecrets(u), o.Password, o.SentinelPassword)
+	var c *redis.Client
+	if SentinelURL(u) {
+		opt, ferr := failoverOptions(o)
+		if ferr != nil {
+			return nil, ferr
+		}
+		c = redis.NewFailoverClient(opt)
+	} else {
+		opt, rerr := redisOptions(o)
+		if rerr != nil {
+			return nil, rerr
+		}
+		c = redis.NewClient(opt)
+	}
+	r := &Redis{c: c, prefix: o.Prefix, scanBatch: 1000}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := r.Ping(ctx); err != nil {
 		_ = r.c.Close() // best effort: the ping error is what we report
-		msg := err.Error()
-		if opt.Password != "" {
-			msg = strings.ReplaceAll(msg, opt.Password, "REDACTED")
-		}
-		return nil, fmt.Errorf("redis ping %s: %s", RedactURL(o.URL), msg)
+		return nil, fmt.Errorf("redis ping %s: %s", RedactURL(o.URL), scrub(err.Error(), secrets...))
 	}
 	return r, nil
 }
@@ -210,6 +368,9 @@ func (r *Redis) ownKey(kind Kind, owner string) string {
 	return r.prefix + "own:" + string(kind) + ":" + owner
 }
 func member(kind Kind, id string) string { return string(kind) + ":" + id }
+func (r *Redis) scanKey(kind Kind, name string) string {
+	return r.prefix + "scan:" + string(kind) + ":" + name
+}
 
 func (r *Redis) read(ctx context.Context, c redis.Cmdable, kind Kind, id string) (Record, error) {
 	v, err := c.HMGet(ctx, r.recKey(kind, id), "d", "e", "o").Result()
@@ -254,14 +415,6 @@ func (r *Redis) write(ctx context.Context, p redis.Pipeliner, prev *Record, next
 	}
 }
 
-func (r *Redis) remove(ctx context.Context, p redis.Pipeliner, rec Record) {
-	p.Del(ctx, r.recKey(rec.Kind, rec.ID))
-	p.ZRem(ctx, r.expKey(), member(rec.Kind, rec.ID))
-	if rec.Owner != "" {
-		p.SRem(ctx, r.ownKey(rec.Kind, rec.Owner), rec.ID)
-	}
-}
-
 // watch runs fn in an optimistic WATCH/MULTI transaction, retrying on
 // conflict with jittered exponential backoff for up to watchBudget (or until
 // ctx ends), so hot records (e.g. a popular multi-view secret and its
@@ -274,7 +427,9 @@ func (r *Redis) watch(ctx context.Context, key string, fn func(tx *redis.Tx) err
 		// A transient failure before EXEC (WATCH or the reads) applied
 		// nothing and is retried like a conflict; one at EXEC is
 		// ErrOutcomeUnknown (see outcome) and never retried.
-		if !errors.Is(err, redis.TxFailedErr) && (!transient(err) || errors.Is(err, ErrOutcomeUnknown)) {
+		// A rejection (READONLY after a failover, EXECABORT) ran nothing
+		// and is retried too.
+		if !errors.Is(err, redis.TxFailedErr) && !rejected(err) && (!transient(err) || errors.Is(err, ErrOutcomeUnknown)) {
 			return err
 		}
 		if time.Now().After(deadline) {
@@ -294,18 +449,44 @@ func (r *Redis) watch(ctx context.Context, key string, fn func(tx *redis.Tx) err
 
 var watchBudget = 5 * time.Second
 
+// goneTTLLua is the Lua that follows every RPUSH to a scan's gone list (a
+// removed record's data, ciphertext included, handed to a running snapshot
+// scan): the list expires with the scan's lease (plus a second, so that it
+// never expires before the lease while a page can still read it). A scan
+// that stops without ending (a crashed instance) so leaves nothing behind
+// once its lease runs out, instead of keeping burned or swept ciphertext
+// until the next scan of that kind starts.
+func goneTTLLua(active, gone string) string {
+	return `local lease = redis.call('PTTL', ` + active + `)
+if lease > 0 then
+  redis.call('PEXPIRE', ` + gone + `, lease + 1000)
+end`
+}
+
 // createScript inserts a record unless a live one holds its key (then 0),
 // replacing an expired-but-unswept leftover: one round trip, atomic.
+// During a snapshot scan of its kind the new record is marked as created
+// during it (c), and a replaced leftover the scan has not reached yet is
+// handed to it (gone).
 //
-//	KEYS: rec, exp, own (unused without an owner)
+//	KEYS: rec, exp, own (unused without an owner), scan active, scan gone
 //	ARGV: data, expiry ms, owner, now ms, PEXPIREAT ms, meta ("1"), exp member, id
 var createScript = redis.NewScript(`
-local e = tonumber(redis.call('HGET', KEYS[1], 'e'))
-if e and e > tonumber(ARGV[4]) and redis.call('HEXISTS', KEYS[1], 'd') == 1 then
+local v = redis.call('HMGET', KEYS[1], 'd', 'e', 'o', 'c')
+local e = tonumber(v[2])
+if e and e > tonumber(ARGV[4]) and v[1] then
   return 0
+end
+local a = redis.call('GET', KEYS[4])
+if a and v[1] and v[4] ~= a then
+  redis.call('RPUSH', KEYS[5], ARGV[8], v[1], v[2] or '', v[3] or '')
+` + goneTTLLua(`KEYS[4]`, `KEYS[5]`) + `
 end
 redis.call('DEL', KEYS[1])
 redis.call('HSET', KEYS[1], 'd', ARGV[1], 'e', ARGV[2], 'o', ARGV[3])
+if a then
+  redis.call('HSET', KEYS[1], 'c', a)
+end
 if ARGV[6] == '1' then
   redis.call('PERSIST', KEYS[1])
 else
@@ -323,8 +504,13 @@ func (r *Redis) Create(ctx context.Context, rec Record) error {
 	if rec.Kind == KindMeta {
 		meta = "1" // never expires: no TTL, and not in the expiry index Sweep reads
 	}
-	n, err := createScript.Run(ctx, r.c, []string{r.recKey(rec.Kind, rec.ID), r.expKey(), r.ownKey(rec.Kind, rec.Owner)},
-		rec.Data, ms(rec.ExpiresAt), rec.Owner, ms(Now()), ms(rec.ExpiresAt.Add(redisGrace)), meta, member(rec.Kind, rec.ID), rec.ID).Int()
+	var n int
+	err := retryRejected(ctx, func() (err error) {
+		n, err = createScript.Run(ctx, r.c, []string{r.recKey(rec.Kind, rec.ID), r.expKey(), r.ownKey(rec.Kind, rec.Owner),
+			r.scanKey(rec.Kind, "active"), r.scanKey(rec.Kind, "gone")},
+			rec.Data, ms(rec.ExpiresAt), rec.Owner, ms(Now()), ms(rec.ExpiresAt.Add(redisGrace)), meta, member(rec.Kind, rec.ID), rec.ID).Int()
+		return err
+	})
 	if err != nil {
 		return outcome(err)
 	}
@@ -379,7 +565,9 @@ func (r *Redis) Update(ctx context.Context, kind Kind, id string, fn UpdateFunc)
 		}
 		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 			if next == nil {
-				r.remove(ctx, p, cur)
+				// The record is unchanged since the read (WATCH), so it is
+				// live: now 0 skips deleteScript's expiry check.
+				deleteScript.Eval(ctx, p, r.deleteKeys(kind, id), 0, member(kind, id), r.ownKey(kind, ""), id)
 				out = Record{}
 				return nil
 			}
@@ -396,12 +584,14 @@ func (r *Redis) Update(ctx context.Context, kind Kind, id string, fn UpdateFunc)
 
 // deleteScript takes a live record (the one-time consume): it returns
 // {data, expiry ms, owner} and removes the record with its index entries,
-// or nil when there is no live record. One round trip, atomic.
+// or nil when there is no live record. One round trip, atomic. During a
+// snapshot scan of its kind, a record the scan has not reached yet is
+// handed to it (gone).
 //
-//	KEYS: rec, exp
+//	KEYS: rec, exp, scan active, scan gone
 //	ARGV: now ms, exp member, owner-index key prefix, id
 var deleteScript = redis.NewScript(`
-local v = redis.call('HMGET', KEYS[1], 'd', 'e', 'o')
+local v = redis.call('HMGET', KEYS[1], 'd', 'e', 'o', 'c')
 local e = tonumber(v[2])
 if not v[1] or not e or e <= tonumber(ARGV[1]) then
   return false
@@ -412,12 +602,25 @@ local o = v[3] or ''
 if o ~= '' then
   redis.call('SREM', ARGV[3] .. o, ARGV[4])
 end
+local a = redis.call('GET', KEYS[3])
+if a and v[4] ~= a then
+  redis.call('RPUSH', KEYS[4], ARGV[4], v[1], v[2], o)
+` + goneTTLLua(`KEYS[3]`, `KEYS[4]`) + `
+end
 return {v[1], v[2], o}
 `)
 
+func (r *Redis) deleteKeys(kind Kind, id string) []string {
+	return []string{r.recKey(kind, id), r.expKey(), r.scanKey(kind, "active"), r.scanKey(kind, "gone")}
+}
+
 func (r *Redis) Delete(ctx context.Context, kind Kind, id string) (Record, error) {
-	res, err := deleteScript.Run(ctx, r.c, []string{r.recKey(kind, id), r.expKey()},
-		ms(Now()), member(kind, id), r.ownKey(kind, ""), id).StringSlice()
+	var res []string
+	err := retryRejected(ctx, func() (err error) {
+		res, err = deleteScript.Run(ctx, r.c, r.deleteKeys(kind, id),
+			ms(Now()), member(kind, id), r.ownKey(kind, ""), id).StringSlice()
+		return err
+	})
 	if errors.Is(err, redis.Nil) {
 		return Record{}, ErrNotFound
 	}
@@ -497,59 +700,181 @@ func globEscape(s string) string {
 	return b.String()
 }
 
-// ScanKind visits every stored record of kind (expired-but-unswept ones
-// included) with SCAN, one page (about 1000 keys) at a time; records that
-// vanish meanwhile are skipped.
-func (r *Redis) ScanKind(ctx context.Context, kind Kind, fn func(Record) error) error {
+// redisScanLease is how long a snapshot scan holds P scan:{kind}:active
+// without progress; every page renews it. A scan that stops (a crashed
+// instance) blocks the next one at most this long.
+const redisScanLease = time.Minute
+
+// scanStartScript starts a snapshot scan (T): unless one is running, it
+// takes the next scan number and the lease, clears what an abandoned scan
+// left, and reads the reference record. Returns nil when busy, else
+// {number} or {number, data, expiry ms, owner}.
+//
+//	KEYS: scan epoch, scan active, scan gone, reference record
+//	ARGV: lease ms
+var scanStartScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return false
+end
+local n = tostring(redis.call('INCR', KEYS[1]))
+redis.call('SET', KEYS[2], n, 'PX', ARGV[1])
+redis.call('DEL', KEYS[3])
+local v = redis.call('HMGET', KEYS[4], 'd', 'e', 'o')
+if not v[1] then
+  return {n}
+end
+return {n, v[1], v[2] or '', v[3] or ''}
+`)
+
+// scanPageScript marks the given records counted by scan ARGV[1] and
+// returns those it had not counted yet (each record once, also when SCAN
+// returns it again, and none created during the scan), then hands over and
+// clears the records removed during the scan before it reached them, and
+// renews the lease (final: ends the scan). Returns a flat list of (id,
+// data, expiry ms, owner); an error if the lease was lost.
+//
+//	KEYS: scan active, scan gone, record keys...
+//	ARGV: scan number, lease ms, final ("1"), record key prefix
+var scanPageScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+  return redis.error_reply('ERR snapshot scan lease lost')
+end
+local out = {}
+for i = 3, #KEYS do
+  local v = redis.call('HMGET', KEYS[i], 'd', 'e', 'o', 'c')
+  if v[1] and v[4] ~= ARGV[1] then
+    redis.call('HSET', KEYS[i], 'c', ARGV[1])
+    table.insert(out, string.sub(KEYS[i], #ARGV[4] + 1))
+    table.insert(out, v[1])
+    table.insert(out, v[2] or '')
+    table.insert(out, v[3] or '')
+  end
+end
+for _, x in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
+  table.insert(out, x)
+end
+redis.call('DEL', KEYS[2])
+if ARGV[3] == '1' then
+  redis.call('DEL', KEYS[1])
+else
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return out
+`)
+
+// ScanSnapshot visits every record of kind as of the instant the scan
+// starts (T), without blocking Redis: SCAN, with each page's records marked
+// counted (c) by a script. Records created during the scan are marked by
+// their create and skipped; a record removed before the scan reached it
+// (delete, sweep, an Update to nil, a create replacing an expired
+// leftover) is handed to the scan in P scan:{kind}:gone by its removal,
+// with its data, and that list is emptied with every page (so the
+// ciphertext of a burned secret stays there one page at most) and expires
+// with the lease (so an abandoned scan leaves nothing behind). Every SCAN
+// step runs a page, also when it found no records of kind, so a scan
+// through a large keyspace renews its lease as long as it makes progress.
+// Records
+// that expire through Redis's own TTL (expiry plus redisGrace) are not
+// seen. One scan per kind runs at a time (ErrScanBusy); a page that finds
+// its lease lost fails the scan.
+func (r *Redis) ScanSnapshot(ctx context.Context, refKind Kind, refID string, kind Kind, fn func(Record) error) (ref Record, found bool, err error) {
+	active, gone := r.scanKey(kind, "active"), r.scanKey(kind, "gone")
+	var res []string
+	err = retryRejected(ctx, func() (err error) {
+		res, err = scanStartScript.Run(ctx, r.c, []string{r.scanKey(kind, "epoch"), active, gone, r.recKey(refKind, refID)},
+			redisScanLease.Milliseconds()).StringSlice()
+		return err
+	})
+	if errors.Is(err, redis.Nil) {
+		return Record{}, false, ErrScanBusy
+	}
+	if err != nil {
+		return Record{}, false, oom(err)
+	}
+	if len(res) != 1 && len(res) != 4 {
+		return Record{}, false, fmt.Errorf("redis: scan start returned %d fields", len(res))
+	}
+	epoch := res[0]
+	if len(res) == 4 {
+		exp, _ := strconv.ParseInt(res[2], 10, 64)
+		ref = Record{Kind: refKind, ID: refID, Data: []byte(res[1]), ExpiresAt: time.UnixMilli(exp), Owner: res[3]}
+		found = Now().Before(ref.ExpiresAt)
+		if !found {
+			ref = Record{}
+		}
+	}
+	ended := false
+	defer func() {
+		if !ended { // stop marking creates and handing over removals now, not at the lease's end
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = scanPageScript.Run(cctx, r.c, []string{active, gone}, epoch, redisScanLease.Milliseconds(), "1", "").Err()
+		}
+	}()
 	pre := r.prefix + "rec:" + string(kind) + ":"
+	page := func(keys []string, final bool) error {
+		last := "0"
+		if final {
+			last = "1"
+		}
+		var out []string
+		err := retryRejected(ctx, func() (err error) {
+			out, err = scanPageScript.Run(ctx, r.c, append([]string{active, gone}, keys...),
+				epoch, redisScanLease.Milliseconds(), last, pre).StringSlice()
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("redis: snapshot scan: %w", err)
+		}
+		ended = final
+		for i := 0; i+3 < len(out); i += 4 {
+			exp, _ := strconv.ParseInt(out[i+2], 10, 64)
+			if err := fn(Record{Kind: kind, ID: out[i], Data: []byte(out[i+1]), ExpiresAt: time.UnixMilli(exp), Owner: out[i+3]}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	match := globEscape(pre) + "*"
+	scan := r.scanKeys
+	if scan == nil {
+		scan = func(ctx context.Context, cursor uint64, match string) ([]string, uint64, error) {
+			return r.c.Scan(ctx, cursor, match, 1000).Result()
+		}
+	}
 	var cursor uint64
 	for {
 		var keys []string
 		var next uint64
 		err := retryRead(ctx, func() (err error) {
-			keys, next, err = r.c.Scan(ctx, cursor, match, 1000).Result()
+			keys, next, err = scan(ctx, cursor, match)
 			return err
 		})
 		if err != nil {
-			return err
+			return Record{}, false, err
 		}
-		var cmds []*redis.SliceCmd
-		if len(keys) > 0 {
-			err = retryRead(ctx, func() error {
-				p := r.c.Pipeline()
-				cmds = cmds[:0]
-				for _, k := range keys {
-					cmds = append(cmds, p.HMGet(ctx, k, "d", "e", "o"))
-				}
-				_, perr := p.Exec(ctx)
-				return perr
-			})
-			if err != nil {
-				return err
+		// At least one page per SCAN step: it renews the lease (and hands
+		// over removals) also when this step found no records of kind.
+		for first := true; first || len(keys) > 0; first = false {
+			n := min(len(keys), r.scanBatch)
+			if err := page(keys[:n], false); err != nil {
+				return Record{}, false, err
 			}
-		}
-		for i, c := range cmds {
-			v := c.Val()
-			data, ok := v[0].(string)
-			if !ok {
-				continue // vanished (or not a record)
-			}
-			exp, _ := strconv.ParseInt(fmt.Sprint(v[1]), 10, 64)
-			owner, _ := v[2].(string)
-			rec := Record{Kind: kind, ID: strings.TrimPrefix(keys[i], pre), Data: []byte(data), ExpiresAt: time.UnixMilli(exp), Owner: owner}
-			if err := fn(rec); err != nil {
-				return err
-			}
+			keys = keys[n:]
 		}
 		cursor = next
 		if cursor == 0 {
-			return nil
+			break
 		}
 	}
+	if err := page(nil, true); err != nil {
+		return Record{}, false, err
+	}
+	return ref, found, nil
 }
 
-// sweepScript atomically pops expired members and their records.
+// sweepScript atomically pops expired members and their records (handing
+// those a running snapshot scan has not reached yet to it, as deleteScript).
 var sweepScript = redis.NewScript(`
 local prefix, now, limit = ARGV[1], ARGV[2], tonumber(ARGV[3])
 local members = redis.call('ZRANGEBYSCORE', prefix .. 'exp', '-inf', now, 'LIMIT', 0, limit)
@@ -557,7 +882,7 @@ local out = {}
 for _, m in ipairs(members) do
   redis.call('ZREM', prefix .. 'exp', m)
   local k = prefix .. 'rec:' .. m
-  local v = redis.call('HMGET', k, 'd', 'e', 'o')
+  local v = redis.call('HMGET', k, 'd', 'e', 'o', 'c')
   if v[1] then
     redis.call('DEL', k)
     local sep = string.find(m, ':', 1, true)
@@ -565,6 +890,12 @@ for _, m in ipairs(members) do
     local owner = v[3] or ''
     if owner ~= '' then
       redis.call('SREM', prefix .. 'own:' .. kind .. ':' .. owner, id)
+    end
+    local active, gone = prefix .. 'scan:' .. kind .. ':active', prefix .. 'scan:' .. kind .. ':gone'
+    local a = redis.call('GET', active)
+    if a and v[4] ~= a then
+      redis.call('RPUSH', gone, id, v[1], v[2] or '', owner)
+` + goneTTLLua(`active`, `gone`) + `
     end
     table.insert(out, m)
     table.insert(out, v[1])
@@ -576,7 +907,11 @@ return out
 `)
 
 func (r *Redis) Sweep(ctx context.Context, now time.Time, limit int) ([]Record, error) {
-	res, err := sweepScript.Run(ctx, r.c, nil, r.prefix, ms(now), limit).StringSlice()
+	var res []string
+	err := retryRejected(ctx, func() (err error) {
+		res, err = sweepScript.Run(ctx, r.c, nil, r.prefix, ms(now), limit).StringSlice()
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}

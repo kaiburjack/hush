@@ -82,12 +82,12 @@ func TestNoteAtCapFitsBodyLimit(t *testing.T) {
 	e := newEnv(t, func(c *config.Config) { c.Requests.MaxNoteLength = 10000 })
 	label := envelope(false, noteEnvelopeCap(100))
 	note := envelope(false, noteEnvelopeCap(10000))
-	r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "label": label, "note": note,
+	r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": label, "note": note,
 		"expiresIn": 3600, "responseExpiresIn": 3600})
 	if r.status != 201 {
 		t.Fatalf("note at the cap: %d %s", r.status, r.body)
 	}
-	r = e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "note": envelope(false, noteEnvelopeCap(10000)+1),
+	r = e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "note": envelope(false, noteEnvelopeCap(10000)+1),
 		"expiresIn": 3600, "responseExpiresIn": 3600})
 	if r.status != 400 {
 		t.Fatalf("note over the cap: %d", r.status)
@@ -106,7 +106,7 @@ func TestLabelCapAndEmptyLabel(t *testing.T) {
 		t.Fatalf("maxLabelLength = %v", cfg.Features["maxLabelLength"])
 	}
 	for size, want := range map[int]int{30: 201, noteEnvelopeCap(100): 201, noteEnvelopeCap(100) + 1: 400, 4096: 400} {
-		r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "label": envelope(false, size),
+		r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": envelope(false, size),
 			"expiresIn": 3600, "responseExpiresIn": 3600})
 		if r.status != want {
 			t.Errorf("label envelope %d bytes: %d", size, r.status)
@@ -323,11 +323,11 @@ func TestRequestKeyVersion(t *testing.T) {
 	cr := createRequest(t, e, "expiresIn", 3600, "responseExpiresIn", 3600)
 	tok := []string{"X-Request-Token", cr.ManageToken}
 	var pub map[string]any
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub["keyVersion"] != float64(1) {
 		t.Fatalf("keyVersion %v", pub["keyVersion"])
 	}
-	if r := e.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 64), "ephemeralPublicKey": replyKeyMaterial()}); r.status != 400 {
+	if r := e.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 64), "ephemeralPublicKey": replyKeyMaterial()}, replyAuth()...); r.status != 400 {
 		t.Fatalf("missing keyVersion: %d", r.status)
 	}
 	// The responder fetched version 1; then the requester replaces the key.

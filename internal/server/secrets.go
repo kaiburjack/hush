@@ -37,9 +37,14 @@ type configResp struct {
 	Features map[string]any `json:"features"`
 	User     *auth.User     `json:"user"`
 	LinksURL *string        `json:"linksUrl"`
+	// APIURL is public_url: the origin of this API (a separately hosted UI
+	// learns it from its own runtime config; this confirms it).
+	APIURL   *string        `json:"apiUrl"`
 	Policy   map[string]any `json:"policy"`
 	UI       map[string]any `json:"ui"`
 	Timeouts map[string]any `json:"timeouts"`
+	// Build identifies the UI bundle this server embeds (X-Hush-Build).
+	Build string `json:"build"`
 }
 
 func strPtr(s string) *string {
@@ -70,8 +75,8 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.configDoc(caller, s.auth.User(r)))
 }
 
-// maxSecretBytes is the envelope limit for a new secret by caller (nil:
-// signed out). Replies to a request always get the full limit.
+// maxSecretBytes is the envelope limit for a new secret or a request reply
+// by caller (nil: signed out): the sender of the bytes is what counts.
 func (s *Server) maxSecretBytes(caller *auth.User) int64 {
 	if caller == nil {
 		return s.cfg.Limits.MaxSecretBytesAnonymous
@@ -94,18 +99,20 @@ func (s *Server) configDoc(caller, user *auth.User) configResp {
 	}
 	var customCSS *string
 	if c.Theme.CustomCSS != "" && c.Theme.AssetsDir != "" {
-		customCSS = strPtr(s.brandingURL("/branding/" + strings.TrimPrefix(c.Theme.CustomCSS, "/")))
+		customCSS = strPtr(s.apiURL(s.brandingURL("/branding/" + strings.TrimPrefix(c.Theme.CustomCSS, "/"))))
 	}
 	return configResp{
 		AppName: c.Theme.AppName,
-		LogoURL: strPtr(s.brandingURL(c.Theme.LogoURL)),
-		Theme:   map[string]any{"primary": c.Theme.PrimaryColor, "accent": c.Theme.AccentColor, "mode": c.Theme.Mode, "customCss": customCSS},
-		Footer:  strPtr(c.Theme.Footer),
-		Auth: map[string]any{"enabled": c.Auth.Enabled, "loginUrl": "/auth/login", "logoutUrl": "/auth/logout",
+		LogoURL: strPtr(s.apiURL(s.brandingURL(c.Theme.LogoURL))),
+		Theme: map[string]any{"primary": c.Theme.PrimaryColor, "accent": c.Theme.AccentColor, "mode": c.Theme.Mode, "customCss": customCSS,
+			"faviconUrl": strPtr(s.apiURL(s.brandingURL(c.Theme.FaviconURL)))},
+		Footer: strPtr(c.Theme.Footer),
+		// Absolute (on public_url) when UIs on other origins read them.
+		Auth: map[string]any{"enabled": c.Auth.Enabled, "loginUrl": s.apiURL("/auth/login"), "logoutUrl": s.apiURL("/auth/logout"),
 			"requireForCreate": c.Auth.Enabled && (c.Auth.RequireForCreate || c.Auth.RequireForAll),
 			"requireForAll":    c.Auth.Enabled && c.Auth.RequireForAll, "logoutRedirect": c.Auth.Enabled && c.Auth.LogoutRedirect},
-		// maxSecretBytes: for this caller's new secrets; maxSecretBytesSignedIn:
-		// signed-in creators and replies to a request.
+		// maxSecretBytes: for this caller's new secrets and request replies;
+		// maxSecretBytesSignedIn: what signing in allows.
 		Limits: map[string]any{"maxSecretBytes": s.maxSecretBytes(caller), "maxSecretBytesSignedIn": c.Limits.MaxSecretBytes,
 			"maxFileBytes": c.Limits.MaxFileBytes,
 			"expiries":     exp, "defaultExpiry": int64(c.Limits.DefaultExpiry.D().Seconds()),
@@ -116,6 +123,7 @@ func (s *Server) configDoc(caller, user *auth.User) configResp {
 			"notifications": c.SMTP.Enabled(), "maxNoteLength": c.Requests.MaxNoteLength, "maxLabelLength": c.Requests.MaxLabelLength},
 		User:     user,
 		LinksURL: s.linksURL(),
+		APIURL:   strPtr(strings.TrimRight(c.PublicURL, "/")),
 		Policy: map[string]any{"minExpiry": int64(c.Policy.MinExpiry.D().Seconds()), "forceExpiry": forced,
 			"defaultOneTime": c.Policy.DefaultOneTime || c.Policy.ForceOneTime, "forceOneTime": c.Policy.ForceOneTime,
 			"forceGeneratedKey": c.Policy.ForceGeneratedKey, "defaultReadReceipt": c.Policy.DefaultReadReceipt,
@@ -125,14 +133,18 @@ func (s *Server) configDoc(caller, user *auth.User) configResp {
 			"transferIdleMs": c.HTTP.TransferIdleTimeout.D().Milliseconds()},
 		UI: map[string]any{"helpPage": c.UI.HelpPage, "themeSwitcher": c.UI.ThemeSwitcher, "languageSwitcher": c.UI.LanguageSwitcher,
 			"hideAppName": c.UI.HideAppName, "privacyNoticeUrl": strPtr(c.UI.PrivacyNoticeURL), "imprintUrl": strPtr(c.UI.ImprintURL)},
+		Build: s.buildID,
 	}
 }
 
-// linksURL is the base for share links: links_url, else public_url, else
-// nil (the browser uses its own origin).
+// linksURL is the base for share links: links_url, else frontend_url (the
+// separately hosted UI opens them), else public_url, else nil (the browser
+// uses its own origin).
 func (s *Server) linksURL() *string {
-	if s.cfg.LinksURL != "" {
-		return strPtr(strings.TrimRight(s.cfg.LinksURL, "/"))
+	for _, u := range []string{s.cfg.LinksURL, s.cfg.FrontendURL} {
+		if u != "" {
+			return strPtr(strings.TrimRight(u, "/"))
+		}
 	}
 	return strPtr(strings.TrimRight(s.cfg.PublicURL, "/"))
 }
@@ -181,9 +193,9 @@ type createSecretResp struct {
 	ReceiptToken *string   `json:"receiptToken"`
 	UploadToken  *string   `json:"uploadToken"`
 	Restricted   bool      `json:"restricted"`
-	// charged: bytes reserved against limits.max_total_bytes (text and
-	// declared file size), released when the secret goes.
-	charged int64
+	// res: the bytes reserved against the byte quotas (text and declared
+	// file size), refunded when the create fails after all.
+	res *reservation
 }
 
 // expiryError explains why an expiry was refused.
@@ -298,27 +310,26 @@ func (s *Server) newSecret(r *http.Request, p newSecretParams) (*createSecretRes
 	if p.hasFile {
 		fileBytes = p.fileSize
 	}
-	if st, code, msg := s.reserveBytes(r, p.ownerID, textBytes, fileBytes); st != 0 {
+	res, st, code, msg := s.reserveBytes(r, p.ownerID, textBytes, fileBytes)
+	if st != 0 {
 		return nil, st, code, msg
 	}
 	now := time.Now().UTC()
 	expiresAt := now.Add(p.ttl)
-	recExpiry, owner := expiresAt, ""
+	recExpiry := expiresAt
 	rec := secretRec{Ciphertext: ct, OneTime: p.oneTime, Password: p.password, CreatedAt: now,
 		OwnerID: p.ownerID, RequestID: p.requestID, RequireAuth: p.extras.RequireAuth}
-	if p.hasFile {
-		owner = pendingFileOwner // a reservation without a blob, until uploaded
-		if w := s.cfg.Requests.ReplyUploadWindow.D(); p.requestID != "" && w > 0 && now.Add(w).Before(expiresAt) {
-			// A reply's file must arrive within the window, or the sweeper
-			// removes it and reopens the request.
-			recExpiry, rec.FullExpiry = now.Add(w), expiresAt
-		}
+	if w := s.cfg.Limits.UploadWindow.D(); p.hasFile && w > 0 && now.Add(w).Before(expiresAt) {
+		// The file must arrive within limits.upload_window, or the sweeper
+		// removes the secret and releases its reservation (a reply's
+		// request reopens).
+		recExpiry, rec.FullExpiry = now.Add(w), expiresAt
 	}
 	if p.extras.Recipient != "" {
 		// Recipient and sender addresses live only in the sealed PII.
 		rec.Restricted = true
 	}
-	resp := &createSecretResp{ExpiresAt: expiresAt, Restricted: rec.Restricted, charged: textBytes + fileBytes}
+	resp := &createSecretResp{ExpiresAt: expiresAt, Restricted: rec.Restricted, res: res}
 	if p.hasFile {
 		up := newToken()
 		rec.HasFile, rec.FileSize, rec.FileState, rec.UploadHash = true, p.fileSize, filePending, hashToken(up)
@@ -337,12 +348,12 @@ func (s *Server) newSecret(r *http.Request, p newSecretParams) (*createSecretRes
 	}
 
 	ctx := r.Context()
-	// release returns the reserved bytes after a failure: on every path
-	// except an unknown outcome, where the record may exist and the hourly
-	// re-derivation reconciles the counter.
+	// release refunds the reservation after a failure: on every path
+	// except an unknown outcome, where the record may exist (the hourly
+	// re-derivation reconciles the total; the hourly quotas keep the charge).
 	release := func(err error) {
 		if !errors.Is(err, store.ErrOutcomeUnknown) {
-			s.releaseBytes(ctx, resp.charged)
+			s.refund(ctx, res)
 		}
 	}
 	for range 3 {
@@ -354,7 +365,7 @@ func (s *Server) newSecret(r *http.Request, p newSecretParams) (*createSecretRes
 				return nil, http.StatusInternalServerError, "internal", "could not store secret"
 			}
 		}
-		err = s.store.Create(ctx, store.Record{Kind: store.KindSecret, ID: resp.ID, Data: encodeRec(rec), ExpiresAt: recExpiry, Owner: owner})
+		err = s.store.Create(ctx, store.Record{Kind: store.KindSecret, ID: resp.ID, Data: encodeRec(rec), ExpiresAt: recExpiry})
 		if !errors.Is(err, store.ErrExists) {
 			break
 		}
@@ -386,7 +397,7 @@ func (s *Server) newSecret(r *http.Request, p newSecretParams) (*createSecretRes
 			if _, derr := s.store.Delete(context.WithoutCancel(ctx), store.KindSecret, resp.ID); derr != nil && !errors.Is(derr, store.ErrNotFound) {
 				slog.ErrorContext(ctx, "create receipt: delete the secret", "secret", events.Fingerprint(resp.ID), "err", scrubID(derr, resp.ID))
 			} else {
-				s.releaseBytes(ctx, resp.charged)
+				s.refund(ctx, res)
 			}
 			if errors.Is(err, store.ErrOutcomeUnknown) { // the receipt may exist, but its secret is gone
 				err = fmt.Errorf("%s", err.Error())
@@ -476,7 +487,7 @@ func (s *Server) secretStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, secretStatusResp{ID: id, OneTime: sr.OneTime, HasFile: sr.HasFile, FileSize: sr.FileSize,
-		PasswordProtected: sr.Password, ExpiresAt: rec.ExpiresAt, Ready: !sr.HasFile || sr.FileState == fileReady,
+		PasswordProtected: sr.Password, ExpiresAt: finalExpiry(sr, rec), Ready: !sr.HasFile || sr.FileState == fileReady,
 		RequireAuth: sr.RequireAuth, Restricted: sr.Restricted})
 }
 
@@ -501,7 +512,7 @@ func (s *Server) openSecret(w http.ResponseWriter, r *http.Request) {
 	var acc access
 	burned := false
 	_, err := updateTyped(r.Context(), s.store, store.KindSecret, id, func(cur *secretRec, _ store.Record) (*secretRec, *time.Time, error) {
-		opened, burned, token = *cur, false, ""
+		opened, burned, token, acc = *cur, false, "", access{}
 		if cur.HasFile && cur.FileState == fileClaimed {
 			return nil, nil, store.ErrNotFound
 		}
@@ -582,6 +593,9 @@ func (s *Server) markViewed(r *http.Request, id string, sr *secretRec, burned bo
 	var notify []byte
 	var final receiptRec
 	s.updateReceipt(r.Context(), sr.ReceiptID, func(rr *receiptRec) {
+		// Reset on every run: the update is re-run after a conflict, and a
+		// run that took the address but lost the race must not mail.
+		notify = nil
 		first := rr.FirstViewedAt == nil
 		rr.Views++
 		if first {
@@ -772,22 +786,39 @@ func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
 	defer s.releaseUpload(id, attempt)
 	var size int64
 	var expires time.Time // the record's final expiry, kept with the file
+	var tookOver bool
+	attemptID := newToken()
 	// Atomically move pending -> uploading so only one upload can proceed.
 	_, err = updateTyped(r.Context(), s.store, store.KindSecret, id, func(cur *secretRec, rec store.Record) (*secretRec, *time.Time, error) {
 		if !cur.HasFile || !tokenMatches(token, cur.UploadHash) {
 			return nil, nil, store.ErrNotFound
 		}
+		now := time.Now()
+		tookOver = false
 		switch cur.FileState {
 		case filePending:
-		case fileUploading: // on another instance
-			return nil, nil, errUploadInProgress
+		case fileUploading:
+			// An attempt on another instance (one on this instance was
+			// stopped by claimUpload and has reverted). A running attempt
+			// refreshes UploadProgress while its bytes arrive; once that is
+			// older than staleUploadAfter the attempt is presumed dead (its
+			// instance crashed, or its revert failed): take over. Should it
+			// still be running, it is fenced: it can neither finish nor
+			// revert an attempt that is not its own.
+			if now.Sub(cur.UploadProgress) < s.staleUploadAfter() {
+				return nil, nil, errUploadInProgress
+			}
+			tookOver = true
 		default:
 			return nil, nil, errAlreadyUploaded
 		}
 		size, expires = cur.FileSize, finalExpiry(cur, rec)
-		cur.FileState = fileUploading
+		cur.FileState, cur.UploadAttempt, cur.UploadProgress = fileUploading, attemptID, now.UTC()
 		return cur, nil, nil
 	})
+	if err == nil && tookOver {
+		slog.WarnContext(r.Context(), "upload: took over a stale upload attempt", "secret", events.Fingerprint(id))
+	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		apiError(w, http.StatusNotFound, "not_found", "secret not found or invalid upload token")
@@ -804,26 +835,43 @@ func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	detached := context.WithoutCancel(r.Context())
 	if r.ContentLength != size {
-		s.revertUpload(detached, id)
+		s.revertUpload(detached, id, attemptID)
 		apiError(w, http.StatusBadRequest, "bad_request", "Content-Length must equal the declared fileSize")
 		return
 	}
 	tb := &trackedBody{r: stoppableBody{ReadCloser: r.Body, a: attempt}}
 	body := http.MaxBytesReader(w, tb, size)
-	if perr := s.blobs.Put(r.Context(), id, body, size, expires); perr != nil {
+	stopProgress := s.reportUploadProgress(detached, id, attemptID, tb)
+	perr := s.blobs.Put(r.Context(), id, body, size, expires)
+	stopProgress()
+	if perr != nil {
 		// Hand the secret back to pending (the client disconnected or
 		// cancelled, the body was short, a retry superseded this attempt,
 		// or the backend failed), so the uploader can retry at once.
-		s.revertUpload(detached, id)
+		s.revertUpload(detached, id, attemptID)
 		s.uploadFailed(w, r, id, perr, tb, attempt)
+		return
+	}
+	// A reply's request records that the file was stored before the reply
+	// can become ready: should the fulfilment below be lost, a request read
+	// after the reply is gone (expired or opened) is then settled as
+	// fulfilled instead of reopened (settleFulfilling).
+	if cur.RequestID != "" && !s.markReplyStored(detached, cur.RequestID, id) {
+		if s.revertUpload(detached, id, attemptID) {
+			if derr := s.blobs.Delete(detached, id); derr != nil {
+				slog.ErrorContext(detached, "blob delete", "secret", events.Fingerprint(id), "err", scrubID(derr, id))
+			}
+		}
+		w.Header().Set("Retry-After", "5")
+		apiError(w, http.StatusServiceUnavailable, "unavailable", "storage is temporarily unavailable; try again shortly")
 		return
 	}
 	// Detached: a client that aborts at 100% must not leave the secret
 	// "uploading" (every retry would get upload_in_progress until expiry).
-	sr, err := s.finishUpload(detached, id)
+	sr, err := s.finishUpload(detached, id, attemptID)
 	if err != nil {
 		var ok bool
-		if sr, ok = s.finishFailed(w, r, id, err); !ok {
+		if sr, ok = s.finishFailed(w, r, id, attemptID, err); !ok {
 			return
 		}
 	}
@@ -848,24 +896,89 @@ func finalExpiry(sr *secretRec, rec store.Record) time.Time {
 	return rec.ExpiresAt
 }
 
-// finishUpload moves an uploaded secret from uploading to ready: a reply
-// gets its full lifetime back, and the record leaves the pending-file
-// index. The upload token hash stays, so a retried PUT after a lost 204
-// is told already_uploaded rather than not_found.
-func (s *Server) finishUpload(ctx context.Context, id string) (*secretRec, error) {
+// staleUploadAfter is how long an "uploading" attempt's UploadProgress may
+// be unchanged before the upload-token holder may take over:
+// http.transfer_idle_timeout (an attempt making no progress that long has
+// been aborted by the server) plus uploadProgressEvery (the progress since
+// the last refresh is not recorded yet).
+func (s *Server) staleUploadAfter() time.Duration {
+	return s.cfg.HTTP.TransferIdleTimeout.D() + s.uploadProgressEvery()
+}
+
+// uploadProgressEvery is how often a running upload records that it is
+// making progress: often enough to keep a slow upload from being taken
+// over, rarely enough not to be a store write per chunk.
+func (s *Server) uploadProgressEvery() time.Duration {
+	return s.cfg.HTTP.TransferIdleTimeout.D() / 4
+}
+
+// reportUploadProgress refreshes the attempt's UploadProgress every
+// uploadProgressEvery while its body has delivered bytes since the last
+// refresh, so that an attempt on another instance does not take over an
+// upload that is slow but alive (staleUploadAfter). It stops when the
+// returned func is called (which waits for it), or when the attempt is no
+// longer the current one.
+func (s *Server) reportUploadProgress(ctx context.Context, id, attempt string, tb *trackedBody) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(s.uploadProgressEvery())
+		defer tick.Stop()
+		var last int64
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			n := tb.read.Load()
+			if n == last {
+				continue // no progress: let the attempt age
+			}
+			last = n
+			_, err := updateTyped(ctx, s.store, store.KindSecret, id, func(cur *secretRec, _ store.Record) (*secretRec, *time.Time, error) {
+				if cur.FileState != fileUploading || cur.UploadAttempt != attempt {
+					return nil, nil, errSkip
+				}
+				cur.UploadProgress = time.Now().UTC()
+				return cur, nil, nil
+			})
+			switch {
+			case errors.Is(err, errSkip) || errors.Is(err, store.ErrNotFound):
+				return // finished, reverted, taken over or deleted
+			case err != nil && ctx.Err() == nil:
+				// The next tick tries again; a takeover meanwhile is fenced.
+				slog.WarnContext(ctx, "upload: could not record progress", "secret", events.Fingerprint(id), "err", scrubID(err, id))
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// finishUpload moves an uploaded secret from uploading (by attempt) to
+// ready: it gets its full lifetime back. The upload token hash stays, so a
+// retried PUT after a lost 204 is told already_uploaded rather than
+// not_found. errNotReady: the attempt is no longer the current one.
+func (s *Server) finishUpload(ctx context.Context, id, attempt string) (*secretRec, error) {
 	var out *secretRec
 	_, err := s.store.Update(ctx, store.KindSecret, id, func(rec store.Record) (*store.Record, error) {
 		cur, err := decodeRec[secretRec](rec)
 		if err != nil {
 			return nil, &corruptError{kind: store.KindSecret, id: id, err: err}
 		}
-		if cur.FileState != fileUploading {
+		if cur.FileState != fileUploading || cur.UploadAttempt != attempt {
 			return nil, errNotReady
 		}
-		cur.FileState = fileReady
+		cur.FileState, cur.UploadAttempt, cur.UploadProgress = fileReady, "", time.Time{}
 		if !cur.FullExpiry.IsZero() {
 			rec.ExpiresAt, cur.FullExpiry = cur.FullExpiry, time.Time{}
 		}
+		// Owner: records created by older versions were indexed as
+		// pending uploads; the index is no longer used.
 		rec.Owner, rec.Data = "", encodeRec(cur)
 		out = cur
 		return &rec, nil
@@ -876,7 +989,7 @@ func (s *Server) finishUpload(ctx context.Context, id string) (*secretRec, error
 // finishFailed handles a failed uploading -> ready update after the blob
 // was stored. It returns the record and true when the update did apply
 // after all (unknown outcome); otherwise it has answered the request.
-func (s *Server) finishFailed(w http.ResponseWriter, r *http.Request, id string, err error) (*secretRec, bool) {
+func (s *Server) finishFailed(w http.ResponseWriter, r *http.Request, id, attempt string, err error) (*secretRec, bool) {
 	detached := context.WithoutCancel(r.Context())
 	dropBlob := func() {
 		if derr := s.blobs.Delete(detached, id); derr != nil {
@@ -885,13 +998,18 @@ func (s *Server) finishFailed(w http.ResponseWriter, r *http.Request, id string,
 	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		// Revoked, expired or (a reply) past reply_upload_window meanwhile.
+		// Revoked, expired or past limits.upload_window meanwhile.
 		dropBlob()
 		apiError(w, http.StatusNotFound, "not_found", "secret not found — it was revoked or expired during the upload")
 		return nil, false
 	case errors.Is(err, errNotReady):
-		dropBlob()
-		apiError(w, http.StatusConflict, "conflict", "secret changed during upload")
+		// Another attempt took over meanwhile. The stored file may be
+		// that attempt's (or, ready, the secret's): never delete it.
+		if cur, _, gerr := s.loadSecret(detached, id); gerr == nil && cur.FileState == fileReady {
+			apiError(w, http.StatusConflict, "already_uploaded", "file already uploaded")
+			return nil, false
+		}
+		uploadInProgress(w)
 		return nil, false
 	}
 	// A store failure: did the update apply anyway (unknown outcome)?
@@ -901,22 +1019,25 @@ func (s *Server) finishFailed(w http.ResponseWriter, r *http.Request, id string,
 	// Otherwise hand the secret back to pending so a retry can start over;
 	// the blob is dropped only once that is certain (a ready record must
 	// never lose its file).
-	if s.revertUpload(detached, id) {
+	if s.revertUpload(detached, id, attempt) {
 		dropBlob()
 	}
 	s.storeFailure(w, r, err)
 	return nil, false
 }
 
-// revertUpload hands a secret whose upload failed back to pending,
-// retrying store failures. It reports whether the secret is now pending.
-func (s *Server) revertUpload(ctx context.Context, id string) bool {
+// revertUpload hands a secret whose upload (by attempt) failed back to
+// pending, retrying store failures. It reports whether this reverted it
+// (false when another attempt has taken over meanwhile). Should it fail
+// for good, the secret stays "uploading" until a later attempt takes over
+// (staleUploadAfter).
+func (s *Server) revertUpload(ctx context.Context, id, attempt string) bool {
 	err := s.retryDetached(ctx, func(ctx context.Context) error {
 		_, err := updateTyped(ctx, s.store, store.KindSecret, id, func(cur *secretRec, _ store.Record) (*secretRec, *time.Time, error) {
-			if cur.FileState != fileUploading {
+			if cur.FileState != fileUploading || cur.UploadAttempt != attempt {
 				return nil, nil, errSkip
 			}
-			cur.FileState = filePending
+			cur.FileState, cur.UploadAttempt, cur.UploadProgress = filePending, "", time.Time{}
 			return cur, nil, nil
 		})
 		return err
@@ -930,14 +1051,14 @@ func (s *Server) revertUpload(ctx context.Context, id string) bool {
 // trackedBody records how a request body was read: bytes and the first
 // error (io.EOF included), to tell client failures from backend ones.
 type trackedBody struct {
-	r   io.Reader
-	n   int64
-	err error
+	r    io.Reader
+	read atomic.Int64 // bytes so far (also read by reportUploadProgress)
+	err  error
 }
 
 func (b *trackedBody) Read(p []byte) (int, error) {
 	n, err := b.r.Read(p)
-	b.n += int64(n)
+	b.read.Add(int64(n))
 	if err != nil && b.err == nil {
 		b.err = err
 	}
@@ -1140,4 +1261,54 @@ func (s *Server) deleteSecret(r *http.Request, id, reason string) (*secretRec, e
 	s.releaseSecret(r.Context(), sr)
 	s.emit(r, events.Event{Type: events.SecretDeleted, SecretID: id, RequestID: sr.RequestID, Details: map[string]any{"reason": reason}})
 	return sr, nil
+}
+
+// deleteByUploadToken deletes a file secret for its creator, who holds the
+// upload token (DELETE /api/secrets/{id}, X-Upload-Token): the web app's
+// "Start over" after a failed or abandoned upload, which works without a
+// read receipt. Any file state is accepted: the creator may have missed
+// the answer of an upload that did finish. A reply's request reopens.
+func (s *Server) deleteByUploadToken(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	token := r.Header.Get("X-Upload-Token")
+	if token == "" {
+		apiError(w, http.StatusUnauthorized, "unauthorized", "missing X-Upload-Token")
+		return
+	}
+	var gone secretRec
+	_, err := updateTyped(r.Context(), s.store, store.KindSecret, id, func(cur *secretRec, _ store.Record) (*secretRec, *time.Time, error) {
+		if !cur.HasFile || !tokenMatches(token, cur.UploadHash) {
+			return nil, nil, store.ErrNotFound
+		}
+		gone = *cur
+		return nil, nil, nil // delete
+	})
+	if s.storeFailure(w, r, err) {
+		return
+	}
+	if err != nil {
+		apiError(w, http.StatusNotFound, "not_found", "secret not found or invalid upload token")
+		return
+	}
+	// An upload still running here ends now (its finish then finds the
+	// secret gone and drops its file).
+	s.uploadsMu.Lock()
+	if a := s.uploads[id]; a != nil {
+		a.stop()
+	}
+	s.uploadsMu.Unlock()
+	detached := context.WithoutCancel(r.Context())
+	if s.blobs != nil {
+		if err := s.blobs.Delete(detached, id); err != nil {
+			slog.ErrorContext(detached, "blob delete", "secret", events.Fingerprint(id), "err", scrubID(err, id))
+		}
+	}
+	s.releaseSecret(detached, &gone)
+	s.updateReceipt(detached, gone.ReceiptID, func(rr *receiptRec) { rr.Status = statusRevoked })
+	s.emit(r, events.Event{Type: events.SecretDeleted, SecretID: id, RequestID: gone.RequestID,
+		Details: map[string]any{"reason": events.ReasonRevoked}})
+	if gone.RequestID != "" {
+		s.reopenRequest(detached, gone.RequestID, id)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

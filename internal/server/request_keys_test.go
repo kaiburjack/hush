@@ -83,7 +83,7 @@ func TestRequestKeyValidationOverAPI(t *testing.T) {
 	cr := createRequest(t, e)
 	tok := []string{"X-Request-Token", cr.ManageToken}
 	for name, k := range badRequestKeys(t) {
-		body := map[string]any{"publicKey": b64u.EncodeToString(k), "expiresIn": 3600, "responseExpiresIn": 3600}
+		body := map[string]any{"publicKey": b64u.EncodeToString(k), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600}
 		r := e.do("POST", "/api/requests", body)
 		if r.status != 400 || !strings.Contains(string(r.body), "ML-KEM-768") {
 			t.Errorf("create with %s: %d %s", name, r.status, r.body)
@@ -109,7 +109,7 @@ func TestRequestKeyValidationOverAPI(t *testing.T) {
 		t.Fatalf("PUT valid key: %d %s", r.status, r.body)
 	}
 	var pub map[string]any
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub["publicKey"] != key {
 		t.Fatal("public key not returned verbatim")
 	}

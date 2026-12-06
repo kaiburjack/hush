@@ -1,5 +1,8 @@
+{{- $tls := not (empty (dig "tls" "cert" "" (.Values.config | default dict))) }}
 # `helm test`: the Service answers /healthz with "ok" and /api/config with
-# Hush's public configuration.
+# Hush's public configuration. With config.tls Hush speaks HTTPS; the
+# certificate is for the public host name, not the Service's, so curl does not
+# verify it here (nothing secret is sent or received).
 apiVersion: v1
 kind: Pod
 metadata:
@@ -26,17 +29,20 @@ spec:
   containers:
     - name: test
       image: {{ include "hush.imageRef" (dict "image" .Values.test.image "default" "latest") }}
-      imagePullPolicy: IfNotPresent
+      imagePullPolicy: {{ .Values.test.image.pullPolicy }}
       env:
         - name: BASE
-          value: http://{{ include "hush.fullname" . }}:{{ .Values.service.port }}
+          value: {{ ternary "https" "http" $tls }}://{{ include "hush.fullname" . }}:{{ .Values.service.port }}
+        - name: CURL_OPTS
+          value: {{ ternary "--insecure" "" $tls | quote }}
       command: [/bin/sh, -ec]
       args:
         - |
-          health=$(curl -fsS --retry 10 --retry-delay 3 --retry-all-errors --max-time 10 "$BASE/healthz")
+          # CURL_OPTS: empty or --insecure (unquoted on purpose).
+          health=$(curl $CURL_OPTS -fsS --retry 10 --retry-delay 3 --retry-all-errors --max-time 10 "$BASE/healthz")
           echo "/healthz: $health"
           [ "$health" = ok ]
-          curl -fsS --max-time 10 "$BASE/api/config" > /tmp/config.json
+          curl $CURL_OPTS -fsS --max-time 10 "$BASE/api/config" > /tmp/config.json
           grep -q '"limits":{' /tmp/config.json
           echo "/api/config: ok"
       securityContext:

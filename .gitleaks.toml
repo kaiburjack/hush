@@ -14,6 +14,12 @@ targetRules = ["generic-api-key"]
 paths = ['''(^|/)testdata/crypto-vectors(-go)?\.json$''']
 
 [[allowlists]]
+description = "Request reply-authorisation test vectors and the CLI-written request fixture: generated label keys and reply tokens, not credentials"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)(testdata/reply-auth-vectors|cmd/hush-cli/testdata/cli-request-texts)\.json$''']
+
+[[allowlists]]
 description = "Placeholder keys, webhook secrets and API tokens in Go tests: sequential digits, optionally tok-prefixed or -secret/-test suffixed"
 condition = "AND"
 paths = ['''_test\.go$''']

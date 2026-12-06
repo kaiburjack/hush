@@ -1,9 +1,10 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { ApiError, api } from "../api";
 import { b64uDecode } from "../crypto/encoding";
-import { openLabel, requestPublicKeyFromPrivate } from "../crypto/request";
+import { openRequestLabel, requestPublicKeyFromPrivate } from "../crypto/request";
 import { describeError } from "../i18n/errors";
 import { useI18n } from "../i18n/react";
+import { useHoldReload } from "../lib/buildWatch";
 import { ImportError, exportRequest, parseImport, saveRequest, type StoredRequest } from "../lib/requestStore";
 import { CopyButton, Notice, StableLabel } from "./ui";
 
@@ -41,6 +42,7 @@ export function RequestImport({ expectedId, onImported }: { expectedId?: string;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [done, setDone] = useState(false);
+  useHoldReload(busy || text !== "");
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -124,7 +126,7 @@ export function useRequestLabel(ciphertext: string, rec: StoredRequest | null): 
       return;
     }
     let live = true;
-    openLabel(ciphertext, b64uDecode(labelKey)).then(
+    openRequestLabel(ciphertext, b64uDecode(labelKey)).then(
       (l) => live && setLabel(l),
       () => live && setLabel(cached || null),
     );

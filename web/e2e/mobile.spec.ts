@@ -130,6 +130,30 @@ test.describe("mobile", () => {
     await checkScreen(page, "receipt confirm");
   });
 
+  test("a long requester email wraps in headings and ledes (en and de)", async ({ page, browser }) => {
+    // The requester's address is the respond page's h1 ("{email} is asking for a secret") and part
+    // of the dashboard's lede: one unbreakable token wider than a 320 px screen.
+    const requester = uniqueEmail("a-very-long-requester-name-wraps"); // local part ≤ 64 characters
+    await page.goto(`${PARITY}/auth/login?next=/request`);
+    await page.locator("#email").fill(requester);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByLabel("What do you need?").fill("long email");
+    await page.getByRole("button", { name: "Create request link" }).tap();
+    const link = (await page.getByLabel("Link to send").inputValue()).replace("127.0.0.1", "localhost");
+    await page.goto(PARITY + "/dashboard");
+    await expect(page.getByText(requester).first()).toBeVisible();
+    await checkScreen(page, "dashboard with a long email");
+
+    for (const locale of ["en-US", "de-DE"]) {
+      const r = await (await browser.newContext({ ...test.info().project.use, locale })).newPage();
+      await r.goto(link);
+      await expect(r.getByRole("heading", { level: 1 })).toContainText(requester);
+      await expect(r.getByLabel(locale === "de-DE" ? "Geheimnis" : "Secret", { exact: true })).toBeVisible();
+      await checkScreen(r, `respond (${locale}) with a long requester email`);
+      await r.context().close();
+    }
+  });
+
   test("restricted secret: long recipient email and the code form", async ({ page, browser }) => {
     await page.goto(`${PARITY}/auth/login?next=/`);
     await page.locator("#email").fill(uniqueEmail("m-sender"));

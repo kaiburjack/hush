@@ -10,6 +10,7 @@
 import { b64uDecode } from "../crypto/encoding";
 import { LINK_KEY_BYTES } from "../crypto/envelope";
 import { MLKEM_SEED_BYTES, REQUEST_KEY_VERSION, REQUEST_PUBLIC_KEY_BYTES } from "../crypto/request";
+import { parseStrictJSONText } from "../crypto/strictjson";
 import type { Catalog, MsgKey, Placeholders, TArgs } from "../i18n/core";
 import { UiError } from "../i18n/errors";
 
@@ -26,8 +27,11 @@ export interface StoredRequest {
   /** b64u requestPublicKey: 0x02 || P-256 raw || ML-KEM-768 encapsulation key (1250 bytes). */
   publicKey: string;
   manageToken: string;
-  /** b64u 32-byte label key, or null when the request has no label. */
-  labelKey: string | null;
+  /**
+   * b64u 32-byte label key: seals the label and note, and gives the reply token and the reply MAC
+   * key (§1.4). Every request has one; a record without one is refused.
+   */
+  labelKey: string;
   /** Plaintext label, cached locally (the server only has ciphertext). */
   label: string;
   /** Plaintext note, cached locally (optional). */
@@ -89,7 +93,8 @@ export function parseStoredRequest(value: unknown): StoredRequest | null {
     !isRequestPublicKey(o.publicKey) ||
     !isString(o.manageToken) ||
     o.manageToken.length < 16 ||
-    !(o.labelKey === null || (isString(o.labelKey) && decodesTo(o.labelKey, LINK_KEY_BYTES))) ||
+    !isString(o.labelKey) ||
+    !decodesTo(o.labelKey, LINK_KEY_BYTES) ||
     !isString(o.label) ||
     !isDate(o.createdAt) ||
     !isDate(o.expiresAt) ||
@@ -106,7 +111,7 @@ export function parseStoredRequest(value: unknown): StoredRequest | null {
     pqSeed: o.pqSeed,
     publicKey: o.publicKey,
     manageToken: o.manageToken,
-    labelKey: o.labelKey as string | null,
+    labelKey: o.labelKey,
     label: o.label.slice(0, 500),
     ...(isString(o.note) && o.note ? { note: o.note.slice(0, 10000) } : {}),
     createdAt: o.createdAt,
@@ -283,7 +288,8 @@ export function trimAscii(text: string): string {
 export function parseImport(text: string): StoredRequest {
   let value: unknown;
   try {
-    value = JSON.parse(trimAscii(text));
+    // Read exactly as hush-cli reads a key file (no duplicate or case-variant names, §1.2).
+    value = parseStrictJSONText(trimAscii(text));
   } catch {
     throw new ImportError("request.importInvalid");
   }

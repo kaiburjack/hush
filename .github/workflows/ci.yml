@@ -23,7 +23,13 @@ env:
   SAVE_CACHE: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
 
 # Go caches (.github/actions/setup): "race" (go job), "cross" (release
-# snapshot) and "shared" (plain builds: saved by e2e, read by the others).
+# snapshot) and "shared" (plain builds: saved by e2e, read by the others),
+# one entry per Go version and go.sum.
+# BuildKit cache (type=gha): one scope per state of the image's dependency
+# layers (npm ci, go mod download: the step "BuildKit cache scope"), exported once
+# (mode=max) by the docker job on main and only read everywhere else. The
+# Dockerfile's build layers change with every commit and would add hundreds
+# of megabytes per push otherwise.
 
 jobs:
   # Which areas a pull request touches; pushes and the merge queue run all.
@@ -42,7 +48,9 @@ jobs:
       deps: ${{ github.event_name != 'pull_request' || steps.filter.outputs.deps == 'true' }}
     steps:
       # Besides the sources, every file a test reads counts: Go tests load
-      # examples/, web/e2e/configs/ and testdata/; vitest reads testdata/.
+      # examples/, web/e2e/configs/, testdata/ and docs/openapi.yaml (the
+      # contract test); vitest reads testdata/, examples/static-ui/ and
+      # internal/server/server.go (staticUiExamples.test.ts).
       # The image embeds server and frontend; compose and the chart's kind
       # test run the image, hush-cli and scripts/.
       - if: github.event_name == 'pull_request'
@@ -64,13 +72,17 @@ jobs:
               - examples/**
               - testdata/**
               - web/e2e/configs/**
+              - docs/openapi.yaml
             websrc: &websrc
               - *all
               - web/**
               - testdata/**
+              - examples/static-ui/**
+              - internal/server/server.go
               - .nvmrc
             go:
               - *gosrc
+              - Dockerfile # its golang image is CI's Go version (pins action)
               - Makefile
               - .golangci.yml
               - .goreleaser.yaml
@@ -296,9 +308,25 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/pins
         id: pins
+      # The image's dependency layers (npm ci, go mod download) depend on these.
+      - name: BuildKit cache scope
+        id: buildkit
+        env:
+          HASH: ${{ hashFiles('Dockerfile', '.dockerignore', 'go.mod', 'go.sum', 'web/package.json', 'web/package-lock.json') }}
+        run: echo "scope=ci-hush-$HASH" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ steps.pins.outputs.buildkit }}
+      # Export the BuildKit cache only if this scope has none yet (a marker
+      # entry records the export).
+      - name: BuildKit cache exported for this scope?
+        id: buildkit-exported
+        if: env.SAVE_CACHE == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .buildkit-exported
+          key: buildkit-exported-${{ steps.buildkit.outputs.scope }}
+          lookup-only: true
       - name: Build (linux/amd64, loaded for scanning)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -308,8 +336,20 @@ jobs:
           tags: hush:ci
           load: true
           push: false
-          cache-from: type=gha,scope=ci-hush-amd64
-          cache-to: ${{ env.SAVE_CACHE == 'true' && 'type=gha,scope=ci-hush-amd64,mode=max' || '' }}
+          cache-from: type=gha,scope=${{ steps.buildkit.outputs.scope }}
+          cache-to: ${{ env.SAVE_CACHE == 'true' && steps.buildkit-exported.outputs.cache-hit != 'true' && format('type=gha,scope={0},mode=max', steps.buildkit.outputs.scope) || '' }}
+      - name: Record the BuildKit cache export
+        if: env.SAVE_CACHE == 'true' && steps.buildkit-exported.outputs.cache-hit != 'true'
+        env:
+          SCOPE: ${{ steps.buildkit.outputs.scope }}
+        run: mkdir -p .buildkit-exported && echo "$SCOPE" > .buildkit-exported/scope
+      - if: env.SAVE_CACHE == 'true' && steps.buildkit-exported.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .buildkit-exported
+          key: buildkit-exported-${{ steps.buildkit.outputs.scope }}
+      # The web and server stages run on the build platform for every target,
+      # so the amd64 scope's dependency layers serve this build as well.
       - name: Build (linux/arm64, cross-compiled, not loaded)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -318,10 +358,7 @@ jobs:
           build-args: VERSION=0.0.0-ci
           push: false
           outputs: type=cacheonly
-          cache-from: |
-            type=gha,scope=ci-hush-amd64
-            type=gha,scope=ci-hush-arm64
-          cache-to: ${{ env.SAVE_CACHE == 'true' && 'type=gha,scope=ci-hush-arm64,mode=max' || '' }}
+          cache-from: type=gha,scope=${{ steps.buildkit.outputs.scope }}
       - name: Image runs and reports its version
         run: |
           got=$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges hush:ci -version)
@@ -364,28 +401,34 @@ jobs:
           go-cache: shared
       - uses: ./.github/actions/pins
         id: pins
+      # The image's dependency layers (npm ci, go mod download) depend on these.
+      - name: BuildKit cache scope
+        id: buildkit
+        env:
+          HASH: ${{ hashFiles('Dockerfile', '.dockerignore', 'go.mod', 'go.sum', 'web/package.json', 'web/package-lock.json') }}
+        run: echo "scope=ci-hush-$HASH" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ steps.pins.outputs.buildkit }}
       # Build the compose images with the buildx cache, under the names
-      # docker-compose.yml uses; compose then starts them without building.
-      - name: Build hush:local
+      # scripts/compose-smoke.sh uses (HUSH_IMAGE, SEAWEEDFS_IMAGE); compose
+      # then starts them without building.
+      # Hush: the docker job's cache scope, read only. SeaweedFS: its own
+      # scope; its layers only change with seaweedfs.Dockerfile.
+      - name: Build hush:smoke
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          tags: hush:local
+          tags: hush:smoke
           load: true
           push: false
-          cache-from: |
-            type=gha,scope=compose-hush
-            type=gha,scope=ci-hush-amd64
-          cache-to: ${{ env.SAVE_CACHE == 'true' && 'type=gha,scope=compose-hush,mode=max' || '' }}
-      - name: Build hush-seaweedfs:local
+          cache-from: type=gha,scope=${{ steps.buildkit.outputs.scope }}
+      - name: Build hush-seaweedfs:smoke
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: examples/compose
           file: examples/compose/seaweedfs.Dockerfile
-          tags: hush-seaweedfs:local
+          tags: hush-seaweedfs:smoke
           load: true
           push: false
           cache-from: type=gha,scope=compose-seaweedfs
@@ -399,7 +442,8 @@ jobs:
   # Kubernetes minors, kube-linter, helm-unittest, helm-docs), then a kind
   # install of the image built here with scripts/chart-smoke.sh (helm test
   # and a hush-cli round trip) for SQLite and for bundled Valkey (with
-  # NetworkPolicies, which kind's kindnet enforces). kind and kubectl are
+  # NetworkPolicies, which kind's kindnet enforces since kind v0.24, and a
+  # check that they block a pod without Hush's labels). kind and kubectl are
   # the runner's.
   chart:
     name: Helm chart (lint, unit tests, kind install)
@@ -426,6 +470,12 @@ jobs:
         run: KUBECONFORM_CACHE=~/.cache/kubeconform scripts/chart-lint.sh
       - uses: ./.github/actions/pins
         id: pins
+      # The image's dependency layers (npm ci, go mod download) depend on these.
+      - name: BuildKit cache scope
+        id: buildkit
+        env:
+          HASH: ${{ hashFiles('Dockerfile', '.dockerignore', 'go.mod', 'go.sum', 'web/package.json', 'web/package-lock.json') }}
+        run: echo "scope=ci-hush-$HASH" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ steps.pins.outputs.buildkit }}
@@ -439,13 +489,17 @@ jobs:
           tags: hush:ci
           load: true
           push: false
-          cache-from: type=gha,scope=ci-hush-amd64
+          cache-from: type=gha,scope=${{ steps.buildkit.outputs.scope }}
       - name: kind cluster with the image
         run: |
           kind create cluster --name hush-ci --wait 3m
           kind load docker-image hush:ci --name hush-ci
           kubectl get nodes -o wide
+      # NETPOL_CHECK=require: in the Valkey run, a pod without Hush's labels
+      # must not reach Valkey (kindnet enforces NetworkPolicies).
       - name: Install, helm test and CLI round trip (SQLite, then Valkey)
+        env:
+          NETPOL_CHECK: require
         run: |
           for values in charts/hush/ci/sqlite-values.yaml charts/hush/ci/valkey-values.yaml; do
             scripts/chart-smoke.sh "$values" --set image.repository=hush --set image.tag=ci --set image.pullPolicy=Never

@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -18,7 +20,9 @@ import (
 var b64u = base64.RawURLEncoding
 
 // Stored representations (JSON in store.Record.Data). Short field names keep
-// records compact; ciphertexts are opaque to the server.
+// records compact; ciphertexts are opaque to the server. A secret's record
+// is its JSON metadata followed by the raw ciphertext (see
+// secretRec.encodeRecord).
 
 const (
 	fileNone      = ""
@@ -29,7 +33,8 @@ const (
 )
 
 type secretRec struct {
-	Ciphertext []byte `json:"c"`
+	// Ciphertext is stored raw after the JSON metadata, not in it.
+	Ciphertext []byte `json:"-"`
 	OneTime    bool   `json:"o"`
 	Password   bool   `json:"p"`
 	HasFile    bool   `json:"f,omitempty"`
@@ -62,16 +67,19 @@ type secretRec struct {
 	CodeFails int         `json:"cf,omitempty"`
 	CodeSends []time.Time `json:"cs,omitempty"` // send times within the rate window
 	CodeTotal int         `json:"ct,omitempty"`
-	// FullExpiry: a reply's file is still to be uploaded, so the record
-	// expires at the end of requests.reply_upload_window instead; once the
-	// upload completes it expires at FullExpiry.
+	// FullExpiry: the file is still to be uploaded, so the record expires
+	// at the end of limits.upload_window instead; once the upload completes
+	// it expires at FullExpiry.
 	FullExpiry time.Time `json:"fx,omitzero"`
+	// UploadAttempt identifies the upload attempt that moved the file to
+	// "uploading"; only that attempt may finish or revert it.
+	// UploadProgress is when it started, refreshed while its bytes keep
+	// arriving (uploadProgressEvery). Once that is older than
+	// staleUploadAfter, another attempt by the upload-token holder may take
+	// over (the instance that ran it crashed, or its revert failed).
+	UploadAttempt  string    `json:"ua,omitempty"`
+	UploadProgress time.Time `json:"us,omitzero"`
 }
-
-// pendingFileOwner indexes (store.Record.Owner) secrets whose file is not
-// uploaded yet: their declared size is reserved in limits.max_total_bytes
-// but no blob exists, so RederiveTotalBytes finds them through this index.
-const pendingFileOwner = "~pending-file"
 
 const (
 	statusPending = "pending"
@@ -103,7 +111,7 @@ type receiptRec struct {
 const (
 	reqOpen = "open"
 	// reqFulfilling: answered with a file that is still being uploaded;
-	// fulfilled once it arrives, reopened after reply_upload_window.
+	// fulfilled once it arrives, reopened after limits.upload_window.
 	reqFulfilling = "fulfilling"
 	reqFulfilled  = "fulfilled"
 	reqCancelled  = "cancelled"
@@ -128,14 +136,74 @@ type requestRec struct {
 	// KeyVersion counts key replacements (stored 0 = version 1). A reply
 	// must name the version it was encrypted to (Yopass key_version).
 	KeyVersion int `json:"kv,omitempty"`
+	// ReplyStored: the file of the fulfilling reply was stored, so the
+	// reply became (or was about to become) ready. Set before the reply
+	// turns ready; a fulfilling request whose reply is gone reopens only
+	// without it (settleFulfilling).
+	ReplyStored bool `json:"rf,omitempty"`
+	// ReplyVerifier is SHA-256 of the reply token, which the responder
+	// derives from the link's label key and sends as X-Reply-Token to read
+	// the request and to reply (DESIGN §1.4 "Reply authorisation"). Kept for
+	// the request's lifetime (a fulfilled request still answers 409).
+	ReplyVerifier []byte `json:"rv"`
 }
 
 func (rq *requestRec) keyVersion() int { return max(rq.KeyVersion, 1) }
 
-// ---- JSON (de)serialisation helpers ----
+// ---- (de)serialisation helpers ----
+
+// A record type with a storage encoding of its own (otherwise JSON).
+type (
+	recordEncoder interface{ encodeRecord() []byte }
+	recordDecoder interface{ decodeRecord(data []byte) error }
+)
+
+var errBadRecord = errors.New("malformed record")
+
+// maxSecretMeta bounds a secret record's metadata length (it is a few
+// hundred bytes).
+const maxSecretMeta = 1 << 20
+
+// encodeRecord stores a secret as uvarint(len(meta)) || meta || ciphertext,
+// meta being the JSON of every other field: the ciphertext, nearly all of a
+// large record, is neither base64-encoded nor JSON-escaped and parsed on its
+// way to and from the store.
+func (r secretRec) encodeRecord() []byte {
+	meta, err := json.Marshal(r)
+	if err != nil {
+		panic(err) // a plain struct
+	}
+	out := make([]byte, 0, binary.MaxVarintLen64+len(meta)+len(r.Ciphertext))
+	out = binary.AppendUvarint(out, uint64(len(meta)))
+	out = append(out, meta...)
+	return append(out, r.Ciphertext...)
+}
+
+// decodeRecord reverses encodeRecord. Ciphertext aliases data.
+func (r *secretRec) decodeRecord(data []byte) error {
+	n, k := binary.Uvarint(data)
+	if k <= 0 || n > maxSecretMeta {
+		return errBadRecord
+	}
+	end := k + int(n)
+	if end > len(data) {
+		return errBadRecord
+	}
+	if err := json.Unmarshal(data[k:end], r); err != nil {
+		return err
+	}
+	r.Ciphertext = data[end:]
+	return nil
+}
 
 func decodeRec[T any](r store.Record) (*T, error) {
 	var v T
+	if d, ok := any(&v).(recordDecoder); ok {
+		if err := d.decodeRecord(r.Data); err != nil {
+			return nil, err
+		}
+		return &v, nil
+	}
 	if err := json.Unmarshal(r.Data, &v); err != nil {
 		return nil, err
 	}
@@ -143,6 +211,9 @@ func decodeRec[T any](r store.Record) (*T, error) {
 }
 
 func encodeRec(v any) []byte {
+	if e, ok := v.(recordEncoder); ok {
+		return e.encodeRecord()
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		panic(err) // only plain structs are encoded
@@ -201,6 +272,22 @@ func tokenMatches(token string, hash []byte) bool {
 	return token != "" && len(hash) == sha256.Size && subtle.ConstantTimeCompare(hashToken(token), hash) == 1
 }
 
+// replyTokenMatches checks an X-Reply-Token header (b64u of 32 bytes)
+// against a request's stored verifier, SHA-256(token), in constant time. A
+// missing or malformed token, or a record without a verifier, never matches.
+func replyTokenMatches(header string, verifier []byte) bool {
+	tok, err := hushcrypto.DecodeB64Strict(header)
+	if err != nil || len(tok) != replyTokenSize || len(verifier) != sha256.Size {
+		return false
+	}
+	h := sha256.Sum256(tok)
+	return subtle.ConstantTimeCompare(h[:], verifier) == 1
+}
+
+// replyTokenSize is the reply token's size (hushcrypto.ReplyTokenSize; the
+// server never derives one, it only compares).
+const replyTokenSize = 32
+
 // receiptID derives the receipt record ID from the bearer token.
 func receiptID(token string) string { return hex.EncodeToString(hashToken(token)) }
 
@@ -248,6 +335,7 @@ func validResponseKeyMaterial(raw []byte) bool {
 }
 
 const (
+	errReplyVerifier       = "replyVerifier must be the SHA-256 of the request's reply token (DESIGN §1.4, 32 bytes)"
 	errRequestPublicKey    = "publicKey must be a hybrid P-256 + ML-KEM-768 request key (DESIGN §1.4, 1250 bytes, version 2)"
 	errResponseKeyMaterial = "ephemeralPublicKey must be hybrid reply key material (DESIGN §1.4, 1154 bytes, version 2)"
 )

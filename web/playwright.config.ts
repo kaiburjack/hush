@@ -1,4 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -25,9 +26,19 @@ process.env.E2E_RUN_DIR ??= mkdtempSync(join(tmpdir(), "hush-e2e-"));
 process.env.E2E_WEBHOOK_SECRET ??= "e2e-webhook-secret-0123456789";
 process.env.E2E_BRANDING_DIR ??= resolve(import.meta.dirname, "e2e/branding");
 
-const server = (name: string, port: number) => ({
+// A self-signed certificate for the "split-xsite" instance: a UI on another site needs
+// SameSite=None; Secure cookies, so its API must be https (README "Hosting the UI separately").
+const tlsKey = join(process.env.E2E_RUN_DIR!, "tls-key.pem");
+const tlsCert = join(process.env.E2E_RUN_DIR!, "tls-cert.pem");
+if (!existsSync(tlsCert)) {
+  execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", tlsKey, "-out", tlsCert], { stdio: "ignore" });
+}
+
+const server = (name: string, port: number, scheme = "http") => ({
   command: `"${bin}" -config e2e/configs/${name}.yaml`,
-  url: `http://127.0.0.1:${port}/healthz`,
+  url: `${scheme}://127.0.0.1:${port}/healthz`,
+  ignoreHTTPSErrors: scheme === "https",
   reuseExistingServer: false,
   stdout: "ignore" as const,
   stderr: "pipe" as const,
@@ -35,7 +46,7 @@ const server = (name: string, port: number) => ({
 });
 
 /** Main flows that also run on phones and tablets (DESIGN: mobile is a core path). */
-const MOBILE_SPECS = /(mobile|layout-shift|network|prefetch|i18n|recovery)\.spec\.ts$/;
+const MOBILE_SPECS = /(mobile|layout-shift|layout-shift-slow|network|prefetch|i18n|recovery|split-ui-mobile|reveal-hide|version-skew)\.spec\.ts$/;
 const touch = { isMobile: true, hasTouch: true, deviceScaleFactor: 2, userAgent: devices["Pixel 7"].userAgent };
 
 export default defineConfig({
@@ -61,7 +72,7 @@ export default defineConfig({
   },
   projects: [
     // "teardown" (not "dependencies") so that --repeat-each still repeats the functional suite.
-    { name: "functional", testIgnore: [/perf\.spec\.ts$/, /mobile\.spec\.ts$/], teardown: "perf" },
+    { name: "functional", testIgnore: [/perf\.spec\.ts$/, /(^|[/-])mobile\.spec\.ts$/], teardown: "perf" },
     {
       name: "phone-320",
       testMatch: MOBILE_SPECS,
@@ -101,5 +112,17 @@ export default defineConfig({
     },
     server("parity", 18406),
     server("strict", 18407),
+    // A separately hosted UI (static-ui.mjs serving dist/) and its APIs: "split" on the same
+    // site (SameSite=Lax), "split-xsite" on another site over https (SameSite=None; Secure).
+    server("split", 18411),
+    server("split-xsite", 18414, "https"),
+    {
+      command:
+        "node e2e/static-ui.mjs 18412=http://localhost:18411 18413=http://localhost:18411 " +
+        "18415=https://localhost:18414 18416=http://api.example.com 18417=-",
+      url: "http://127.0.0.1:18417/",
+      reuseExistingServer: false,
+      timeout: 10_000,
+    },
   ],
 });

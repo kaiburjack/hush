@@ -28,6 +28,12 @@ trusted_proxies: ["10.0.0.0/8"]
 #   header_timeout: 5s                      # (0, http.read_header_timeout]
 read_only: false                            # true = only open existing secrets (split read/write deployments)
 # links_url: https://share.example.com      # base of share links if it differs from public_url (split deployments)
+# UI hosted separately (static host/CDN; README "Hosting the UI separately"). Then
+# public_url is the API. Sign-in/out return here, share links and mails point
+# here, and the embedded UI's pages redirect here. Keep it on the same site as
+# public_url (ui.example.com + api.example.com): a cross-site UI needs
+# SameSite=None cookies, which Safari and Firefox block. Env: HUSH_FRONTEND_URL
+# frontend_url: https://ui.example.com
 
 log_level: info                             # debug | info | warn | error (operational log on stderr)
 log_format: text                            # text (key=value) | json (one object per line); UTC timestamps
@@ -36,6 +42,7 @@ startup_timeout: 60s                        # keep retrying Redis / S3 at startu
 
 # Secrets can be read from files (Docker/Compose/Kubernetes secrets) instead
 # of the config: every secret key has a *_file twin (database.password_file,
+# database.sentinel_password_file,
 # files.s3.secret_key_file, auth.client_secret_file, auth.session_key_file,
 # auth.api_tokens_file (one "name:secret" per line), smtp.password_file,
 # webhooks[].secret_file). Set one or the other, not both.
@@ -71,9 +78,20 @@ http:
   shutdown_delay: 5s
   shutdown_drain: 15s
   # html_cdn_max_age: 5m                    # let a CDN serve the HTML shell without revalidating
+  #                                         # (ID-free pages only; set assets_url too)
+  # html_cache_control: "public, max-age=60, stale-while-revalidate=300"   # the shell's Cache-Control
+  #                                         # on ID-free pages (default no-cache); pages that may carry
+  #                                         # an ID are always "private, no-cache". Env: HUSH_HTTP_HTML_CACHE_CONTROL
+  # assets_url: https://static.example.com/hush   # asset origin keeping every release's /assets/
+  #                                         # (export with `hush -export-assets`, sync, then roll out;
+  #                                         # README "Zero-downtime updates"). Env: HUSH_HTTP_ASSETS_URL
   hsts_include_subdomains: true
   hsts_preload: false
   # csp_report_uri: https://csp.example.com/report   # only on pages/paths without a secret or request ID
+  # cors:
+  #   allowed_origins: [https://admin.example.com]   # more origins that may call the API with
+  #                                           # credentials, besides frontend_url's (exact origins,
+  #                                           # https; "*" is refused). Env: HUSH_HTTP_CORS_ALLOWED_ORIGINS
 
 # Built-in HTTPS (both or neither). Usually TLS ends at the proxy instead.
 # tls:
@@ -87,6 +105,12 @@ database:
   # password_file: /run/secrets/redis_password   # or password: ...
   prefix: "hush:"
   conn_max_idle_time: 4m                    # below the server's idle timeout
+  # Redis Sentinel: url names the Sentinels and the master set (Yopass syntax);
+  # username/password(_file) above are the primary's, sentinel_* the Sentinels'
+  # (or user:pass@ in the URL). replica_only/route_* options are refused.
+  # url: redis://sentinel-1:26379/0?master_name=mymaster&addr=sentinel-2:26379&addr=sentinel-3:26379
+  # sentinel_username: sentinel-hush
+  # sentinel_password_file: /run/secrets/sentinel_password
   # A full Redis (maxmemory with noeviction) answers 507 storage_full.
   # driver: sqlite
   # path: /var/lib/hush/hush.db
@@ -105,6 +129,12 @@ files:
   # driver: disk
   # dir: /var/lib/hush/files
   min_free_bytes: 1073741824                # disk driver: refuse uploads (507) below 1 GiB free
+  # The file sweep removes leftovers (files whose delete failed, abandoned
+  # uploads; S3: one HEAD per object). Files are still deleted with their
+  # secret when it is opened, revoked or expires. Off: let an S3 lifecycle
+  # rule expire objects after limits.max_expiry + 1h, in whole days (31 here).
+  sweep: true                               # HUSH_FILES_SWEEP; off with disk logs a warning
+  sweep_interval: 1h                        # 1m-24h; HUSH_FILES_SWEEP_INTERVAL
 
 limits:
   max_secret_bytes: 1048576                 # encrypted text/metadata envelope (signed in, API tokens,
@@ -119,10 +149,14 @@ limits:
   max_total_bytes: 107374182400             # all stored text + file bytes (100 GiB); over it: 507
   bytes_per_ip_per_hour: 1073741824         # text + declared file bytes per client per hour, and the
                                             # same per signed-in owner / API token (429)
+  bytes_per_ipv6_48_per_hour: 4294967296    # the same for all clients of one IPv6 /48 together (429)
   max_live_secrets_per_owner: 1000          # unexpired secrets per owner / token (429)
   max_live_requests_per_owner: 100          # open requests per owner / token (429)
   max_concurrent_transfers_per_ip: 8        # simultaneous uploads + downloads per client
   min_transfer_bytes_per_sec: 1024          # cut transfers averaging less after 30s
+  upload_window: 1h                         # a file must finish uploading within this (0 < x <= max_expiry),
+                                            # else the secret is deleted, its bytes released (and a
+                                            # reply's request reopens)
 
 auth:
   enabled: true
@@ -199,6 +233,7 @@ theme:
   mode: system                              # system | light | dark
   assets_dir: /etc/hush/branding            # served at /branding/
   custom_css: custom.css                    # file inside assets_dir
+  assets_max_age: 0s                        # cache lifetime of unversioned /branding/ URLs (0 = revalidate)
   footer: "Questions? #security on Slack"
 
 audit:
@@ -216,14 +251,13 @@ requests:
   enabled: true
   max_note_length: 1000                     # encrypted note shown to responders; 0 = no notes
   max_label_length: 100                     # characters (1-1000)
-  reply_upload_window: 1h                   # a file reply must finish uploading within this, else the
-                                            # reply is deleted and the request reopens
 
 webhooks:
   - name: siem                              # label in logs (the URL is never logged); default webhook-<index>
     url: https://hooks.example.com/hush     # no user:password@ (refused)
     secret: ${WEBHOOK_SECRET}               # >= 16 chars (or secret_file: /run/secrets/...)
     events: [secret.viewed, secret.deleted, request.fulfilled]   # omit = all webhook events
+    insecure: false                         # TEST ONLY: allow a plain http:// URL to a non-loopback host
 
 metrics:
   enabled: true

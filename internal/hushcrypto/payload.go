@@ -12,6 +12,9 @@ import (
 // TextPayload is {"v":1,"type":"text","text":...}.
 type TextPayload struct {
 	Text string
+	// ReplyMAC is a request reply's "replyMac" (b64u; §1.4 "Reply
+	// authorisation"), written last; omitted when empty.
+	ReplyMAC string
 }
 
 // FilePayload is the envelope payload of a file secret (§1.2).
@@ -22,16 +25,18 @@ type FilePayload struct {
 	ChunkSize int
 	Nonce     string // b64u, 8 bytes
 	Note      string // "text"; omitted when empty
+	ReplyMAC  string // "replyMac" of a request reply, written last; omitted when empty
 }
 
 // Marshal encodes a text payload exactly like the browser's JSON.stringify.
 func (p TextPayload) Marshal() ([]byte, error) {
-	if !utf8.ValidString(p.Text) {
+	if !utf8.ValidString(p.Text) || !utf8.ValidString(p.ReplyMAC) {
 		return nil, fmt.Errorf("text is not valid UTF-8")
 	}
 	var b strings.Builder
 	b.WriteString(`{"v":1,"type":"text","text":`)
 	jsString(&b, p.Text)
+	writeReplyMAC(&b, p.ReplyMAC)
 	b.WriteByte('}')
 	return []byte(b.String()), nil
 }
@@ -39,7 +44,7 @@ func (p TextPayload) Marshal() ([]byte, error) {
 // Marshal encodes a file payload exactly like the browser's JSON.stringify,
 // with keys in the browser's order.
 func (p FilePayload) Marshal() ([]byte, error) {
-	for _, s := range []string{p.Name, p.Mime, p.Nonce, p.Note} {
+	for _, s := range []string{p.Name, p.Mime, p.Nonce, p.Note, p.ReplyMAC} {
 		if !utf8.ValidString(s) {
 			return nil, fmt.Errorf("file metadata is not valid UTF-8")
 		}
@@ -62,8 +67,16 @@ func (p FilePayload) Marshal() ([]byte, error) {
 		b.WriteString(`,"text":`)
 		jsString(&b, p.Note)
 	}
+	writeReplyMAC(&b, p.ReplyMAC)
 	b.WriteByte('}')
 	return []byte(b.String()), nil
+}
+
+func writeReplyMAC(b *strings.Builder, mac string) {
+	if mac != "" {
+		b.WriteString(`,"replyMac":`)
+		jsString(b, mac)
+	}
 }
 
 // jsString writes s as JSON.stringify does: only '"', '\\' and control
@@ -98,11 +111,13 @@ func jsString(b *strings.Builder, s string) {
 }
 
 // ParsePayload validates decrypted payload JSON like the browser does and
-// returns *TextPayload or *FilePayload.
+// returns *TextPayload or *FilePayload. The JSON must pass StrictObject
+// (valid UTF-8, unique names at every level, also across case), exactly as
+// in the web app (parseStrictJSON); members are read by exact name.
 func ParsePayload(plain []byte) (any, error) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(plain, &raw); err != nil || raw == nil {
-		return nil, fmt.Errorf("%w: payload is not a JSON object", ErrMalformed)
+	raw, err := StrictObject(plain)
+	if err != nil {
+		return nil, fmt.Errorf("%w: payload: %w", ErrMalformed, err)
 	}
 	var v float64
 	if m, ok := raw["v"]; !ok || json.Unmarshal(m, &v) != nil || v != 1 {
@@ -130,11 +145,14 @@ func ParsePayload(plain []byte) (any, error) {
 		}
 		return n, true
 	}
+	// A reply's MAC is read only when it is a string; anything else is
+	// ignored here (as in the browser) and fails the reply's verification.
+	mac, _ := str("replyMac")
 	typ, _ := str("type")
 	switch typ {
 	case "text":
 		if t, ok := str("text"); ok {
-			return &TextPayload{Text: t}, nil
+			return &TextPayload{Text: t, ReplyMAC: mac}, nil
 		}
 	case "file":
 		name, ok1 := str("name")
@@ -147,7 +165,7 @@ func ParsePayload(plain []byte) (any, error) {
 			break
 		}
 		if ok1 && ok2 && ok3 && ok4 && ok5 && isSafeInt(size) && size >= 0 && isSafeInt(chunk) && chunk > 0 && chunk <= MaxChunkSize {
-			return &FilePayload{Name: name, Mime: mime, Nonce: nonce, Size: int64(size), ChunkSize: int(chunk), Note: note}, nil
+			return &FilePayload{Name: name, Mime: mime, Nonce: nonce, Size: int64(size), ChunkSize: int(chunk), Note: note, ReplyMAC: mac}, nil
 		}
 	}
 	return nil, fmt.Errorf("%w: payload has an unexpected shape", ErrMalformed)

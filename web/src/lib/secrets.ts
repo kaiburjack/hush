@@ -2,8 +2,10 @@
 import { ApiError, RETRY_AFTER_CAP_S, api, downloadEncrypted, uploadFile, type TransferOptions } from "../api";
 import { UiError } from "../i18n/errors";
 import { safeDownloadPath, safeFileName, safeMime, unexpectedResponse } from "./validate";
+import { apiOrigin, apiUrl } from "./apiBase";
 import { b64uDecode, b64uEncode, type Bytes } from "../crypto/encoding";
-import { openEnvelope, sealEnvelope, type FilePayload, type Payload, type SecretKeys } from "../crypto/envelope";
+import { openEnvelope, sealEnvelope, type FilePayload, type Payload, type SecretKeys, type TextPayload } from "../crypto/envelope";
+import { createResponseKey, deriveReplyMac } from "../crypto/request";
 import {
   DEFAULT_CHUNK_SIZE,
   decryptFileStream,
@@ -32,16 +34,22 @@ export function encryptedFileSize(file: File): number {
   return encryptedSize(file.size, DEFAULT_CHUNK_SIZE);
 }
 
-/** Encrypts text or a file with the given link key (and optional password). */
+/**
+ * Encrypts text or a file with the given link key (and optional password). `replyMac`: a request
+ * reply's MAC (§1.4), written as the payload's last key, as hush-cli writes it.
+ */
 export async function sealSecret(
   content: SecretContent,
   linkKey: Bytes,
   password: string | undefined,
   onProgress?: PhaseProgress,
+  replyMac?: string,
 ): Promise<SealedSecret> {
   const pw = password ? password : undefined;
+  const mac = replyMac ? { replyMac } : {};
   if (content.kind === "text") {
-    const { envelope } = await sealEnvelope({ v: 1, type: "text", text: content.text }, linkKey, pw);
+    const payload: TextPayload = { v: 1, type: "text", text: content.text, ...mac };
+    const { envelope } = await sealEnvelope(payload, linkKey, pw);
     return { ciphertext: b64uEncode(envelope), envelopeBytes: envelope.length, passwordProtected: !!pw, file: null, fileSize: 0 };
   }
   const meta: FilePayload = {
@@ -53,6 +61,7 @@ export async function sealSecret(
     chunkSize: DEFAULT_CHUNK_SIZE,
     nonce: generateFileNonce(),
     ...(content.note ? { text: content.note } : {}),
+    ...mac,
   };
   onProgress?.("encrypting", 0, content.file.size);
   const { envelope, keys } = await sealEnvelope(meta, linkKey, pw);
@@ -66,6 +75,24 @@ export async function sealSecret(
     file: blob,
     fileSize: blob.size,
   };
+}
+
+/**
+ * Encrypts a reply to a secret request (§1.4): to the requester's public key, with the MAC under
+ * the link's label key that proves the reply was made by someone holding the link.
+ */
+export async function sealReply(
+  content: SecretContent,
+  requestId: string,
+  requestPublicKey: Bytes,
+  labelKey: Bytes,
+  onProgress?: PhaseProgress,
+): Promise<{ sealed: SealedSecret; responseKeyMaterial: Bytes }> {
+  // HKDF info binds the reply to the request named by the link (the route id).
+  const { linkKey, responseKeyMaterial } = await createResponseKey(requestId, requestPublicKey);
+  const replyMac = await deriveReplyMac(labelKey, requestId, responseKeyMaterial);
+  const sealed = await sealSecret(content, linkKey, undefined, onProgress, replyMac);
+  return { sealed, responseKeyMaterial };
 }
 
 /** How often an upload waits out upload_in_progress by itself before leaving it to the user. */
@@ -194,7 +221,7 @@ export function limitStream(src: ReadableStream<Uint8Array>, expected: number): 
 
 /**
  * Downloads and decrypts a file secret. Nothing the server or the metadata says is taken on
- * trust (W5, like the CLI): the download must be a same-origin /api/secrets/ path; the encrypted
+ * trust (W5, like the CLI): the download must be an /api/secrets/ path on the API's origin; the encrypted
  * size must match both the server's fileSize and the size the authenticated metadata implies;
  * exactly that many bytes must arrive; the plaintext must have the declared size; and the blob
  * gets a MIME type that can never be active content.
@@ -207,12 +234,14 @@ export async function downloadAndDecryptFile(
   opts: TransferOptions = {},
 ): Promise<Blob> {
   if (!fetched.downloadUrl) throw new UiError("err.noDownloadUrl");
-  const path = safeDownloadPath(fetched.downloadUrl);
+  // Resolved against the API's origin, and only that origin is accepted (a separately hosted UI
+  // never fetches the file from anywhere else, not even its own origin).
+  const path = safeDownloadPath(fetched.downloadUrl, apiOrigin());
   if (!path) throw new UiError("validation.badDownloadUrl");
   if (!Number.isSafeInteger(payload.size) || payload.size < 0) throw new UiError("validation.sizeMismatch");
   const expected = encryptedSize(payload.size, payload.chunkSize);
   if (fetched.fileSize !== expected) throw new UiError("validation.sizeMismatch");
-  const stream = limitStream(await downloadEncrypted(path, fetched.downloadToken, opts), expected);
+  const stream = limitStream(await downloadEncrypted(apiUrl(path), fetched.downloadToken, opts), expected);
   let blob: Blob;
   try {
     blob = await decryptFileStream(stream, {

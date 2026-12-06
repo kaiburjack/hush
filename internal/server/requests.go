@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -128,6 +129,8 @@ type createRequestReq struct {
 	ExpiresIn         int64  `json:"expiresIn"`
 	ResponseExpiresIn int64  `json:"responseExpiresIn"`
 	Notify            bool   `json:"notify"`
+	// ReplyVerifier is b64u(SHA-256(replyToken)), 32 bytes (DESIGN §1.4).
+	ReplyVerifier string `json:"replyVerifier"`
 }
 
 // noteEnvelopeCap is the largest note envelope for max_note_length n:
@@ -140,7 +143,7 @@ func noteEnvelopeCap(n int) int { return 4*n + 512 }
 func (s *Server) requestBodyLimit() int64 {
 	b64 := func(n int) int64 { return int64((n*4 + 2) / 3) }
 	return b64(noteEnvelopeCap(s.cfg.Requests.MaxNoteLength)) + b64(noteEnvelopeCap(s.cfg.Requests.MaxLabelLength)) +
-		b64(hushcrypto.RequestPublicKeySize) + 2048
+		b64(hushcrypto.RequestPublicKeySize) + b64(sha256.Size) + 2048
 }
 
 func (s *Server) requestsEnabled(w http.ResponseWriter) bool {
@@ -166,6 +169,13 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) {
 	pk, err := hushcrypto.DecodeB64Strict(req.PublicKey)
 	if err != nil || !validRequestPublicKey(pk) {
 		apiError(w, http.StatusBadRequest, "bad_request", errRequestPublicKey)
+		return
+	}
+	// Only the verifier: the token itself is derived from the label key in
+	// the link's fragment, which the server never sees.
+	verifier, err := hushcrypto.DecodeB64Strict(req.ReplyVerifier)
+	if err != nil || len(verifier) != sha256.Size {
+		apiError(w, http.StatusBadRequest, "bad_request", errReplyVerifier)
 		return
 	}
 	// The label is end-to-end encrypted by the requester (DESIGN §1.4); it is
@@ -224,7 +234,7 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) {
 	rq := requestRec{Label: label, Note: note, PublicKey: pk, CreatedBy: s.sealCreator(string(store.KindRequest), id, createdBy),
 		OwnerID: user.ID, CreatedAt: now,
 		ExpiresAt: now.Add(time.Duration(req.ExpiresIn) * time.Second), ResponseTTL: req.ResponseExpiresIn,
-		TokenHash: hashToken(tok), Status: reqOpen}
+		TokenHash: hashToken(tok), Status: reqOpen, ReplyVerifier: verifier}
 	if req.Notify {
 		if rq.Notify, err = s.sealPII(string(store.KindRequest), id, notifyPII{Email: user.Email}); err != nil {
 			slog.Error("seal request notification", "err", err)
@@ -263,17 +273,35 @@ func (rq *requestRec) effectiveStatus() string {
 	return rq.Status
 }
 
+// errRequestNotFound is the one answer for an unknown request and for a
+// missing or wrong reply token: the ID alone reveals nothing.
+const errRequestNotFound = "request not found or expired"
+
+// loadForResponder loads a request for its responder: X-Reply-Token must
+// match the stored verifier (DESIGN §1.4 "Reply authorisation"). A missing
+// or wrong token gets exactly the answer of a request that doesn't exist
+// (404 not_found, same message), so someone who knows only the ID (from a
+// log, a Referer) learns nothing and can neither read the request's public
+// key and sealed texts nor reply.
+func (s *Server) loadForResponder(w http.ResponseWriter, r *http.Request, id string) (*requestRec, bool) {
+	rq, err := s.loadRequest(r.Context(), id)
+	if s.storeFailure(w, r, err) {
+		return nil, false
+	}
+	if err != nil || !replyTokenMatches(r.Header.Get("X-Reply-Token"), rq.ReplyVerifier) {
+		apiError(w, http.StatusNotFound, "not_found", errRequestNotFound)
+		return nil, false
+	}
+	return rq, true
+}
+
 func (s *Server) getRequest(w http.ResponseWriter, r *http.Request) {
 	if !s.requestsEnabled(w) {
 		return
 	}
 	id := r.PathValue("id")
-	rq, err := s.loadRequest(r.Context(), id)
-	if s.storeFailure(w, r, err) {
-		return
-	}
-	if err != nil {
-		apiError(w, http.StatusNotFound, "not_found", "request not found or expired")
+	rq, ok := s.loadForResponder(w, r, id)
+	if !ok {
 		return
 	}
 	rq = s.settleFulfilling(r, id, rq)
@@ -294,6 +322,8 @@ type respondReq struct {
 var (
 	errConflict   = errors.New("conflict")
 	errKeyChanged = errors.New("request key changed")
+	// errNotAttached: an attach with an unknown outcome was found not applied.
+	errNotAttached = errors.New("reply not attached")
 )
 
 func keyChanged(w http.ResponseWriter) {
@@ -305,8 +335,13 @@ func (s *Server) respondRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	// The responder sends the bytes, so the responder's limit applies:
+	// limits.max_secret_bytes_anonymous unless signed in (or an API token).
+	// Otherwise a signed-out caller could lift their own limit by
+	// answering a request they made themselves.
+	maxBytes := s.maxSecretBytes(s.auth.Caller(r))
 	var req respondReq
-	if !decodeJSON(w, r, bodyLimit(s.cfg.Limits.MaxSecretBytes), &req) {
+	if !decodeJSON(w, r, bodyLimit(maxBytes), &req) {
 		return
 	}
 	if req.KeyVersion == nil || *req.KeyVersion < 1 {
@@ -318,12 +353,8 @@ func (s *Server) respondRequest(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "bad_request", errResponseKeyMaterial)
 		return
 	}
-	rq, err := s.loadRequest(r.Context(), id)
-	if s.storeFailure(w, r, err) {
-		return
-	}
-	if err != nil {
-		apiError(w, http.StatusNotFound, "not_found", "request not found or expired")
+	rq, ok := s.loadForResponder(w, r, id)
+	if !ok {
 		return
 	}
 	if st := rq.effectiveStatus(); st != reqOpen {
@@ -340,11 +371,9 @@ func (s *Server) respondRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	// Store the response secret first, then atomically attach it; if another
 	// response wins the race, delete ours.
-	// A reply gets the full max_secret_bytes even from a signed-out
-	// responder: the requester invited them.
 	resp, status, code, msg := s.newSecret(r, newSecretParams{
 		ciphertext: req.Ciphertext, ttl: time.Duration(rq.ResponseTTL) * time.Second, oneTime: true,
-		hasFile: req.HasFile, fileSize: req.FileSize, createdBy: "", requestID: id, maxBytes: s.cfg.Limits.MaxSecretBytes,
+		hasFile: req.HasFile, fileSize: req.FileSize, createdBy: "", requestID: id, maxBytes: maxBytes,
 	})
 	if status != 0 {
 		apiError(w, status, code, msg)
@@ -376,11 +405,23 @@ func (s *Server) respondRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return cur, &exp, nil
 	})
+	if errors.Is(err, store.ErrOutcomeUnknown) {
+		// The attach may have been applied: then the reply must stay.
+		err = s.attachOutcome(r.Context(), id, resp.ID)
+		if errors.Is(err, store.ErrOutcomeUnknown) {
+			// Still unknown: keep the reply (it expires on its own, and its
+			// bytes are released then) rather than risk a fulfilled request
+			// whose reply is gone.
+			slog.ErrorContext(r.Context(), "respond: attach outcome unknown; the reply is kept", "request", events.Fingerprint(id))
+			s.storeFailure(w, r, err)
+			return
+		}
+	}
 	if err != nil {
 		if _, derr := s.store.Delete(context.WithoutCancel(r.Context()), store.KindSecret, resp.ID); derr != nil && !errors.Is(derr, store.ErrNotFound) {
 			slog.ErrorContext(r.Context(), "respond: delete the orphaned response secret", "err", scrubID(derr, resp.ID)) // it still expires on its own
 		} else {
-			s.releaseBytes(r.Context(), resp.charged)
+			s.refund(r.Context(), resp.res)
 		}
 		if errors.Is(err, errKeyChanged) {
 			keyChanged(w)
@@ -388,6 +429,11 @@ func (s *Server) respondRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, errConflict) || errors.Is(err, store.ErrNotFound) {
 			apiError(w, http.StatusConflict, "conflict", "this request is no longer accepting responses")
+			return
+		}
+		if errors.Is(err, errNotAttached) {
+			w.Header().Set("Retry-After", "5")
+			apiError(w, http.StatusServiceUnavailable, "unavailable", "storage is temporarily unavailable; the reply was not stored, try again shortly")
 			return
 		}
 		s.storeFailure(w, r, err)
@@ -399,18 +445,92 @@ func (s *Server) respondRequest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"secretId": resp.ID, "uploadToken": resp.UploadToken})
 }
 
-// settleFulfilling heals a request left "fulfilling" although its reply's
+// attachOutcome finds out whether an attach of secretID to request id whose
+// outcome was unknown was applied: nil if it was, errConflict if the request
+// no longer takes a reply, errNotAttached if it is still open without this
+// one, and store.ErrOutcomeUnknown if that cannot be told: the fence failed,
+// or the request is gone (deleted, which fails the attach's WATCH too, or
+// past its expiry, which does not: on Redis the expired record stays until
+// it is swept, and a delayed attach would revive it).
+//
+// A plain read is not enough: the attach's EXEC may only be delayed (a slow
+// network, a stalled Redis) and land after the read found the request open,
+// fulfilling it with a reply that was deleted meanwhile. So this is a
+// fencing write: unless the reply is attached already, it rewrites the
+// request unchanged, which fails the delayed attach's WATCH (any write to
+// the key does), and decides inside that update. Should the delayed attach
+// land first, the update sees it. The other stores never report an unknown
+// outcome, and the rewrite is harmless there.
+func (s *Server) attachOutcome(ctx context.Context, id, secretID string) error {
+	var attached, open bool
+	err := s.retryDetached(ctx, func(ctx context.Context) error {
+		_, err := updateTyped(ctx, s.store, store.KindRequest, id, func(cur *requestRec, _ store.Record) (*requestRec, *time.Time, error) {
+			attached, open = cur.ResponseSecretID == secretID, cur.effectiveStatus() == reqOpen
+			if attached {
+				return nil, nil, errSkip // nothing to fence: the attach was applied
+			}
+			return cur, nil, nil // rewritten unchanged: the fence
+		})
+		return err
+	})
+	switch {
+	case err != nil && !errors.Is(err, errSkip):
+		// The fence may not have been written (or its own outcome is
+		// unknown), or there was nothing to fence: a delayed attach could
+		// still land.
+		return store.ErrOutcomeUnknown
+	case attached:
+		return nil
+	case !open:
+		return errConflict
+	}
+	return errNotAttached
+}
+
+// markReplyStored records on request id that the file of its reply
+// secretID was stored (before the reply becomes ready). It reports false
+// when that could not be recorded.
+func (s *Server) markReplyStored(ctx context.Context, id, secretID string) bool {
+	err := s.retryDetached(ctx, func(ctx context.Context) error {
+		_, err := updateTyped(ctx, s.store, store.KindRequest, id, func(cur *requestRec, _ store.Record) (*requestRec, *time.Time, error) {
+			if cur.ResponseSecretID != secretID || cur.ReplyStored {
+				return nil, nil, errSkip // not this reply's request any more, or already recorded
+			}
+			cur.ReplyStored = true
+			return cur, nil, nil
+		})
+		return err
+	})
+	if err != nil && !errors.Is(err, errSkip) && !errors.Is(err, store.ErrNotFound) {
+		slog.ErrorContext(ctx, "reply upload: could not record the stored file on its request", "request", events.Fingerprint(id), "err", scrubID(err, id))
+		return false
+	}
+	return true
+}
+
+// settleFulfilling heals a request left "fulfilling": one whose reply's
 // file is ready (the fulfilment update after the upload failed even after
-// retries): it is marked fulfilled now. It returns the current record.
+// retries) is marked fulfilled. One whose reply no longer exists is
+// reopened if the reply's file was never stored (it was swept without the
+// sweeper's report being processed: a lost Redis reply, or a crash between
+// the sweep and its handling), and marked fulfilled if it was (the reply
+// became ready and has since expired or been opened). It returns the
+// current record.
 func (s *Server) settleFulfilling(r *http.Request, id string, rq *requestRec) *requestRec {
 	if rq.Status != reqFulfilling || rq.ResponseSecretID == "" {
 		return rq
 	}
 	sr, _, err := s.loadSecret(r.Context(), rq.ResponseSecretID)
-	if err != nil || (sr.FileState != fileReady && sr.FileState != fileClaimed) {
+	switch {
+	case errors.Is(err, store.ErrNotFound) && rq.ReplyStored:
+		s.requestFulfilled(r, id, rq.ResponseSecretID, true)
+	case errors.Is(err, store.ErrNotFound):
+		s.reopenRequest(r.Context(), id, rq.ResponseSecretID)
+	case err != nil || (sr.FileState != fileReady && sr.FileState != fileClaimed):
 		return rq
+	default:
+		s.requestFulfilled(r, id, rq.ResponseSecretID, true)
 	}
-	s.requestFulfilled(r, id, rq.ResponseSecretID, true)
 	if cur, err := s.loadRequest(r.Context(), id); err == nil {
 		return cur
 	}

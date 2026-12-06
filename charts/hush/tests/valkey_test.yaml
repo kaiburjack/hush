@@ -23,21 +23,46 @@ tests:
       - equal: {path: 'spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
       - equal: {path: 'spec.template.spec.containers[0].securityContext.capabilities.drop', value: [ALL]}
       - equal: {path: 'spec.volumeClaimTemplates[0].spec.resources.requests.storage', value: 2Gi}
-  - it: runs with the ACL file, noeviction, AOF, maxmemory from the limit and timeout 300
+  - it: runs with the ACL file, noeviction, AOF fsynced on every write, maxmemory half the limit and timeout 300
     template: valkey-statefulset.yaml
     asserts:
       - equal:
           path: spec.template.spec.containers[0].args
-          value: [--port, "6379", --aclfile, /etc/valkey/users.acl, --maxmemory, "201326592",
-                  --maxmemory-policy, noeviction, --appendonly, "yes", --dir, /data,
+          value: [--port, "6379", --aclfile, /etc/valkey/users.acl, --maxmemory, "134217728",
+                  --maxmemory-policy, noeviction, --appendonly, "yes", --appendfsync, always, --dir, /data,
                   --protected-mode, "no", --enable-debug-command, "no", --enable-module-command, "no",
                   --timeout, "300", --maxclients, "256"]
-  - it: takes an explicit maxmemory
+  - it: converts a Kubernetes quantity for maxmemory into bytes (Valkey refuses 200Mi)
+    template: valkey-statefulset.yaml
+    set:
+      valkey.maxmemory: 200Mi
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].args', content: "209715200"}
+      - notContains: {path: 'spec.template.spec.containers[0].args', content: 200Mi}
+  - it: takes maxmemory in bytes
+    template: valkey-statefulset.yaml
+    set:
+      valkey.maxmemory: 150000000
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].args', content: "150000000"}
+  - it: derives maxmemory from a decimal limit
+    template: valkey-statefulset.yaml
+    set:
+      valkey.resources.limits.memory: 1G
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].args', content: "500000000"}
+  - it: refuses a maxmemory at or above the memory limit
+    template: valkey-statefulset.yaml
+    set:
+      valkey.maxmemory: 256Mi
+    asserts:
+      - failedTemplate: {errorPattern: "valkey.maxmemory \\(256Mi\\) must stay below valkey.resources.limits.memory"}
+  - it: refuses Valkey's own units (the schema)
     template: valkey-statefulset.yaml
     set:
       valkey.maxmemory: 100mb
     asserts:
-      - contains: {path: 'spec.template.spec.containers[0].args', content: 100mb}
+      - failedTemplate: {}
   - it: generates a password and an ACL with only its SHA-256
     template: valkey-secret.yaml
     asserts:
@@ -66,6 +91,48 @@ tests:
           decodeBase64: true
           # sha256("secret")
           pattern: "#2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b "
+  - it: rolls Hush and Valkey when the generated password changes
+    kubernetesProvider:
+      scheme:
+        "v1/Secret":
+          gvr: {version: v1, resource: secrets}
+          namespaced: true
+      objects:
+        - kind: Secret
+          apiVersion: v1
+          metadata: {name: rel-hush-valkey, namespace: ns}
+          data: {password: c2VjcmV0}
+    asserts:
+      # sha256("hush-chart-checksum:secret")
+      - equal:
+          path: spec.template.metadata.annotations["checksum/password"]
+          value: e45245d17a4c3301b2c9c8cbc2ab03e6b0dad1f8e544c57fba871025f96f0785
+        template: valkey-statefulset.yaml
+      # sha256 of the chart Secret's data (s3SecretKey), "\n" and the above
+      - equal:
+          path: spec.template.metadata.annotations["checksum/secret"]
+          value: 9b72937c5a51d2a8207015cca2c185578925441d43eb0ffa18b7f16ee5c17992
+        template: deployment.yaml
+  - it: rolls them again for another password
+    kubernetesProvider:
+      scheme:
+        "v1/Secret":
+          gvr: {version: v1, resource: secrets}
+          namespaced: true
+      objects:
+        - kind: Secret
+          apiVersion: v1
+          metadata: {name: rel-hush-valkey, namespace: ns}
+          data: {password: b3RoZXI=}
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/password"]
+          value: e45245d17a4c3301b2c9c8cbc2ab03e6b0dad1f8e544c57fba871025f96f0785
+        template: valkey-statefulset.yaml
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/secret"]
+          value: 9b72937c5a51d2a8207015cca2c185578925441d43eb0ffa18b7f16ee5c17992
+        template: deployment.yaml
   - it: uses an existing Secret for password and ACL
     set:
       valkey.auth.existingSecret: my-valkey
@@ -82,6 +149,9 @@ tests:
           path: spec.template.spec.volumes[?(@.name == "secrets")].projected.sources
           content: {secret: {name: my-valkey, items: [{key: password, path: databasePassword}]}}
         template: deployment.yaml
+      # The chart cannot see that password: no checksum of it (README: restart).
+      - notExists: {path: 'spec.template.metadata.annotations["checksum/password"]'}
+        template: valkey-statefulset.yaml
   - it: points Hush at Valkey as ACL user hush with a 4m pool idle time
     template: configmap.yaml
     asserts:
@@ -107,3 +177,22 @@ tests:
     template: valkey-networkpolicy.yaml
     asserts:
       - hasDocuments: {count: 0}
+  - it: keeps chart and app versions out of the pod template (an upgrade must not restart Valkey)
+    template: valkey-statefulset.yaml
+    chart:
+      version: 1.2.3
+      appVersion: 4.5.6
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: hush
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/managed-by: Helm
+            app.kubernetes.io/part-of: hush
+            app.kubernetes.io/component: valkey
+      - notExists: {path: 'spec.template.metadata.labels["helm.sh/chart"]'}
+      - notExists: {path: 'spec.template.metadata.labels["app.kubernetes.io/version"]'}
+      # The StatefulSet itself keeps them.
+      - equal: {path: 'metadata.labels["helm.sh/chart"]', value: hush-1.2.3}
+      - equal: {path: 'metadata.labels["app.kubernetes.io/version"]', value: 4.5.6}

@@ -1,7 +1,8 @@
 /** Secret-request edge cases: races, closed states, limits and the inbox's live updates. */
 import type { Browser, Page } from "@playwright/test";
 import { b64uEncode } from "../src/crypto/encoding";
-import { generateRequestKeyPair } from "../src/crypto/request";
+import { generateLinkKey } from "../src/crypto/envelope";
+import { deriveReplyVerifier, generateRequestKeyPair } from "../src/crypto/request";
 import { OPEN, expect, openFresh, test } from "./fixtures";
 
 async function createRequest(page: Page, label: string) {
@@ -138,7 +139,11 @@ test.describe("secret request edge cases", () => {
     // A valid hybrid key, so each rejection below is about the field under test.
     const kp = await generateRequestKeyPair();
     const pub = b64uEncode(kp.publicKey);
-    expect((await post({ publicKey: pub, label: "", expiresIn: 3600, responseExpiresIn: 3600 })).status()).toBe(201);
+    const replyVerifier = await deriveReplyVerifier(generateLinkKey());
+    expect((await post({ publicKey: pub, replyVerifier, label: "", expiresIn: 3600, responseExpiresIn: 3600 })).status()).toBe(201);
+    // The reply verifier is required: without it no responder could ever be let in (§1.4).
+    expect((await post({ publicKey: pub, label: "", expiresIn: 3600, responseExpiresIn: 3600 })).status()).toBe(400);
+    expect((await post({ publicKey: pub, replyVerifier: "AAAA", label: "", expiresIn: 3600, responseExpiresIn: 3600 })).status()).toBe(400);
     expect((await post({ publicKey: "AAAA", label: "", expiresIn: 3600, responseExpiresIn: 3600 })).status()).toBe(400);
     // The old P-256-only key format is refused (DESIGN §1.4: no v1 compatibility).
     const v1 = await post({ publicKey: b64uEncode(kp.publicKey.subarray(1, 66)), label: "", expiresIn: 3600, responseExpiresIn: 3600 });

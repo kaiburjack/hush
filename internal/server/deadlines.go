@@ -55,10 +55,14 @@ func (s *Server) deadlines(next http.Handler) http.Handler {
 		rd.extend(idle)
 		wd.extend(idle)
 		m := &rateMeter{start: time.Now(), min: minRate, grace: s.minTransferGrace}
+		// Progress in either direction extends both deadlines: an upload
+		// writes nothing until it has read the whole body (its answer must
+		// not find a write deadline that expired meanwhile), and a download
+		// reads nothing while it writes.
 		if r.Body != nil {
-			r.Body = &progressBody{ReadCloser: r.Body, d: rd, idle: idle, m: m}
+			r.Body = &progressBody{ReadCloser: r.Body, d: rd, other: wd, idle: idle, m: m}
 		}
-		next.ServeHTTP(&progressWriter{ResponseWriter: w, d: wd, idle: idle, m: m}, r)
+		next.ServeHTTP(&progressWriter{ResponseWriter: w, d: wd, other: rd, idle: idle, m: m}, r)
 	})
 }
 
@@ -160,15 +164,16 @@ func (m *rateMeter) add(n int) error {
 
 type progressBody struct {
 	io.ReadCloser
-	d    deadline
-	idle time.Duration
-	m    *rateMeter
+	d, other deadline // the read deadline, and the write deadline
+	idle     time.Duration
+	m        *rateMeter
 }
 
 func (b *progressBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
 		b.d.extend(b.idle)
+		b.other.extend(b.idle)
 	}
 	if rerr := b.m.add(n); rerr != nil && err == nil {
 		b.d.expire() // drop the slow client
@@ -179,15 +184,16 @@ func (b *progressBody) Read(p []byte) (int, error) {
 
 type progressWriter struct {
 	http.ResponseWriter
-	d    deadline
-	idle time.Duration
-	m    *rateMeter
+	d, other deadline // the write deadline, and the read deadline
+	idle     time.Duration
+	m        *rateMeter
 }
 
 func (w *progressWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	if n > 0 {
 		w.d.extend(w.idle)
+		w.other.extend(w.idle)
 	}
 	if rerr := w.m.add(n); rerr != nil && err == nil {
 		w.d.expire() // cut the slow client

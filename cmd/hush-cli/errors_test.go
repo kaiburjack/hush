@@ -306,14 +306,16 @@ func TestFulfillingStatusIsUnderstood(t *testing.T) {
 	}
 }
 
-// M6 end to end with the real server: a reply whose file never arrives
-// leaves the request "fulfilling" (not "fulfilled"); the requester cannot
-// fetch yet and no one else can answer.
+// M6 end to end with the real server: a reply whose file never arrives, and
+// that cannot be withdrawn either, leaves the request "fulfilling" (not
+// "fulfilled"); the requester cannot fetch yet and no one else can answer.
 func TestFileReplyWithoutFileIsFulfilling(t *testing.T) {
 	t.Parallel()
 
 	var n atomic.Int32
-	h := newHarness(t, nil, failPuts(100, http.StatusBadRequest, "bad_request", "", false, &n))
+	h := newHarness(t, nil, func(next http.Handler) http.Handler {
+		return refuseDeletes(failPuts(100, http.StatusBadRequest, "bad_request", "", false, &n)(next))
+	})
 	link, keyPath := h.mustCreateRequest("a file please")
 	path := writeFile(t, t.TempDir(), "reply.bin", []byte("never arrives"))
 	expectCode(t, h.run(link+"\n", nil, "respond", "-", "--file", path), exitServer, "the request reopens")

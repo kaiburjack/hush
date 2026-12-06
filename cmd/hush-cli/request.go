@@ -98,12 +98,24 @@ func (s *requestServer) linksBase(cmd string, sc *serverConfig) (string, error) 
 			base = *sc.LinksURL
 		}
 	}
-	if u, err := url.Parse(base); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
-		return "", usageErr("%s: --url %s must be an http(s) URL without credentials", cmd, redactURL(base))
-	} else if termSafe(base, false) != base {
-		return "", serverErr("%s: the links URL %s contains control characters", cmd, redactURL(base))
+	if err := checkLinksURL(cmd, base); err != nil {
+		return "", err
 	}
 	return strings.TrimRight(base, "/"), nil
+}
+
+// checkLinksURL checks the public URL links are built on ({base}/s/{id}#key,
+// {base}/r/{id}#...): http(s), no credentials, and no query or fragment,
+// which would end up in front of the path and make every link dead.
+func checkLinksURL(cmd, base string) error {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || strings.ContainsAny(base, "?#") {
+		return usageErr("%s: --url %s must be an http(s) URL without credentials, query or fragment", cmd, redactURL(base))
+	}
+	if termSafe(base, false) != base {
+		return serverErr("%s: the links URL %s contains control characters", cmd, redactURL(base))
+	}
+	return nil
 }
 
 func (s *requestServer) config(ctx context.Context) (serverConfig, error) {
@@ -116,11 +128,18 @@ func (s *requestServer) config(ctx context.Context) (serverConfig, error) {
 
 // requestLink is the responder link {base}/r/{id}#{fp}.{labelKey}.
 func requestLink(base string, rec *requestRecord) string {
-	frag := hushcrypto.Fingerprint(rec.pub)
-	if rec.LabelKey != nil {
-		frag += "." + *rec.LabelKey
+	return base + "/r/" + url.PathEscape(rec.ID) + "#" + hushcrypto.Fingerprint(rec.pub) + "." + rec.LabelKey
+}
+
+// replyTokenHeader is the responder's X-Reply-Token for a request whose
+// label key is labelKey (§1.4 "Reply authorisation"): the requester sends it
+// too when it reads its own request's public key (rotate).
+func replyTokenHeader(labelKey []byte) (map[string]string, error) {
+	tok, err := hushcrypto.ReplyToken(labelKey)
+	if err != nil {
+		return nil, err
 	}
-	return base + "/r/" + url.PathEscape(rec.ID) + "#" + frag
+	return map[string]string{"X-Reply-Token": hushcrypto.B64.EncodeToString(tok)}, nil
 }
 
 // outf and outln print to the user; like the rest of the CLI they ignore
@@ -140,6 +159,7 @@ func tokenHeader(rec *requestRecord) map[string]string {
 
 type createRequestBody struct {
 	PublicKey         string `json:"publicKey"`
+	ReplyVerifier     string `json:"replyVerifier"`
 	Label             string `json:"label"`
 	Note              string `json:"note,omitempty"`
 	ExpiresIn         int64  `json:"expiresIn"`
@@ -280,19 +300,20 @@ func cmdRequestCreate(ctx context.Context, args []string, e env) error {
 	// The label is always sealed, even when empty, and its key always travels
 	// in the link: the server can then never slip in a label of its own.
 	labelKey := hushcrypto.NewLinkKey()
-	sealedLabel, err := sealText(label, labelKey)
+	sealedLabel, sealedNote, err := sealRequestTexts(label, note, labelKey)
 	if err != nil {
 		return err
 	}
-	sealedNote := ""
-	if note != "" {
-		if sealedNote, err = sealText(note, labelKey); err != nil {
-			return err
-		}
+	// The server learns only the reply token's verifier: the token comes
+	// from the label key, which only the link carries.
+	replyToken, err := hushcrypto.ReplyToken(labelKey)
+	if err != nil {
+		return err
 	}
 	body := createRequestBody{
 		PublicKey: hushcrypto.B64.EncodeToString(priv.PublicKey()), Label: sealedLabel, Note: sealedNote,
-		ExpiresIn: expiresIn, ResponseExpiresIn: respExpiresIn,
+		ReplyVerifier: hushcrypto.B64.EncodeToString(hushcrypto.ReplyVerifier(replyToken)),
+		ExpiresIn:     expiresIn, ResponseExpiresIn: respExpiresIn,
 	}
 	var res createRequestResp
 	if err := srv.c.call(ctx, request{method: http.MethodPost, path: "/api/requests", json: body}, &res); err != nil {
@@ -307,8 +328,8 @@ func cmdRequestCreate(ctx context.Context, args []string, e env) error {
 	lk := hushcrypto.B64.EncodeToString(labelKey)
 	rec := &requestRecord{
 		ID: res.ID, PrivateKey: hushcrypto.B64.EncodeToString(pkcs8), PQSeed: hushcrypto.B64.EncodeToString(priv.PQSeed()),
-		PublicKey: body.PublicKey, ManageToken: res.ManageToken, LabelKey: &lk, Label: label, Note: note,
-		CreatedAt: isoMillis(srv.c.clk.now()), ExpiresAt: res.ExpiresAt, priv: priv, pub: priv.PublicKey(),
+		PublicKey: body.PublicKey, ManageToken: res.ManageToken, LabelKey: lk, Label: label, Note: note,
+		CreatedAt: isoMillis(srv.c.clk.now()), ExpiresAt: res.ExpiresAt, priv: priv, pub: priv.PublicKey(), labelKey: labelKey,
 	}
 	if _, err := parseTime(res.ExpiresAt); err != nil || !secretIDRe.MatchString(res.ID) || len(res.ManageToken) < 16 || !printableASCII(res.ManageToken) {
 		if secretIDRe.MatchString(res.ID) && printableASCII(res.ManageToken) && res.ManageToken != "" {
@@ -341,18 +362,111 @@ func cmdRequestCreate(ctx context.Context, args []string, e env) error {
 	return nil
 }
 
-// sealText seals a label or note as a text payload with the label key, like
-// the web's sealRequestText.
-func sealText(text string, labelKey []byte) (string, error) {
+// Request texts (docs/DESIGN.md §1.4, "Label and note"): the label and the
+// note are text payloads sealed with the label key, each tagged with its
+// field, and the label says whether a note exists. The server can then neither
+// swap the two nor drop or add a note unnoticed. Key order matches the web's
+// sealRequestTexts (JSON.stringify): v, type, text, field[, hasNote].
+const (
+	requestFieldLabel = "label"
+	requestFieldNote  = "note"
+)
+
+// sealRequestField seals one request text; hasNote is nil for the note.
+func sealRequestField(text, field string, hasNote *bool, labelKey []byte) (string, error) {
 	p, err := hushcrypto.TextPayload{Text: text}.Marshal()
 	if err != nil {
 		return "", err
 	}
+	// TextPayload.Marshal writes {"v":1,"type":"text","text":…} exactly like
+	// the browser; the field tag (and the note flag) follow its last key.
+	tag := `,"field":"` + field + `"`
+	if hasNote != nil {
+		tag += fmt.Sprintf(`,"hasNote":%t`, *hasNote)
+	}
+	p = append(p[:len(p)-1], tag+"}"...)
 	env, _, err := hushcrypto.SealEnvelope(p, labelKey, "")
 	if err != nil {
 		return "", err
 	}
 	return hushcrypto.B64.EncodeToString(env), nil
+}
+
+// sealRequestTexts seals a request's label (always, even when empty) and
+// note ("" when there is none) with the label key.
+func sealRequestTexts(label, note string, labelKey []byte) (sealedLabel, sealedNote string, err error) {
+	hasNote := note != ""
+	if sealedLabel, err = sealRequestField(label, requestFieldLabel, &hasNote, labelKey); err != nil {
+		return "", "", err
+	}
+	if hasNote {
+		if sealedNote, err = sealRequestField(note, requestFieldNote, nil, labelKey); err != nil {
+			return "", "", err
+		}
+	}
+	return sealedLabel, sealedNote, nil
+}
+
+// errRequestTexts: a label or note that does not open as what it is sent as.
+var errRequestTexts = errors.New("request label or note does not open with the label key")
+
+// openRequestField opens one sealed request text and checks its field tag;
+// hasNote is reported for the label only.
+func openRequestField(ct, field string, labelKey []byte) (text string, hasNote bool, err error) {
+	env, err := hushcrypto.DecodeB64Strict(ct)
+	if err != nil {
+		return "", false, errRequestTexts
+	}
+	plain, _, err := hushcrypto.OpenEnvelope(env, labelKey, "")
+	if err != nil {
+		return "", false, errRequestTexts
+	}
+	p, err := parsePayloadStrict(plain)
+	if err != nil {
+		return "", false, errRequestTexts
+	}
+	t, ok := p.(*hushcrypto.TextPayload)
+	if !ok {
+		return "", false, errRequestTexts
+	}
+	// The tags by their exact names, like the web app (strictObject).
+	m, err := strictObject(plain)
+	if err != nil {
+		return "", false, errRequestTexts
+	}
+	if f, isStr := jsonString(m, "field"); !isStr || f != field {
+		return "", false, errRequestTexts
+	}
+	if field == requestFieldLabel {
+		if hasNote, ok = jsonBool(m, "hasNote"); !ok {
+			return "", false, errRequestTexts
+		}
+	}
+	return t.Text, hasNote, nil
+}
+
+// openSealedRequestTexts opens a request's label and note with the link's
+// label key. The label must be there (every request seals one, even an empty
+// one), each text must be the field it is sent as, and a note must be present
+// exactly when the label says so: a label or note the server replaced,
+// swapped, dropped or added fails with errRequestTexts.
+func openSealedRequestTexts(sealedLabel, sealedNote string, labelKey []byte) (label, note string, err error) {
+	if sealedLabel == "" {
+		return "", "", errRequestTexts
+	}
+	label, hasNote, err := openRequestField(sealedLabel, requestFieldLabel, labelKey)
+	if err != nil {
+		return "", "", err
+	}
+	if hasNote != (sealedNote != "") {
+		return "", "", errRequestTexts
+	}
+	if hasNote {
+		if note, _, err = openRequestField(sealedNote, requestFieldNote, labelKey); err != nil {
+			return "", "", err
+		}
+	}
+	return label, note, nil
 }
 
 // readTextFile reads a small UTF-8 text file (labels, notes); one trailing
@@ -542,7 +656,7 @@ func cmdRequestStatus(ctx context.Context, args []string, e env) error {
 		case err != nil:
 			return err
 		case !waiting || !*waitF:
-			return reportStatus(e, rec, info, *keyF)
+			return reportStatus(e, rec, info, *keyF, sf.urlHint())
 		}
 		if err == nil {
 			last = info.Status
@@ -585,7 +699,7 @@ func parseWaitDuration(flagName, s string, limit time.Duration) (time.Duration, 
 	return d, nil
 }
 
-func reportStatus(e env, rec *requestRecord, info requestResponseInfo, keyPath string) error {
+func reportStatus(e env, rec *requestRecord, info requestResponseInfo, keyPath, urlArgs string) error {
 	outf(e.stdout, "status: %s\n", info.Status)
 	outf(e.stdout, "expires: %s\n", termSafe(rec.ExpiresAt, false))
 	switch info.Status {
@@ -596,7 +710,7 @@ func reportStatus(e env, rec *requestRecord, info requestResponseInfo, keyPath s
 		if rec.Collected {
 			outln(e.stderr, "The reply was already collected with this key.")
 		} else {
-			outf(e.stderr, "A reply is waiting; collect it (one time) with: hush-cli request fetch --key %s\n", termSafe(keyPath, false))
+			outf(e.stderr, "A reply is waiting; collect it (one time) with: hush-cli request fetch%s --key %s\n", urlArgs, termSafe(keyPath, false))
 		}
 		return nil
 	case "fulfilling":
@@ -660,7 +774,10 @@ func cmdRequestFetch(ctx context.Context, args []string, e env) error {
 	if err != nil {
 		return cryptoErr("%s: the reply's key material is invalid: %v", cmd, err)
 	}
-	if err := openSecret(ctx, srv.c, e, openParams{id: *info.SecretID, linkKey: linkKey, out: *outF, force: *force, onlyPasswordless: true}); err != nil {
+	// Only someone holding the whole link (its label key) can have made the
+	// reply: it carries a MAC under a key from the label key (§1.4).
+	verify := func(mac string) error { return hushcrypto.VerifyReplyMAC(rec.labelKey, rec.ID, material, mac) }
+	if err := openSecret(ctx, srv.c, e, openParams{id: *info.SecretID, linkKey: linkKey, out: *outF, force: *force, onlyPasswordless: true, verifyReply: verify}); err != nil {
 		if rec.Collected && exitCodeOf(err) == exitServer {
 			return serverErr("%v (this key file says the reply was already collected; replies open once)", err)
 		}
@@ -732,9 +849,15 @@ type publicRequest struct {
 	RequestedBy *string `json:"requestedBy"`
 }
 
-func getPublicRequest(ctx context.Context, c *client, id string) (publicRequest, error) {
+// getPublicRequest reads a request as its responder does: with the reply
+// token derived from the label key (without it the server answers 404).
+func getPublicRequest(ctx context.Context, c *client, id string, labelKey []byte) (publicRequest, error) {
 	var pr publicRequest
-	err := c.call(ctx, request{method: http.MethodGet, path: requestPath(id, ""), retry: true}, &pr)
+	hdr, err := replyTokenHeader(labelKey)
+	if err != nil {
+		return pr, err
+	}
+	err = c.call(ctx, request{method: http.MethodGet, path: requestPath(id, ""), headers: hdr, retry: true}, &pr)
 	return pr, err
 }
 
@@ -806,7 +929,7 @@ func cmdRequestRotate(ctx context.Context, args []string, e env) error {
 	definite := errors.As(err, &ae) && ae.Status < 500 && ae.Status != http.StatusTooManyRequests
 	confirmedOld := false
 	if !definite {
-		if pr, gerr := getPublicRequest(context.WithoutCancel(ctx), srv.c, rec.ID); gerr == nil {
+		if pr, gerr := getPublicRequest(context.WithoutCancel(ctx), srv.c, rec.ID, rec.labelKey); gerr == nil {
 			if pr.PublicKey == next.PublicKey {
 				outln(e.stderr, "hush-cli: note: the server's answer was lost, but it has the new key.")
 				printRotated(e, base, &next, path)
@@ -874,7 +997,20 @@ func saveAside(path string, data []byte, fs *fileOps) (string, error) {
 func printRotated(e env, base string, rec *requestRecord, path string) {
 	outln(e.stdout, requestLink(base, rec))
 	outf(e.stderr, "Key pair replaced; %s holds the new key. Links sent before no longer work: send this one instead.\n", termSafe(path, false))
-	if rec.LabelKey == nil {
-		outln(e.stderr, "hush-cli: warning: this request has no label key, so current clients refuse its link; create a new request instead")
+}
+
+// urlHint repeats the server flags the user passed (--url, --api, --config)
+// so a suggested follow-up command reaches the same server.
+// Empty when the server came from the environment or the config file.
+func (sf serverFlags) urlHint() string {
+	var b strings.Builder
+	for _, f := range []struct {
+		name string
+		v    *string
+	}{{"url", sf.url}, {"api", sf.api}, {"config", sf.cfg}} {
+		if flagWasSet(sf.fs, f.name) && *f.v != "" {
+			b.WriteString(" --" + f.name + " " + termSafe(*f.v, false))
+		}
 	}
+	return b.String()
 }

@@ -60,6 +60,14 @@ tests:
         template: pdb.yaml
       - equal: {path: spec.unhealthyPodEvictionPolicy, value: AlwaysAllow}
         template: pdb.yaml
+  - it: creates no PDB when the HPA may scale down to one pod (it would block drains)
+    set:
+      autoscaling.minReplicas: 1
+    asserts:
+      - hasDocuments: {count: 0}
+        template: pdb.yaml
+      - equal: {path: spec.minReplicas, value: 1}
+        template: hpa.yaml
   - it: creates a PDB for a fixed replica count too
     set:
       autoscaling.enabled: false

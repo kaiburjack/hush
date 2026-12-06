@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { DEFAULT_POLICY, DEFAULT_UI, api, setTimeouts, type AppConfig } from "./api";
 import { detectLang, getLang, setLang } from "./i18n/core";
-import { describeError } from "./i18n/errors";
+import { UiError, describeError } from "./i18n/errors";
 import { useI18n } from "./i18n/react";
 
 export type ThemeChoice = "system" | "light" | "dark";
@@ -74,7 +74,8 @@ function readableOn(color: string): string {
   return lum > 0.4 ? "#10181f" : "#ffffff";
 }
 
-function applyTheme(cfg: AppConfig) {
+/** Applies the operator's theme; resolves once a stylesheet it adds has loaded (or failed). */
+function applyTheme(cfg: AppConfig): Promise<void> {
   const root = document.documentElement;
   const { primary, accent, mode, customCss } = cfg.theme ?? {};
   if (isColor(primary)) {
@@ -94,15 +95,76 @@ function applyTheme(cfg: AppConfig) {
     if (lang !== getLang()) setLang(lang);
   }
 
-  const existing = document.getElementById("hush-custom-css");
-  if (customCss && !existing) {
-    const link = document.createElement("link");
-    link.id = "hush-custom-css";
-    link.rel = "stylesheet";
-    link.href = customCss;
-    document.head.appendChild(link);
+  if (isColor(primary)) setThemeColor(primary);
+  setFavicon(cfg.theme?.faviconUrl);
+  return addCustomCss(customCss);
+}
+
+/** Absolute form of a URL from the config (relative ones are on the page's origin). */
+function resolved(url: string): string | null {
+  try {
+    const u = new URL(url, document.baseURI);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+  } catch {
+    return null;
   }
 }
+
+/** <meta name="theme-color">: rendered by Hush for the embedded UI, added here for a separately hosted one. */
+function setThemeColor(color: string) {
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (meta?.content === color) return;
+  if (!meta) {
+    meta = document.createElement("meta");
+    meta.name = "theme-color";
+    document.head.appendChild(meta);
+  }
+  meta.content = color;
+}
+
+/** The operator's favicon (theme.faviconUrl) replaces the built-in one, unless it is already in place. */
+function setFavicon(url: string | null | undefined) {
+  const href = url ? resolved(url) : null;
+  if (!href) return;
+  const icons = [...document.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]')];
+  if (icons.some((l) => l.href === href)) return;
+  const link = icons[0] ?? document.createElement("link");
+  link.rel = "icon";
+  link.removeAttribute("type"); // the operator's file may be a PNG or ICO
+  link.href = href;
+  if (!link.isConnected) document.head.appendChild(link);
+}
+
+/** How long the first render waits for the operator's stylesheet (then it renders without it). */
+export const CUSTOM_CSS_WAIT_MS = 3000;
+
+/**
+ * The operator's stylesheet (theme.customCss). The embedded UI gets it in the server-rendered
+ * HTML; a separately hosted UI adds it here, and the app's first render waits for it (briefly),
+ * so the page never shows unstyled and then jumps.
+ */
+function addCustomCss(url: string | null | undefined): Promise<void> {
+  const href = url ? resolved(url) : null;
+  if (!href) return Promise.resolve();
+  const present = [...document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')].some((l) => l.href === href);
+  if (present || document.getElementById("hush-custom-css")) return Promise.resolve();
+  const link = document.createElement("link");
+  link.id = "hush-custom-css";
+  link.rel = "stylesheet";
+  link.href = href;
+  return new Promise<void>((done) => {
+    const timer = setTimeout(done, CUSTOM_CSS_WAIT_MS);
+    const finish = () => {
+      clearTimeout(timer);
+      done();
+    };
+    link.addEventListener("load", finish, { once: true });
+    link.addEventListener("error", finish, { once: true });
+    document.head.appendChild(link);
+  });
+}
+
+const isUiError = (e: unknown, key: string) => e instanceof UiError && e.key === key;
 
 type LoadState = { status: "loading" } | { status: "error"; error: unknown } | { status: "ready"; config: AppConfig };
 
@@ -114,12 +176,12 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     api.config().then(
-      (raw) => {
+      async (raw) => {
         if (cancelled) return;
         const config = normalizeConfig(raw);
         setTimeouts(config.timeouts);
-        applyTheme(config);
-        setState({ status: "ready", config });
+        await applyTheme(config);
+        if (!cancelled) setState({ status: "ready", config });
       },
       (e: unknown) => {
         if (!cancelled) setState({ status: "error", error: e });
@@ -142,7 +204,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     return (
       <div className="boot">
         <div className="boot-error" role="alert">
-          <h1>{t("boot.unreachable")}</h1>
+          <h1>{isUiError(state.error, "boot.badRuntimeConfig") ? t("boot.misconfigured") : t("boot.unreachable")}</h1>
           <p>{describeError(state.error)}</p>
           <button className="btn" onClick={() => { setState({ status: "loading" }); setAttempt((a) => a + 1); }}>
             {t("boot.tryAgain")}

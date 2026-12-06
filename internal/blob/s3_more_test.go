@@ -32,6 +32,7 @@ type discardS3 struct {
 	gets      atomic.Int32
 	midBody   bool // cut the connection halfway through the body
 	objectLen int
+	completes atomic.Int32 // completed multipart uploads
 }
 
 func countS3Body(r *http.Request) (int64, error) {
@@ -91,6 +92,7 @@ func (f *discardS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		f.completes.Add(1)
 		_, _ = fmt.Fprintf(w, `<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><ETag>"x"</ETag></CompleteMultipartUploadResult>`)
 	case r.Method == http.MethodPut:
 		n, _ := countS3Body(r)
@@ -302,5 +304,110 @@ func TestS3GetMidBodyFailureIsNotRestarted(t *testing.T) {
 	}
 	if g := f.gets.Load(); g != 1 {
 		t.Fatalf("GET issued %d times: the stream was restarted", g)
+	}
+}
+
+// heldBody stands for an upload's request body: each read blocks until
+// release is closed, then fails like a client that went away. err is
+// unsynchronised on purpose, like the upload handler's trackedBody.err.
+type heldBody struct {
+	release  chan struct{}
+	returned atomic.Bool  // Put has returned
+	inflight atomic.Int32 // reads in progress
+	late     atomic.Int32 // reads started after Put returned
+	err      error
+}
+
+func (b *heldBody) Read(p []byte) (int, error) {
+	if b.returned.Load() {
+		b.late.Add(1)
+	}
+	b.inflight.Add(1)
+	defer b.inflight.Add(-1)
+	<-b.release
+	b.err = context.Canceled
+	return 0, b.err
+}
+
+// Put never returns while it still reads the body, and never reads it after
+// returning: the caller then owns the body (the upload handler inspects its
+// error to tell client from backend failures). It used to copy the body
+// through a pipe in a goroutine that outlived a failed Put; minio-go also
+// hands a single-part body to the HTTP transport, which can still be
+// reading it after an early error answer.
+func TestS3PutDoesNotOutliveCall(t *testing.T) {
+	t.Parallel()
+
+	for name, size := range map[string]int64{
+		"multipart, initiate refused": 12 << 20,
+		"single part, refused early":  1 << 20,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>denied</Message></Error>`))
+			}))
+			t.Cleanup(ts.Close)
+			u, _ := url.Parse(ts.URL)
+			s, err := NewS3(config.S3{Endpoint: u.Host, Bucket: "bucket", Region: "us-east-1", AccessKey: "AK", SecretKey: "SK"}, testNamer(t, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := &heldBody{release: make(chan struct{})}
+			go func() {
+				time.Sleep(200 * time.Millisecond) // a read in progress ends (the client goes away)
+				close(body.release)
+			}()
+			perr := s.Put(context.Background(), "abcdefghijklmnopqrstuv", body, size, time.Now().Add(time.Hour))
+			body.returned.Store(true)
+			if perr == nil {
+				t.Fatal("put succeeded")
+			}
+			if n := body.inflight.Load(); n != 0 {
+				t.Fatalf("Put returned while %d body reads were in progress", n)
+			}
+			_ = body.err // what the handler does next (uploadFailed): a race if a read is still running
+			time.Sleep(100 * time.Millisecond)
+			if n := body.late.Load(); n != 0 {
+				t.Fatalf("%d body reads after Put returned", n)
+			}
+		})
+	}
+}
+
+// zeros is an endless stream of zero bytes.
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// A multipart upload whose body is longer or shorter than declared fails
+// and is never completed: the extra byte is checked before the last part
+// is handed over, synchronously (no copying goroutine).
+func TestS3PutRejectsLongerMultipartBody(t *testing.T) {
+	t.Parallel()
+
+	f := &discardS3{}
+	s := newDiscardS3(t, f)
+	const size = 5<<20 + 10
+	if err := s.Put(context.Background(), "abcdefghijklmnopqrstuv", io.LimitReader(zeros{}, size+1), size, time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("a longer body was accepted")
+	}
+	if n := f.completes.Load(); n != 0 {
+		t.Fatalf("%d multipart uploads completed", n)
+	}
+	if err := s.Put(context.Background(), "abcdefghijklmnopqrstuv", io.LimitReader(zeros{}, size-1), size, time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("a shorter body was accepted")
+	}
+	if err := s.Put(context.Background(), "abcdefghijklmnopqrstuv", io.LimitReader(zeros{}, size), size, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("exact size: %v", err)
+	}
+	if n := f.completes.Load(); n != 1 {
+		t.Fatalf("%d multipart uploads completed, want 1", n)
 	}
 }

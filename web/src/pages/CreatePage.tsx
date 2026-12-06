@@ -4,6 +4,7 @@ import { api, type CreateSecretRequest, type CreateSecretResponse } from "../api
 import { PasswordField, ExpiryField, SecretInput, Toggle } from "../components/fields";
 import {
   ErrorNotice,
+  ErrorSlot,
   CopyField,
   Notice,
   PageHeader,
@@ -14,7 +15,7 @@ import {
   NeedsCrypto,
 } from "../components/ui";
 import { useConfig } from "../config";
-import { UPLOAD_OVERRIDES, UiError, longestUploadError } from "../i18n/errors";
+import { UPLOAD_OVERRIDES, UiError, longestErrorMessage, longestUploadError, type ErrorOverrides } from "../i18n/errors";
 import { useI18n } from "../i18n/react";
 import { isValidEmail } from "../lib/email";
 import { createLimit, signInLimit } from "../lib/limits";
@@ -23,6 +24,7 @@ import { generateLinkKey } from "../crypto/envelope";
 import { formatBytes, formatDateTime, formatDuration } from "../lib/format";
 import { saveReceipt } from "../lib/receiptStore";
 import { toTopBeforeSwap } from "../lib/scroll";
+import { useHoldReload } from "../lib/buildWatch";
 import {
   linkBase,
   sealSecret,
@@ -56,6 +58,29 @@ interface PendingUpload {
   linkKey: Bytes;
   result: Result;
 }
+
+/**
+ * Deletes a file secret whose upload never finished, so it doesn't linger as "pending": with its
+ * upload token (works without read receipts), else (servers without that endpoint) its receipt.
+ */
+async function deleteUnfinished(p: PendingUpload): Promise<void> {
+  await deleteCreated(p.res, false);
+}
+
+/**
+ * Deletes a secret whose link was never shown (the page was left while it was being created):
+ * with its upload token (file secrets), else its receipt token, else, signed in, as its owner.
+ * Best effort: a text secret without either just expires, unreadable without the key.
+ */
+async function deleteCreated(res: CreateSecretResponse, signedIn: boolean): Promise<void> {
+  const ok = (p: Promise<void>) => p.then(() => true, () => false);
+  if (res.uploadToken && (await ok(api.deletePendingSecret(res.id, res.uploadToken)))) return;
+  if (res.receiptToken && (await ok(api.revokeReceipt(res.receiptToken)))) return;
+  if (signedIn) await ok(api.revokeMySecret(res.id));
+}
+
+/** Creating a link: an unconfirmed outcome means a link that was never shown (so, create it again). */
+const CREATE_OVERRIDES: ErrorOverrides = { outcome_unknown: "create.outcomeUnknown" };
 
 const MAX_NOTIFY_LABEL = 100;
 
@@ -96,7 +121,19 @@ function CreatePageBody() {
   /** Cancels the running upload (the user's Cancel button, or leaving the page). */
   const upload = useRef<AbortController | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  useEffect(() => () => upload.current?.abort(), []);
+  /** False once the page is left: running work stops at its next step and starts nothing new. */
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      upload.current?.abort();
+      // Leaving the page with an unfinished upload abandons its secret (no link was shown).
+      if (pending.current) void deleteUnfinished(pending.current);
+    };
+  }, []);
+  // Typed input, encryption or an upload in progress, or a new link only this page knows.
+  useHoldReload(busy || hasPending || result !== null || content !== null || password !== "" || recipient !== "" || notifyLabel !== "");
 
   if (cfg.features.readOnly) {
     return (
@@ -157,12 +194,15 @@ function CreatePageBody() {
     } finally {
       if (upload.current === ac) upload.current = null;
     }
+    // Left meanwhile: the unmount already deleted the secret; store nothing for it.
+    if (!alive.current) return;
     pending.current = null;
     setHasPending(false);
     await finish(p.result);
   };
 
   const finish = async (r: Result) => {
+    if (!alive.current) return;
     let receiptSaved = true;
     if (r.receiptToken) {
       receiptSaved = saveReceipt({
@@ -188,6 +228,8 @@ function CreatePageBody() {
     try {
       const linkKey = generateLinkKey();
       const sealed = await sealSecret(content, linkKey, allowPassword && usePassword ? password : undefined, progressFn);
+      // Left while encrypting: nothing was sent, and nothing will be.
+      if (!alive.current) return;
       if (sealed.envelopeBytes > createLimit(cfg)) {
         const size = formatBytes(sealed.envelopeBytes);
         const max = formatBytes(createLimit(cfg));
@@ -212,9 +254,17 @@ function CreatePageBody() {
         if (notifyLabel.trim()) body.notifyLabel = notifyLabel.trim().slice(0, MAX_NOTIFY_LABEL);
       }
       const res = await api.createSecret(body);
+      if (!alive.current) {
+        // Left while it was being created: nobody saw the link, so delete the secret again (no
+        // upload, no receipt stored).
+        void deleteCreated(res, !!cfg.user);
+        return;
+      }
       if (restrictTo && !res.restricted) {
         // Never hand out a link the server didn't actually restrict (§4.4).
         if (res.receiptToken) await api.revokeReceipt(res.receiptToken).catch(() => undefined);
+        // No receipt (receipts off): a file secret can still be deleted with its upload token.
+        else if (res.uploadToken) await api.deletePendingSecret(res.id, res.uploadToken).catch(() => undefined);
         throw new UiError("create.notRestricted");
       }
       const r: Result = {
@@ -268,9 +318,17 @@ function CreatePageBody() {
     setHasPending(false);
     setError(null);
     // Delete the half-created secret so it doesn't linger as "pending".
-    if (p?.res.receiptToken) await api.revokeReceipt(p.res.receiptToken).catch(() => undefined);
+    if (p) await deleteUnfinished(p);
   };
 
+  const big = "999.9 KB";
+  const longestCreateError = longestErrorMessage(lang, [
+    t("create.tooBigSignIn", { size: big, max: big, signedIn: big }),
+    t("create.notRestricted"),
+    t("create.outcomeUnknown"),
+    t("err.uploadStalled"),
+    t("err.outcomeUnknownUpload"),
+  ]);
   const passwordMissing = allowPassword && usePassword && password.length === 0;
   const submitLabel = busy ? (hasPending ? t("create.submitUploading") : t("create.submitEncrypting")) : t("create.submit");
 
@@ -442,7 +500,7 @@ function CreatePageBody() {
             <div className={failed ? "swap-layer is-off" : "swap-layer"} inert={failed} aria-hidden={failed || undefined}>
               {progressBar}
               {submitRow}
-              {error != null && !hasPending && <ErrorNotice error={error} />}
+              {error != null && !hasPending && <ErrorNotice error={error} overrides={CREATE_OVERRIDES} />}
             </div>
             <div className={failed ? "swap-layer" : "swap-layer is-off"} inert={!failed} aria-hidden={!failed || undefined}>
               {pendingRow}
@@ -456,8 +514,10 @@ function CreatePageBody() {
           <>
             {progressBar}
             {failed ? pendingRow : submitRow}
-            {/* Below the actions: an error arriving late pushes nothing that is already on screen. */}
-            {error != null && <ErrorNotice error={error} overrides={hasPending ? UPLOAD_OVERRIDES : undefined} />}
+            {/* Below the actions, in space held from the click on: an error arriving late moves nothing. */}
+            <ErrorSlot active={busy || error != null} longest={longestCreateError} signIn={cfg.auth.enabled ? "create" : undefined}>
+              {error != null && <ErrorNotice error={error} overrides={hasPending ? UPLOAD_OVERRIDES : CREATE_OVERRIDES} />}
+            </ErrorSlot>
           </>
         )}
       </form>
@@ -473,7 +533,7 @@ function CreatedView({ result, onAnother }: { result: Result; onAnother: () => v
 
   return (
     <div className="page">
-      <PageHeader title={t("create.readyTitle")}>
+      <PageHeader key="ready" title={t("create.readyTitle")} focus>
         {result.oneTime
           ? t("create.readyOneTime", { duration: formatDuration(result.expiresIn) })
           : t("create.readyMulti", { date: formatDateTime(result.expiresAt) })}

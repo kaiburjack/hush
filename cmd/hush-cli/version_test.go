@@ -45,6 +45,7 @@ func TestVersionLdflags(t *testing.T) {
 	}
 	build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", //nolint:gosec // fixed tool and package; bin is a test temp path
 		"-ldflags", "-X main.version=4.5.6-test", "-o", bin, ".")
+	build.Dir = pkgDir
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)

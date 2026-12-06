@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"sync"
 	"testing"
 	"time"
@@ -15,7 +17,7 @@ type createdReq struct{ ID, ManageToken string }
 
 func createRequest(t *testing.T, e *env, extra ...any) createdReq {
 	t.Helper()
-	body := map[string]any{"publicKey": requestKey(), "label": envelope(false, 48), "expiresIn": 86400, "responseExpiresIn": 3600}
+	body := map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": envelope(false, 48), "expiresIn": 86400, "responseExpiresIn": 3600}
 	addFields(t, body, extra)
 	r := e.do("POST", "/api/requests", body)
 	if r.status != 201 {
@@ -32,8 +34,21 @@ func createRequest(t *testing.T, e *env, extra ...any) createdReq {
 func respond(e *env, id string, extra ...any) resp {
 	body := map[string]any{"ciphertext": envelope(false, 64), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1}
 	addFields(e.t, body, extra)
-	return e.do("POST", "/api/requests/"+id+"/response", body)
+	return e.do("POST", "/api/requests/"+id+"/response", body, replyAuth()...)
 }
+
+// testReplyToken is the reply token of every test request (createRequest
+// sends its verifier): real clients derive it from the link's label key.
+var testReplyToken = bytes.Repeat([]byte{0x42}, replyTokenSize)
+
+// replyVerifier is b64u(SHA-256(testReplyToken)), sent on create.
+func replyVerifier() string {
+	h := sha256.Sum256(testReplyToken)
+	return b64u.EncodeToString(h[:])
+}
+
+// replyAuth is the responder's X-Reply-Token header for test requests.
+func replyAuth() []string { return []string{"X-Reply-Token", b64u.EncodeToString(testReplyToken)} }
 
 // addFields sets body[k] = v for each key/value pair in kv.
 func addFields(t *testing.T, body map[string]any, kv []any) {
@@ -55,13 +70,17 @@ func TestRequestCreateValidation(t *testing.T) {
 		"short key":           {"publicKey": "BAAA", "expiresIn": 3600, "responseExpiresIn": 3600},
 		"compressed key":      {"publicKey": b64u.EncodeToString(append([]byte{2}, make([]byte, 32)...)), "expiresIn": 3600, "responseExpiresIn": 3600},
 		"bad base64":          {"publicKey": "!!", "expiresIn": 3600, "responseExpiresIn": 3600},
-		"plain label":         {"publicKey": requestKey(), "label": "hello", "expiresIn": 3600, "responseExpiresIn": 3600},
-		"password label":      {"publicKey": requestKey(), "label": envelope(true, 64), "expiresIn": 3600, "responseExpiresIn": 3600},
-		"huge label":          {"publicKey": requestKey(), "label": envelope(false, 5000), "expiresIn": 3600, "responseExpiresIn": 3600},
-		"bad expiry":          {"publicKey": requestKey(), "expiresIn": 1, "responseExpiresIn": 3600},
-		"bad response expiry": {"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 99999999},
-		"missing expiries":    {"publicKey": requestKey()},
-		"unknown field":       {"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600, "privateKey": "x"},
+		"plain label":         {"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": "hello", "expiresIn": 3600, "responseExpiresIn": 3600},
+		"password label":      {"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": envelope(true, 64), "expiresIn": 3600, "responseExpiresIn": 3600},
+		"huge label":          {"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": envelope(false, 5000), "expiresIn": 3600, "responseExpiresIn": 3600},
+		"bad expiry":          {"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 1, "responseExpiresIn": 3600},
+		"bad response expiry": {"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 99999999},
+		"missing expiries":    {"publicKey": requestKey(), "replyVerifier": replyVerifier()},
+		"missing verifier":    {"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600},
+		"short verifier":      {"publicKey": requestKey(), "replyVerifier": b64u.EncodeToString(make([]byte, 31)), "expiresIn": 3600, "responseExpiresIn": 3600},
+		"padded verifier":     {"publicKey": requestKey(), "replyVerifier": replyVerifier() + "=", "expiresIn": 3600, "responseExpiresIn": 3600},
+		"verifier not text":   {"publicKey": requestKey(), "replyVerifier": 7, "expiresIn": 3600, "responseExpiresIn": 3600},
+		"unknown field":       {"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600, "privateKey": "x"},
 	}
 	for name, body := range cases {
 		if r := e.do("POST", "/api/requests", body); r.status != 400 {
@@ -133,7 +152,7 @@ func TestRequestLifecycleAndTokens(t *testing.T) {
 		t.Fatalf("fulfilled status %+v", st)
 	}
 	var pub map[string]any
-	e.do("GET", base, nil).json(&pub)
+	e.do("GET", base, nil, replyAuth()...).json(&pub)
 	if pub["status"] != "fulfilled" {
 		t.Fatalf("public status %+v", pub)
 	}
@@ -214,7 +233,7 @@ func TestCancelFlows(t *testing.T) {
 		t.Fatalf("respond after cancel %d", r.status)
 	}
 	var pub map[string]any
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub["status"] != "cancelled" {
 		t.Fatalf("public %+v", pub)
 	}
@@ -247,7 +266,7 @@ func TestExpiredRequestBeforeSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	var pub map[string]any
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub["status"] != "expired" {
 		t.Fatalf("status %+v", pub)
 	}
@@ -364,7 +383,7 @@ func TestAnonymousRequestShowsNoRequester(t *testing.T) {
 	e := newEnv(t, nil)
 	cr := createRequest(t, e)
 	var pub map[string]any
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub["requestedBy"] != nil {
 		t.Fatalf("requestedBy %v", pub["requestedBy"])
 	}

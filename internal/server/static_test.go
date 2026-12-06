@@ -132,7 +132,7 @@ func TestStaticIndexGzipAndOthersUncompressed(t *testing.T) {
 	for _, p := range []string{"/", "/s/someid", "/index.html"} {
 		w := get(srv, p, "Accept-Encoding", "gzip")
 		if w.Header().Get("Content-Encoding") != "gzip" || w.Header().Get("Content-Type") != "text/html; charset=utf-8" ||
-			w.Header().Get("Cache-Control") != "no-cache" || w.Header().Get("ETag") == "" {
+			w.Header().Get("Cache-Control") != map[bool]string{true: "no-cache", false: "private, no-cache"}[p != "/s/someid"] || w.Header().Get("ETag") == "" {
 			t.Fatalf("%s: %v", p, w.Header())
 		}
 		if !strings.Contains(string(gunzip(t, w.Body.Bytes())), "<div>spa</div>") {

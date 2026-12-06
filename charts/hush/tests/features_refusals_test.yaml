@@ -1,0 +1,125 @@
+suite: separate frontend, file sweep and Sentinel settings the chart refuses
+templates:
+  - configmap.yaml
+release:
+  name: rel
+tests:
+  - it: refuses frontendUrl without public_url
+    template: configmap.yaml
+    set:
+      frontendUrl: https://secrets.example.com
+    asserts:
+      - failedTemplate: {errorPattern: "need config.public_url"}
+  - it: refuses frontendUrl and config.frontend_url together
+    template: configmap.yaml
+    set:
+      config.public_url: https://api.example.com
+      config.frontend_url: https://a.example.com
+      frontendUrl: https://b.example.com
+    asserts:
+      - failedTemplate: {errorPattern: "config.frontend_url and frontendUrl are both set"}
+  - it: refuses a wildcard CORS origin (the schema)
+    template: configmap.yaml
+    set:
+      config.public_url: https://api.example.com
+      cors.allowedOrigins: ["*"]
+    asserts:
+      - failedTemplate: {errorPattern: "allowedOrigins/0"}
+  - it: refuses the null origin and plain http to other hosts (the schema)
+    template: configmap.yaml
+    set:
+      config.public_url: https://api.example.com
+      cors.allowedOrigins: ["null", "http://tools.example.com"]
+    asserts:
+      - failedTemplate: {}
+  - it: refuses a frontendUrl with a path (the schema)
+    template: configmap.yaml
+    set:
+      config.public_url: https://api.example.com
+      frontendUrl: https://secrets.example.com/app
+    asserts:
+      - failedTemplate: {errorPattern: "frontendUrl"}
+  - it: refuses assetsUrl and config.http.assets_url together
+    template: configmap.yaml
+    set:
+      config.http.assets_url: https://a.example.com
+      assetsUrl: https://b.example.com
+    asserts:
+      - failedTemplate: {errorPattern: "config.http.assets_url and assetsUrl are both set"}
+  - it: refuses assetsUrl with frontendUrl
+    template: configmap.yaml
+    set:
+      config.public_url: https://api.example.com
+      frontendUrl: https://secrets.example.com
+      assetsUrl: https://static.example.com
+    asserts:
+      - failedTemplate: {errorPattern: "no effect with frontendUrl"}
+  - it: refuses an assetsUrl with a query or plain http (the schema)
+    template: configmap.yaml
+    set:
+      assetsUrl: http://static.example.com/hush?v=1
+    asserts:
+      - failedTemplate: {errorPattern: "assetsUrl"}
+  - it: refuses immutable and unknown directives in htmlCacheControl (the schema)
+    template: configmap.yaml
+    set:
+      htmlCacheControl: "public, max-age=60, immutable"
+    asserts:
+      - failedTemplate: {errorPattern: "htmlCacheControl"}
+  - it: refuses a sweep interval outside 1m to 24h
+    template: configmap.yaml
+    set:
+      files.sweepInterval: 30s
+    asserts:
+      - failedTemplate: {errorPattern: "files.sweepInterval \"30s\" must be a Go duration from 1m to 24h"}
+  - it: refuses files.sweep and config.files.sweep together
+    template: configmap.yaml
+    set:
+      files.sweep: false
+      config.files.sweep: true
+    asserts:
+      - failedTemplate: {errorPattern: "config.files.sweep and files.sweep are both set"}
+  - it: refuses a Sentinel password in the URL's userinfo
+    template: configmap.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "redis://user:s3cret@sentinel-1:26379/0?master_name=mymaster"
+    asserts:
+      - failedTemplate: {errorPattern: "Sentinel password \\(userinfo\\).*secrets.sentinelPassword"}
+  - it: refuses a password= parameter in the URL
+    template: configmap.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "redis://sentinel-1:26379/0?master_name=mymaster&username=hush&password=s3cret"
+    asserts:
+      - failedTemplate: {errorPattern: "password= parameter.*secrets.databasePassword"}
+  - it: refuses any *_password= parameter in the URL
+    template: configmap.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "redis://sentinel-1:26379/0?master_name=mymaster&sentinel_password=s3cret"
+    asserts:
+      - failedTemplate: {errorPattern: "\\*_password= parameter"}
+  - it: refuses Sentinel credentials without a Sentinel URL
+    template: configmap.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "redis://redis:6379/0"
+      database.sentinelUsername: sentinel-user
+    asserts:
+      - failedTemplate: {errorPattern: "need a Sentinel config.database.url"}
+  - it: refuses Sentinel settings with the bundled Valkey
+    template: configmap.yaml
+    set:
+      valkey.enabled: true
+      secrets.sentinelPassword.value: x
+    asserts:
+      - failedTemplate: {errorPattern: "valkey.enabled sets config.database"}
+  - it: refuses the Sentinel password in config
+    template: configmap.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "redis://sentinel-1:26379/0?master_name=mymaster"
+      config.database.sentinel_password: plain
+    asserts:
+      - failedTemplate: {errorPattern: "config.database.sentinel_password is a secret: set secrets.sentinelPassword"}

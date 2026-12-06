@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"os"
 
@@ -15,8 +16,10 @@ func ttyIsTerminal(f *os.File) bool {
 }
 
 // ttyReadPassword prompts on w and reads one line from the terminal f with
-// echo off, restoring the terminal state afterwards.
-func ttyReadPassword(f *os.File, w io.Writer) (string, error) {
+// echo off, restoring the terminal state afterwards. Ctrl-C (ctx) ends the
+// wait at once: the terminal read itself is restarted after the signal, so
+// it runs on its own goroutine (left blocked; the process is about to exit).
+func ttyReadPassword(ctx context.Context, f *os.File, w io.Writer) (string, error) {
 	fd := int(f.Fd())
 	old, err := unix.IoctlGetTermios(fd, ioctlGetTermios)
 	if err != nil {
@@ -36,5 +39,19 @@ func ttyReadPassword(f *os.File, w io.Writer) (string, error) {
 		}
 		outln(w)
 	}()
-	return readLine(f, 4096)
+	type line struct {
+		s   string
+		err error
+	}
+	ch := make(chan line, 1)
+	go func() {
+		s, err := readLine(f, 4096)
+		ch <- line{s, err}
+	}()
+	select {
+	case l := <-ch:
+		return l.s, l.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }

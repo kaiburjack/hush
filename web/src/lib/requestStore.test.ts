@@ -47,7 +47,9 @@ describe("parseStoredRequest", () => {
     const r = rec({ collected: true });
     expect(parseStoredRequest(JSON.parse(JSON.stringify(r)))).toEqual(r);
     expect(parseStoredRequest({ ...r, collected: false })).not.toHaveProperty("collected");
-    expect(parseStoredRequest({ ...rec(), labelKey: null, label: "" })?.labelKey).toBeNull();
+    // Every request has a label key (reply token and reply MAC come from it, §1.4).
+    expect(parseStoredRequest({ ...rec(), labelKey: null, label: "" })).toBeNull();
+    expect(parseStoredRequest({ ...rec(), labelKey: undefined })).toBeNull();
   });
 
   it("drops unknown properties (no prototype or extra-field smuggling)", () => {
@@ -170,6 +172,15 @@ describe("export / import", () => {
     expect(() => parseImport("not json")).toThrow(/isn't valid export data/);
     expect(() => parseImport("{}")).toThrow(/incomplete or damaged/);
     expect(() => parseImport(JSON.stringify({ ...rec(), privateKey: "" }))).toThrow(/incomplete or damaged/);
+  });
+
+  it("reads export text as strictly as hush-cli does (§1.2): no duplicate or case-variant names", () => {
+    const text = exportRequest(rec());
+    // JSON.parse would take the last of each; the CLI refuses both, and so does the import.
+    expect(() => parseImport(text.replace(/^\{/, '{"id":"other",'))).toThrow(/isn't valid export data/);
+    expect(() => parseImport(text.replace(/^\{/, '{"LabelKey":"x",'))).toThrow(/isn't valid export data/);
+    expect(() => parseImport(text + " {}")).toThrow(/isn't valid export data/);
+    expect(() => parseImport("\uFEFF" + text)).toThrow(/isn't valid export data/);
   });
 
   it("re-importing the same key is allowed (idempotent)", () => {

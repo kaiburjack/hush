@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api, downloadEncrypted, safeRedirect, uploadFile } from "./api";
+import { ApiError, api, downloadEncrypted, resetRuntimeConfig, safeRedirect, uploadFile } from "./api";
 import { UiError } from "./i18n/errors";
 import { testConfig } from "./test/server";
 
@@ -42,7 +42,11 @@ let respond: (url: string, init: RequestInit) => Response | Promise<Response>;
 beforeEach(() => {
   calls = [];
   respond = validFor;
+  // Every test starts in same-origin mode (no /config.json), whatever ran before it: the runtime
+  // config is read once per page, so a test's `respond` must never answer it.
+  resetRuntimeConfig();
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+    if (url === "/config.json") return Response.json({ error: "not found" }, { status: 404 });
     calls.push({ url, init });
     return respond(url, init);
   }));
@@ -63,14 +67,15 @@ describe("api request shape", () => {
     await api.secretStatus("abc");
     respond = () => new Response(null, { status: 204 });
     await api.revokeReceipt("tok");
+    await api.deletePendingSecret("sid", "upl");
     await api.cancelRequest("rid", "mt");
     await api.revokeMySecret("sid");
     await api.cancelMyRequest("rid");
     respond = validFor;
     await api.openSecret("abc");
     await api.createSecret({ ciphertext: "c", expiresIn: 1, oneTime: true, passwordProtected: false, hasFile: false, fileSize: 0 });
-    await api.createRequest({ publicKey: "p", label: "", expiresIn: 1, responseExpiresIn: 1 });
-    await api.respondToRequest("rid", { ciphertext: "c", ephemeralPublicKey: "e", hasFile: false, fileSize: 0 });
+    await api.createRequest({ publicKey: "p", replyVerifier: "v", label: "", expiresIn: 1, responseExpiresIn: 1 });
+    await api.respondToRequest("rid", "reply-token", { ciphertext: "c", ephemeralPublicKey: "e", hasFile: false, fileSize: 0 });
     for (const c of calls) {
       const method = c.init.method ?? "GET";
       expect(headersOf(c).get("X-Hush-Client"), `${method} ${c.url}`).toBe(method === "GET" ? null : "1");
@@ -94,16 +99,21 @@ describe("api request shape", () => {
   it("puts tokens in headers, never in URLs", async () => {
     await api.receipt("rcpt-token");
     await api.requestResponse("rid", "manage-token");
+    await api.getRequest("rid", "reply-token");
+    await api.respondToRequest("rid", "reply-token", { ciphertext: "c", ephemeralPublicKey: "e", hasFile: false, fileSize: 0 }).catch(() => undefined);
     for (const c of calls) {
       expect(c.url).not.toMatch(/token/);
     }
     expect(headersOf(calls[0]!).get("X-Receipt-Token")).toBe("rcpt-token");
     expect(headersOf(calls[1]!).get("X-Request-Token")).toBe("manage-token");
+    // The responder's reply token (§1.4) on both of the responder's calls.
+    expect(headersOf(calls[2]!).get("X-Reply-Token")).toBe("reply-token");
+    expect(headersOf(calls[3]!).get("X-Reply-Token")).toBe("reply-token");
   });
 
   it("encodes ids so they can't escape their path segment", async () => {
     await api.secretStatus("../../me/secrets");
-    await api.getRequest("a/b?c#d");
+    await api.getRequest("a/b?c#d", "t");
     expect(calls[0]!.url).toBe("/api/secrets/..%2F..%2Fme%2Fsecrets");
     expect(calls[1]!.url).toBe("/api/requests/a%2Fb%3Fc%23d");
   });
@@ -234,6 +244,9 @@ describe("uploadFile (XHR)", () => {
     getResponseHeader(_name: string): string | null {
       return null;
     }
+    getAllResponseHeaders() {
+      return "";
+    }
     abort() {
       this.onabort?.();
     }
@@ -333,7 +346,7 @@ describe("response validation (W5 item 8)", () => {
     await expect(api.secretStatus("x")).resolves.toMatchObject({ ready: true });
     await expect(api.openSecret("x")).resolves.toMatchObject({ ciphertext: "AQA" });
     await expect(api.receipt("t")).resolves.toMatchObject({ status: "pending" });
-    await expect(api.getRequest("r")).resolves.toMatchObject({ status: "open" });
+    await expect(api.getRequest("r", "t")).resolves.toMatchObject({ status: "open" });
     await expect(api.requestResponse("r", "m")).resolves.toMatchObject({ status: "open" });
   });
 
@@ -376,7 +389,7 @@ describe("response validation (W5 item 8)", () => {
       status: () => api.secretStatus("x"),
       open: () => api.openSecret("x"),
       receipt: () => api.receipt("t"),
-      request: () => api.getRequest("r"),
+      request: () => api.getRequest("r", "t"),
       response: () => api.requestResponse("r", "m"),
     }[which]!;
     await rejectsShape(call());

@@ -132,10 +132,13 @@ func (m *Memory) Sweep(_ context.Context, now time.Time, limit int) ([]Record, e
 	return out, nil
 }
 
-// ScanKind visits a snapshot of the records of kind (expired-but-unswept
-// ones included); fn runs without the lock held.
-func (m *Memory) ScanKind(ctx context.Context, kind Kind, fn func(Record) error) error {
+// ScanSnapshot reads the reference record and copies the records of kind
+// (expired-but-unswept ones included) under one lock, so both are as of
+// one instant; fn runs on the copy without the lock held.
+func (m *Memory) ScanSnapshot(ctx context.Context, refKind Kind, refID string, kind Kind, fn func(Record) error) (Record, bool, error) {
 	m.mu.Lock()
+	ref, found := m.live(key{refKind, refID})
+	ref = clone(ref)
 	var snap []Record
 	for k, r := range m.recs {
 		if k.kind == kind {
@@ -145,13 +148,13 @@ func (m *Memory) ScanKind(ctx context.Context, kind Kind, fn func(Record) error)
 	m.mu.Unlock()
 	for _, r := range snap {
 		if err := ctx.Err(); err != nil {
-			return err
+			return Record{}, false, err
 		}
 		if err := fn(r); err != nil {
-			return err
+			return Record{}, false, err
 		}
 	}
-	return nil
+	return ref, found, nil
 }
 
 func (m *Memory) Ping(context.Context) error { return nil }

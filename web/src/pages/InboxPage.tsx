@@ -1,18 +1,28 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
-import { ApiError, api, type RequestResponseInfo } from "../api";
+import { api, type RequestResponseInfo } from "../api";
 import { SecretOpener } from "../components/SecretOpener";
 import { RequestImport } from "../components/requests";
 import { ErrorNotice, Notice, PageHeader, Spinner, StableLabel, StatusPill, useConfirmSwap, NeedsCrypto } from "../components/ui";
+import { DELETE_OVERRIDES } from "../i18n/errors";
 import { b64uDecode, type Bytes } from "../crypto/encoding";
 import { useI18n } from "../i18n/react";
-import { parseResponseKeyMaterial, recoverResponseKey } from "../crypto/request";
+import { parseResponseKeyMaterial, recoverResponseKey, verifyReplyMac } from "../crypto/request";
+import type { Payload } from "../crypto/envelope";
 import { formatDateTime } from "../lib/format";
-import { setStatus, waitingForReply } from "../lib/requestStatus";
-import { hasLegacyRequest, loadRequest, updateRequest } from "../lib/requestStore";
+import { isGoneAnswer as isGone, setStatus, waitingForReply } from "../lib/requestStatus";
+import { REQUESTS_CHANGED, hasLegacyRequest, loadRequest, updateRequest, type StoredRequest } from "../lib/requestStore";
 
-const isGone = (e: unknown) =>
-  e instanceof ApiError && (e.code === "not_found" || e.code === "forbidden" || e.code === "unauthorized");
+/** Same keys and token: nothing that matters to this page changed (e.g. only "collected" was set). */
+const sameKeys = (a: StoredRequest | null, b: StoredRequest | null) =>
+  a === b ||
+  (a !== null &&
+    b !== null &&
+    a.id === b.id &&
+    a.privateKey === b.privateKey &&
+    a.pqSeed === b.pqSeed &&
+    a.publicKey === b.publicKey &&
+    a.manageToken === b.manageToken);
 
 const POLL_MS = 15_000;
 
@@ -30,13 +40,36 @@ function InboxPageBody() {
   const { t, tr } = useI18n();
   // The private key lives only in this browser's localStorage (DESIGN §1.4), never in the URL.
   const [creds, setCreds] = useState(() => loadRequest(id));
-  useEffect(() => setCreds(loadRequest(id)), [id]);
-
   const [info, setInfo] = useState<RequestResponseInfo | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [linkKey, setLinkKey] = useState<Bytes | null>(null);
+  /** The reply's key material that linkKey was recovered from (its MAC covers it). */
+  const [material, setMaterial] = useState<Bytes | null>(null);
   /** "broken": the server's reply key material is malformed; "stored": our key can't use it. */
   const [keyError, setKeyError] = useState<"broken" | "stored" | null>(null);
+  // Read the stored keys again when they may have changed: another request ID, an import or a key
+  // replacement in this tab or another one. New keys start the reply key over. A record removed
+  // meanwhile (forgotten in another tab) keeps this page as it is: nothing on screen is destroyed.
+  const credsNow = useRef(creds);
+  credsNow.current = creds;
+  useEffect(() => {
+    const reload = () => {
+      const cur = credsNow.current;
+      const next = loadRequest(id);
+      if ((next === null && cur?.id === id) || sameKeys(cur, next)) return;
+      credsNow.current = next;
+      setCreds(next);
+      setKeyError(null);
+      setLinkKey(null);
+    };
+    reload();
+    window.addEventListener(REQUESTS_CHANGED, reload);
+    window.addEventListener("storage", reload);
+    return () => {
+      window.removeEventListener(REQUESTS_CHANGED, reload);
+      window.removeEventListener("storage", reload);
+    };
+  }, [id]);
   const cancelSwap = useConfirmSwap();
   const [cancelling, setCancelling] = useState(false);
 
@@ -82,7 +115,11 @@ function InboxPageBody() {
     }
     let live = true;
     (async () => recoverResponseKey(id, b64uDecode(creds.privateKey), b64uDecode(creds.pqSeed), material))().then(
-      (k) => live && setLinkKey(k),
+      (k) => {
+        if (!live) return;
+        setMaterial(material);
+        setLinkKey(k);
+      },
       () => live && setKeyError("stored"),
     );
     return () => {
@@ -135,7 +172,10 @@ function InboxPageBody() {
         </Notice>
       ) : error != null ? (
         // Re-reading the status is a GET: safe to retry by hand.
-        <ErrorNotice error={error} onRetry={refresh} />
+        // Only the revoke can end without a clear outcome (reads never do).
+        // A 404/403 reaching here came without the server's own code (a proxy's answer, see
+        // isGone): it says nothing about the request, so checking again is offered too.
+        <ErrorNotice error={error} onRetry={refresh} overrides={DELETE_OVERRIDES} retryOn={["not_found", "forbidden"]} />
       ) : !info ? (
         <Spinner label={t("inbox.checking")} />
       ) : info.status === "open" ? (
@@ -188,12 +228,17 @@ function InboxPageBody() {
           {info.fulfilledAt && <p className="field-hint">{t("inbox.replied", { date: formatDateTime(info.fulfilledAt) })}</p>}
           {keyError ? (
             <Notice tone="error">{keyError === "broken" ? t("inbox.keyBroken") : t("inbox.keyError")}</Notice>
-          ) : linkKey ? (
+          ) : linkKey && material ? (
             <SecretOpener
               secretId={info.secretId}
               linkKey={linkKey}
               subject="reply"
               onOpened={() => updateRequest(id, { collected: true })}
+              // Only someone holding the whole link can have made the reply (§1.4): its MAC is
+              // under a key from the link's label key, over this request and its key material.
+              verifyReply={(payload: Payload) =>
+                verifyReplyMac(b64uDecode(creds.labelKey), id, material, payload.replyMac)
+              }
             />
           ) : (
             <Spinner label={t("inbox.preparingKey")} />

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import type { Browser, Page } from "@playwright/test";
 import { b64uDecode, b64uEncode, concatBytes } from "../src/crypto/encoding";
 import { generateRequestKeyPair } from "../src/crypto/request";
-import { OPEN, SSO, expect, login, openFresh, test, testBytes, uniqueEmail } from "./fixtures";
+import { OPEN, SSO, expect, login, openFresh, replyAuth, test, testBytes, uniqueEmail } from "./fixtures";
 
 async function createRequest(page: Page, origin: string, label: string) {
   await page.goto(origin + "/request");
@@ -131,8 +131,12 @@ test.describe("secret requests", () => {
     expect(all).not.toContain(rec.privateKey);
     expect(all).not.toContain(rec.pqSeed);
     expect(all).not.toContain(rec.labelKey);
+    // Only the verifier goes to the server: the reply token itself never does (§1.4).
+    const auth = await replyAuth(rec.labelKey);
+    expect(all).not.toContain(auth["X-Reply-Token"]);
 
-    const pub = await (await request.get(`${OPEN}/api/requests/${id}`)).json();
+    expect((await request.get(`${OPEN}/api/requests/${id}`)).status()).toBe(404);
+    const pub = await (await request.get(`${OPEN}/api/requests/${id}`, { headers: auth })).json();
     expect(pub.label).not.toBe("");
     expect(pub.label).not.toContain("label-marker");
     expect(pub.publicKey).toBe(rec.publicKey);
@@ -339,7 +343,9 @@ test.describe("secret requests", () => {
   });
 
   test("unknown request link", async ({ page }) => {
-    await page.goto(`${OPEN}/r/AAAAAAAAAAAAAAAAAAAAAA#0123456789abcdef0123456789abcdef`);
+    // A well-formed link (fingerprint and label key), so the reply token is sent and the server
+    // answers not_found; a link without the label key is refused before anything is fetched.
+    await page.goto(`${OPEN}/r/AAAAAAAAAAAAAAAAAAAAAA#${"A".repeat(43)}.${"B".repeat(42)}A`);
     await expect(page.getByText("This request doesn't exist")).toBeVisible();
   });
 });

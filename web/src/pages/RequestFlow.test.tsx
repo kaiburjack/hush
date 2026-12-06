@@ -5,13 +5,15 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppConfig } from "../api";
 import { ConfigProvider } from "../config";
-import { b64uDecode, b64uEncode } from "../crypto/encoding";
+import { b64uDecode, b64uEncode, type Bytes } from "../crypto/encoding";
 import { sealEnvelope } from "../crypto/envelope";
 import {
   createResponseKey,
   decodeRespondFragment,
+  deriveReplyMac,
   generateRequestKeyPair,
-  openLabel,
+  openRequestLabel,
+  openRequestTexts,
   publicKeyFingerprint,
   requestPublicKeyFromPrivate,
 } from "../crypto/request";
@@ -38,6 +40,12 @@ function mount(path: string, cfg: Partial<AppConfig> = {}) {
   );
 }
 
+/**
+ * Waits for a row's phase pill to show `label`. The pill also holds every other phase label, hidden
+ * (StableLabel reserves the widest), so a plain findByText would match before the status is known.
+ */
+const findPhase = (row: HTMLElement, label: string) => within(row).findByText(label, { ignore: '[aria-hidden="true"], script, style' });
+
 async function storedRequest(id = "req_" + Math.random().toString(36).slice(2, 12)): Promise<{ rec: StoredRequest; kp: Awaited<ReturnType<typeof generateRequestKeyPair>> }> {
   const kp = await generateRequestKeyPair();
   const rec: StoredRequest = {
@@ -47,7 +55,7 @@ async function storedRequest(id = "req_" + Math.random().toString(36).slice(2, 1
     pqSeed: b64uEncode(kp.pqSeed),
     publicKey: b64uEncode(kp.publicKey),
     manageToken: "manage-token-0123456789",
-    labelKey: null,
+    labelKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     label: "VPN secret",
     createdAt: new Date().toISOString(),
     expiresAt: new Date(Date.now() + 86400e3).toISOString(),
@@ -92,7 +100,7 @@ describe("RequestCreatePage", () => {
     expect(JSON.stringify(srv.calls)).not.toContain(rec.pqSeed);
     expect(JSON.stringify(srv.calls)).not.toContain(rec.privateKey);
     expect(rec).toMatchObject({ label: "the prod DB password", manageToken: "mt-secret-token-123456", publicKey: body.publicKey });
-    expect(await openLabel(body.label, b64uDecode(rec.labelKey!))).toBe("the prod DB password");
+    expect(await openRequestTexts(body.label, (body as { note?: string }).note, b64uDecode(rec.labelKey!))).toEqual({ label: "the prod DB password", note: "" });
 
     // The link to send pins the public key and carries the label key, nothing else.
     const link = new URL((screen.getByLabelText("Link to send") as HTMLInputElement).value);
@@ -123,8 +131,8 @@ describe("RequestCreatePage", () => {
     mount("/request");
     const first = await screen.findByRole("listitem", { name: "first" });
     const second = screen.getByRole("listitem", { name: "second" });
-    expect(await within(first).findByText("Awaiting secret")).toBeTruthy();
-    expect(within(second).getByText("Collected")).toBeTruthy();
+    expect(await findPhase(first, "Awaiting secret")).toBeTruthy();
+    expect(await findPhase(second, "Collected")).toBeTruthy();
     expect(within(second).getByText("Reply opened in this browser")).toBeTruthy();
     // Manage token goes in a header; a collected request is not looked up again.
     const statusCall = srv.calls.find((c) => c.url.endsWith("/req_listed01/response"))!;
@@ -136,7 +144,7 @@ describe("RequestCreatePage", () => {
     await userEvent.click(within(first).getByRole("button", { name: "Revoke" }));
     expect(document.activeElement).toBe(within(first).getByRole("button", { name: "Revoke request" }));
     await userEvent.click(within(first).getByRole("button", { name: "Revoke request" }));
-    expect(await within(first).findByText("Revoked")).toBeTruthy();
+    expect(await findPhase(first, "Revoked")).toBeTruthy();
     expect(loadRequest("req_listed01")?.cancelled).toBe(true);
     // Focus is not lost: it returns to the row's trigger.
     expect(document.activeElement?.textContent).toBe("Forget");
@@ -153,7 +161,7 @@ describe("RequestCreatePage", () => {
     saveRequest(a.rec);
     mount("/request");
     const row = await screen.findByRole("listitem", { name: "VPN secret" });
-    expect(await within(row).findByText("Removed")).toBeTruthy();
+    expect(await findPhase(row, "Removed")).toBeTruthy();
     expect(within(row).queryByRole("link", { name: "Open inbox" })).toBeNull();
   });
 
@@ -164,7 +172,7 @@ describe("RequestCreatePage", () => {
     srv.on("PUT /api/requests/req_replace01/key", () => new Response(null, { status: 204 }));
     mount("/request");
     const row = await screen.findByRole("listitem", { name: "VPN secret" });
-    await within(row).findByText("Awaiting secret");
+    await findPhase(row, "Awaiting secret");
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
     });
@@ -185,7 +193,7 @@ describe("RequestCreatePage", () => {
     });
     mount("/request");
     const row = await screen.findByRole("listitem", { name: "VPN secret" });
-    await within(row).findByText("Awaiting secret");
+    await findPhase(row, "Awaiting secret");
     await userEvent.click(within(row).getByRole("button", { name: "Replace key pair" }));
     await userEvent.click(within(row).getByRole("button", { name: "Replace keys" }));
     expect(await within(row).findByText(/didn't accept the new key/)).toBeTruthy();
@@ -208,7 +216,7 @@ describe("RequestCreatePage", () => {
     });
     mount("/request");
     const row = await screen.findByRole("listitem", { name: "VPN secret" });
-    await within(row).findByText("Awaiting secret");
+    await findPhase(row, "Awaiting secret");
     await userEvent.click(within(row).getByRole("button", { name: "Replace key pair" }));
     await userEvent.click(within(row).getByRole("button", { name: "Replace keys" }));
     expect(await within(row).findByText(/New keys are in place/)).toBeTruthy();
@@ -244,12 +252,12 @@ describe("RequestCreatePage", () => {
     expect(empty.label).not.toBe("");
     expect(empty.labelKey.length).toBe(32);
     expect(empty.note).toBe("");
-    expect(await openLabel(empty.label, empty.labelKey)).toBe("");
+    expect(await openRequestLabel(empty.label, empty.labelKey)).toBe("");
     // A wrong key can't open it: the server can't replace the label with its own.
     const other = await sealRequestText("", "");
-    await expect(openLabel(empty.label, other.labelKey)).rejects.toThrow();
+    await expect(openRequestLabel(empty.label, other.labelKey)).rejects.toThrow();
     const withNote = await sealRequestText("label", "note");
-    expect(await openLabel(withNote.note, withNote.labelKey)).toBe("note");
+    expect(await openRequestTexts(withNote.label, withNote.note, withNote.labelKey)).toEqual({ label: "label", note: "note" });
 
     const { rec } = await storedRequest("req_sealed01");
     const link = await respondLink({ ...rec, labelKey: b64uEncode(empty.labelKey) }, "https://h.example");
@@ -359,13 +367,43 @@ describe("InboxPage", () => {
     const { rec, kp } = await storedRequest("req_reply001");
     saveRequest(rec);
     const { linkKey, responseKeyMaterial } = await createResponseKey(rec.id, kp.publicKey);
-    const { envelope } = await sealEnvelope({ v: 1, type: "text", text: "the answer" }, linkKey);
+    const replyMac = await deriveReplyMac(b64uDecode(rec.labelKey), rec.id, responseKeyMaterial);
+    const { envelope } = await sealEnvelope({ v: 1, type: "text", text: "the answer", replyMac }, linkKey);
     srv.on("GET /api/requests/req_reply001/response", { status: "fulfilled", secretId: "resp_secret1", ephemeralPublicKey: b64uEncode(responseKeyMaterial), fulfilledAt: "2026-01-01T00:00:00Z" });
     srv.on("GET /api/secrets/resp_secret1", { id: "resp_secret1", oneTime: true, hasFile: false, fileSize: 0, passwordProtected: false, expiresAt: "2030-01-01T00:00:00Z", ready: true });
     srv.on("POST /api/secrets/resp_secret1/open", { ciphertext: b64uEncode(envelope), oneTime: true, hasFile: false, fileSize: 0, passwordProtected: false, downloadUrl: null, downloadToken: null });
     mount("/inbox/req_reply001");
     await userEvent.click(await screen.findByRole("button", { name: "Reveal reply" }));
     expect((await screen.findByLabelText("Secret content")).textContent).toBe("the answer");
+    expect(loadRequest(rec.id)?.collected).toBe(true);
+  });
+
+  // §1.4: a reply the requester's key opens, but without a valid MAC under the link's label key
+  // (made by someone who had only the request ID, or swapped in by the server), is never shown.
+  it.each([
+    ["no MAC", async () => undefined],
+    ["a MAC under another label key", async (_lk: Bytes, id: string, m: Bytes) => deriveReplyMac(new Uint8Array(32).fill(9), id, m)],
+    ["a MAC for another request", async (lk: Bytes, _id: string, m: Bytes) => deriveReplyMac(lk, "req_another1", m)],
+    ["a MAC over other key material", async (lk: Bytes, id: string, m: Bytes) => deriveReplyMac(lk, id, Uint8Array.from(m, (b, i) => (i === 5 ? b ^ 1 : b)))],
+    ["a malformed MAC", async () => "not-a-mac"],
+    ["a MAC that isn't a string", async () => 42 as unknown as string],
+  ])("refuses a reply with %s: nothing of it is shown", async (_n, mac) => {
+    const { rec, kp } = await storedRequest("req_forged01");
+    saveRequest(rec);
+    const { linkKey, responseKeyMaterial } = await createResponseKey(rec.id, kp.publicKey);
+    const replyMac = await mac(b64uDecode(rec.labelKey), rec.id, responseKeyMaterial);
+    const payload = { v: 1, type: "text", text: "attacker-chosen password", ...(replyMac === undefined ? {} : { replyMac }) };
+    const { envelope } = await sealEnvelope(payload as Parameters<typeof sealEnvelope>[0], linkKey);
+    srv.on("GET /api/requests/req_forged01/response", { status: "fulfilled", secretId: "resp_forged1", ephemeralPublicKey: b64uEncode(responseKeyMaterial), fulfilledAt: null });
+    srv.on("GET /api/secrets/resp_forged1", { id: "resp_forged1", oneTime: true, hasFile: false, fileSize: 0, passwordProtected: false, expiresAt: "2030-01-01T00:00:00Z", ready: true });
+    srv.on("POST /api/secrets/resp_forged1/open", { ciphertext: b64uEncode(envelope), oneTime: true, hasFile: false, fileSize: 0, passwordProtected: false, downloadUrl: null, downloadToken: null });
+    mount("/inbox/req_forged01");
+    await userEvent.click(await screen.findByRole("button", { name: "Reveal reply" }));
+    expect(await screen.findByText("This reply can't be verified")).toBeTruthy();
+    expect(screen.getByText(/may be forged/)).toBeTruthy();
+    expect(screen.queryByText(/attacker-chosen/)).toBeNull();
+    expect(screen.queryByLabelText("Secret content")).toBeNull();
+    // Handed out by the server all the same (a one-time secret): the inbox doesn't offer it again.
     expect(loadRequest(rec.id)?.collected).toBe(true);
   });
 

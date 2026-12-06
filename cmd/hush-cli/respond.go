@@ -91,6 +91,7 @@ type respondResp struct {
 // must send the very same ciphertext and key material.
 type sealedReply struct {
 	body    respondBody
+	auth    map[string]string // X-Reply-Token
 	file    *os.File
 	meta    hushcrypto.FilePayload
 	keys    hushcrypto.Keys
@@ -180,7 +181,7 @@ func cmdRespond(ctx context.Context, args []string, e env) error {
 	}
 	showRequest(e, pr, label, note)
 
-	r, err := sealReply(e, sc, link.id, pub, *pr.KeyVersion, file, *fileF)
+	r, err := sealReply(e, sc, link, pub, *pr.KeyVersion, file, *fileF)
 	if err != nil {
 		return err
 	}
@@ -194,7 +195,7 @@ func cmdRespond(ctx context.Context, args []string, e env) error {
 	}
 	// One manual retry, only if the request is provably still open: then the
 	// first attempt did not fulfil it (fulfilment is atomic on the server).
-	again, gerr := getPublicRequest(ctx, c, link.id)
+	again, gerr := getPublicRequest(ctx, c, link.id, link.labelKey)
 	switch {
 	case gerr != nil:
 		return serverErr("%s: %v. Checking the request failed too (%v), so nothing was resent; ask the requester whether the reply arrived", cmd, err, gerr)
@@ -222,11 +223,13 @@ func cmdRespond(ctx context.Context, args []string, e env) error {
 // link's fingerprint (all 256 bits, constant time).
 func fetchVerifiedRequest(ctx context.Context, c *client, link requestLinkParts) (publicRequest, []byte, error) {
 	const cmd = "respond"
-	pr, err := getPublicRequest(ctx, c, link.id)
+	pr, err := getPublicRequest(ctx, c, link.id, link.labelKey)
 	if err != nil {
 		var ae *apiError
 		if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
-			return pr, nil, &cliError{exitClosed, cmd + ": request not found — it may have expired or been revoked"}
+			// The server answers the same for an unknown request and for a
+			// reply token that doesn't match (a damaged label key).
+			return pr, nil, &cliError{exitClosed, cmd + ": request not found — it may have expired or been revoked, or the link is damaged; ask the requester for the whole link"}
 		}
 		return pr, nil, asCLI(err)
 	}
@@ -261,42 +264,13 @@ func fetchVerifiedRequest(ctx context.Context, c *client, link requestLinkParts)
 	return pr, pub, nil
 }
 
-// openRequestTexts decrypts the label and note with the link's label key.
-// The label must be there (every request seals one, even an empty one) and
-// both must open: a label or note the server swapped in or added fails here,
-// and nothing is shown.
+// openRequestTexts decrypts the label and note with the link's label key and
+// checks their binding (openSealedRequestTexts): a label or note the server
+// swapped, dropped or added fails here, and nothing is shown.
 func openRequestTexts(pr publicRequest, labelKey []byte) (label, note string, err error) {
-	const msg = "respond: refusing to reply: the request's label or note does not decrypt with the key in the link. The link may be incomplete, or the server changed the text; ask the requester for a new link"
-	open := func(ct string) (string, bool) {
-		env, err := hushcrypto.DecodeB64Strict(ct)
-		if err != nil {
-			return "", false
-		}
-		plain, _, err := hushcrypto.OpenEnvelope(env, labelKey, "")
-		if err != nil {
-			return "", false
-		}
-		p, err := hushcrypto.ParsePayload(plain)
-		if err != nil {
-			return "", false
-		}
-		t, ok := p.(*hushcrypto.TextPayload)
-		if !ok {
-			return "", false
-		}
-		return t.Text, true
-	}
-	var ok bool
-	if pr.Label == "" {
-		return "", "", cryptoErr("%s", msg)
-	}
-	if label, ok = open(pr.Label); !ok {
-		return "", "", cryptoErr("%s", msg)
-	}
-	if pr.Note != "" {
-		if note, ok = open(pr.Note); !ok {
-			return "", "", cryptoErr("%s", msg)
-		}
+	label, note, err = openSealedRequestTexts(pr.Label, pr.Note, labelKey)
+	if err != nil {
+		return "", "", cryptoErr("respond: refusing to reply: the request's label or note does not decrypt with the key in the link. The link may be incomplete, or the server changed the text; ask the requester for a new link")
 	}
 	return label, note, nil
 }
@@ -321,20 +295,30 @@ func showRequest(e env, pr publicRequest, label, note string) {
 
 // sealReply reads the reply (text from stdin, or a file) and encrypts it to
 // the request's key: CreateResponseKey gives the reply's link key and the key
-// material the requester needs.
-func sealReply(e env, sc serverConfig, id string, pub []byte, keyVersion int, file *os.File, fileName string) (*sealedReply, error) {
+// material the requester needs. The payload carries the reply MAC under the
+// link's label key (§1.4 "Reply authorisation"), which the requester checks.
+func sealReply(e env, sc serverConfig, link requestLinkParts, pub []byte, keyVersion int, file *os.File, fileName string) (*sealedReply, error) {
 	const cmd = "respond"
+	id := link.id
 	linkKey, material, err := hushcrypto.CreateResponseKey(nil, id, pub)
 	if err != nil {
 		return nil, cryptoErr("%s: %v", cmd, err)
 	}
-	r := &sealedReply{file: file}
-	var payload []byte
-	// A reply gets the full limit even when sent signed out.
-	maxEnv := sc.Limits.MaxSecretBytes
-	if sc.Limits.MaxSecretBytesSignedIn > 0 {
-		maxEnv = sc.Limits.MaxSecretBytesSignedIn
+	macBytes, err := hushcrypto.ReplyMAC(link.labelKey, id, material)
+	if err != nil {
+		return nil, cryptoErr("%s: %v", cmd, err)
 	}
+	mac := hushcrypto.B64.EncodeToString(macBytes)
+	auth, err := replyTokenHeader(link.labelKey)
+	if err != nil {
+		return nil, cryptoErr("%s: %v", cmd, err)
+	}
+	r := &sealedReply{file: file, auth: auth}
+	var payload []byte
+	// A reply has the caller's limit, as any secret: /api/config's
+	// maxSecretBytes for this caller (the anonymous limit unless an API
+	// token is set).
+	maxEnv := sc.Limits.MaxSecretBytes
 	if file == nil {
 		limit := maxEnv
 		if limit <= 0 {
@@ -355,7 +339,7 @@ func sealReply(e env, sc serverConfig, id string, pub []byte, keyVersion int, fi
 		case !utf8.Valid(text):
 			return nil, usageErr("%s: stdin is not UTF-8 text; use --file for binary data", cmd)
 		}
-		if payload, err = (hushcrypto.TextPayload{Text: string(text)}).Marshal(); err != nil {
+		if payload, err = (hushcrypto.TextPayload{Text: string(text), ReplyMAC: mac}).Marshal(); err != nil {
 			return nil, usageErr("%s: %v", cmd, err)
 		}
 	} else {
@@ -365,7 +349,7 @@ func sealReply(e env, sc serverConfig, id string, pub []byte, keyVersion int, fi
 		}
 		r.meta = hushcrypto.FilePayload{
 			Name: filepath.Base(fileName), Mime: mimeType(fileName), Size: st.Size(),
-			ChunkSize: hushcrypto.DefaultChunkSize, Nonce: hushcrypto.NewFileNonce(),
+			ChunkSize: hushcrypto.DefaultChunkSize, Nonce: hushcrypto.NewFileNonce(), ReplyMAC: mac,
 		}
 		r.encSize = hushcrypto.EncryptedSize(r.meta.Size, r.meta.ChunkSize)
 		if sc.Limits.MaxFileBytes > 0 && r.encSize > sc.Limits.MaxFileBytes {
@@ -392,8 +376,12 @@ func sealReply(e env, sc serverConfig, id string, pub []byte, keyVersion int, fi
 }
 
 // errUploadFailed marks a reply whose record exists but whose file did not
-// arrive (not an unknown outcome: the POST itself succeeded).
-type errUploadFailed struct{ err error }
+// arrive (not an unknown outcome: the POST itself succeeded). withdrawn: the
+// unfinished reply was deleted again, so the request is open.
+type errUploadFailed struct {
+	err       error
+	withdrawn bool
+}
 
 func (e *errUploadFailed) Error() string { return e.err.Error() }
 func (e *errUploadFailed) Unwrap() error { return e.err }
@@ -402,17 +390,19 @@ func (e *errUploadFailed) Unwrap() error { return e.err }
 // file, if any.
 func postReply(ctx context.Context, c *client, id string, r *sealedReply, log io.Writer) error {
 	var res respondResp
-	if err := c.call(ctx, request{method: http.MethodPost, path: requestPath(id, "/response"), json: r.body}, &res); err != nil {
+	if err := c.call(ctx, request{method: http.MethodPost, path: requestPath(id, "/response"), headers: r.auth, json: r.body}, &res); err != nil {
 		return err
 	}
 	if r.file == nil {
 		return nil
 	}
 	if res.UploadToken == nil || !secretIDRe.MatchString(res.SecretID) {
-		return &errUploadFailed{serverErr("the server did not return an upload token for the file")}
+		return &errUploadFailed{err: serverErr("the server did not return an upload token for the file")}
 	}
 	if err := upload(ctx, c, res.SecretID, *res.UploadToken, r.file, r.meta, r.keys, r.encSize, log); err != nil {
-		return &errUploadFailed{err}
+		// Withdraw the unfinished reply (as the web app's "Start over"): the
+		// request reopens at once instead of after the upload window.
+		return &errUploadFailed{err: err, withdrawn: discardPending(ctx, c, res.SecretID, *res.UploadToken)}
 	}
 	return nil
 }
@@ -437,6 +427,13 @@ func replyError(err error, triedRetry bool) error {
 	var ae *apiError
 	var uf *errUploadFailed
 	switch {
+	case errors.As(err, &uf) && uf.withdrawn:
+		cause := uf.err
+		if errors.Is(cause, context.Canceled) {
+			cause = errors.New("interrupted")
+		}
+		return withNote(serverErr("%s: the reply's file did not arrive: %v", cmd, cause),
+			" The unfinished reply was withdrawn, so the request is open again: run respond again with the same link.")
 	case errors.As(err, &uf):
 		return serverErr("%s: the reply was registered, but its file did not arrive: %v. The requester cannot open it yet; the request reopens if the file never arrives (after about an hour, depending on the server), then run respond again with the same link", cmd, uf.err)
 	case errors.As(err, &ae) && (ae.Code == "key_changed" || ae.Status == http.StatusPreconditionFailed):

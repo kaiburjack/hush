@@ -16,6 +16,8 @@ import {
   validateSecretStatus,
 } from "./lib/validate";
 import { UiError } from "./i18n/errors";
+import { RUNTIME_CONFIG_URL, apiBase, apiUrl, credentialsFor, parseApiUrl, setApiBase } from "./lib/apiBase";
+import { BUILD_HEADER, buildWatcher, observeBuild } from "./lib/buildWatch";
 
 export interface User {
   email: string;
@@ -68,7 +70,14 @@ export const DEFAULT_UI: UIFlags = {
 export interface AppConfig {
   appName: string;
   logoUrl: string | null;
-  theme: { primary?: string; accent?: string; mode?: "system" | "light" | "dark"; customCss?: string | null };
+  theme: {
+    primary?: string;
+    accent?: string;
+    mode?: "system" | "light" | "dark";
+    /** Absolute (on the API) when the UI is hosted separately. */
+    customCss?: string | null;
+    faviconUrl?: string | null;
+  };
   footer: string | null;
   auth: {
     enabled: boolean;
@@ -104,6 +113,8 @@ export interface AppConfig {
   user: User | null;
   /** Base for generated share links (split deployments). Null: the browser origin. */
   linksUrl?: string | null;
+  /** The API's own origin (public_url), when the server has one. */
+  apiUrl?: string | null;
   policy: Policy;
   ui: UIFlags;
   /** Server I/O deadlines; the client waits a little longer than these (W1). */
@@ -444,7 +455,7 @@ export interface CallOptions {
 }
 
 /** One HTTP attempt with a deadline (AbortController); the deadline covers reading the body too. */
-async function attempt<T>(method: string, path: string, opts: CallOptions): Promise<T> {
+async function attempt<T>(method: string, url: string, opts: CallOptions): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", ...opts.headers };
   if (method !== "GET" && method !== "HEAD") Object.assign(headers, CLIENT_HEADER);
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
@@ -462,21 +473,25 @@ async function attempt<T>(method: string, path: string, opts: CallOptions): Prom
       : opts.signal?.aborted
         ? cancelled()
         : new ApiError(0, "network", "Can't reach the server. Check your connection and try again.");
+  // A write in flight (its answer may be the only copy of a new link): no reload until it's done.
+  const release = method === "GET" || method === "HEAD" ? null : buildWatcher().hold();
   try {
     if (opts.signal?.aborted) throw cancelled();
     let res: Response;
     try {
-      res = await fetch(path, {
+      res = await fetch(url, {
         method,
         headers,
         body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-        credentials: "same-origin",
+        credentials: credentialsFor(url),
         cache: "no-store",
+        referrerPolicy: "no-referrer",
         signal: ac.signal,
       });
     } catch {
       throw failed();
     }
+    observeBuild(res.headers.get(BUILD_HEADER));
     let text: string;
     try {
       text = await res.text();
@@ -489,11 +504,12 @@ async function attempt<T>(method: string, path: string, opts: CallOptions): Prom
     try {
       return JSON.parse(text) as T;
     } catch {
-      throw unexpectedResponse(`${method} ${path}: not JSON`);
+      throw unexpectedResponse(`${method} ${url}: not JSON`);
     }
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", onAbort);
+    release?.();
   }
 }
 
@@ -502,11 +518,11 @@ async function attempt<T>(method: string, path: string, opts: CallOptions): Prom
  * times, on network errors and 429/502/503/504. Everything else (create, open, codes, deletes,
  * replies, key replacement) is never retried automatically: a lost answer may hide a success.
  */
-async function call<T>(method: string, path: string, opts: CallOptions = {}): Promise<T> {
+async function call<T>(method: string, path: string, opts: CallOptions = {}, url = apiUrl(path)): Promise<T> {
   const retries = method === "GET" ? MAX_RETRIES : 0;
   for (let n = 0; ; n++) {
     try {
-      return await attempt<T>(method, path, opts);
+      return await attempt<T>(method, url, opts);
     } catch (e) {
       if (n >= retries || !isRetryable(e)) throw e;
       const delay = retryDelay(n, (e as ApiError).retryAfter);
@@ -538,8 +554,113 @@ export function safeRedirect(url: string, origin = pageOrigin()): boolean {
   return absolute || u.origin === origin;
 }
 
+/* ---------- Runtime config: a separately hosted UI (README "Hosting the UI separately") ---------- */
+
+let runtimeLoad: Promise<void> | null = null;
+let runtimeReady = false;
+
+/**
+ * Reads /config.json (next to index.html) once and sets the API origin from its `apiUrl`.
+ * A 404/410, an answer that isn't JSON (a static host's SPA fallback page), or no `apiUrl`:
+ * same-origin mode, exactly as without the file. An invalid `apiUrl` fails closed
+ * (boot.badRuntimeConfig): API calls never go anywhere unexpected. A failure isn't remembered,
+ * so "Try again" reads the file again.
+ */
+export function loadRuntimeConfig(): Promise<void> {
+  runtimeLoad ??= readRuntimeConfig().then(
+    () => {
+      runtimeReady = true;
+    },
+    (e: unknown) => {
+      runtimeLoad = null;
+      throw e;
+    },
+  );
+  return runtimeLoad;
+}
+
+/** Tests: forget the runtime config (back to same-origin mode). */
+export function resetRuntimeConfig() {
+  runtimeLoad = null;
+  runtimeReady = false;
+  setApiBase(null);
+}
+
+/** Reads the runtime config, retried like any idempotent GET (network errors, 429/502/503/504). */
+async function readRuntimeConfig(): Promise<void> {
+  for (let n = 0; ; n++) {
+    try {
+      return await readRuntimeConfigOnce();
+    } catch (e) {
+      if (n >= MAX_RETRIES || !isRetryable(e)) throw e;
+      const delay = retryDelay(n, (e as ApiError).retryAfter);
+      if (delay === null) throw e;
+      await sleep(delay);
+    }
+  }
+}
+
+async function readRuntimeConfigOnce(): Promise<void> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), apiDeadlineMs());
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(RUNTIME_CONFIG_URL, {
+      headers: { Accept: "application/json" },
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: ac.signal,
+    });
+    text = await res.text();
+  } catch {
+    throw ac.signal.aborted ? timedOut() : new ApiError(0, "network", "Can't reach the server. Check your connection and try again.");
+  } finally {
+    clearTimeout(timer);
+  }
+  if (res.status === 404 || res.status === 410) return setApiBase(null);
+  if (!res.ok) throw errorFromBody(res.status, text, res.headers.get("Retry-After"));
+  if (!/\bjson\b/i.test(res.headers.get("Content-Type") ?? "")) return setApiBase(null);
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    throw new UiError("boot.badRuntimeConfig");
+  }
+  if (typeof doc !== "object" || doc === null || Array.isArray(doc)) throw new UiError("boot.badRuntimeConfig");
+  const raw = (doc as { apiUrl?: unknown }).apiUrl;
+  if (raw === undefined || raw === null || raw === "") return setApiBase(null);
+  const origin = parseApiUrl(raw);
+  if (!origin) throw new UiError("boot.badRuntimeConfig");
+  setApiBase(origin);
+}
+
+/**
+ * /api/config, after the runtime config. Until /config.json has been read, the same-origin
+ * request starts alongside it, so the default (embedded) UI pays no extra round trip; it is
+ * dropped when the file names another API origin.
+ */
+async function loadConfig(): Promise<AppConfig> {
+  let early: Promise<unknown> | null = null;
+  const ac = new AbortController();
+  if (!runtimeReady && !apiBase()) {
+    // Pinned to the page's origin: a retry must not go to an API origin learned meanwhile.
+    early = call<unknown>("GET", "/api/config", { signal: ac.signal }, "/api/config");
+    early.catch(() => undefined);
+  }
+  try {
+    await loadRuntimeConfig();
+  } catch (e) {
+    ac.abort();
+    throw e;
+  }
+  if (early && !apiBase()) return validateConfig<AppConfig>(await early);
+  ac.abort();
+  return validateConfig<AppConfig>(await call<unknown>("GET", "/api/config"));
+}
+
 export const api = {
-  config: () => call<unknown>("GET", "/api/config").then((v) => validateConfig<AppConfig>(v)),
+  config: loadConfig,
 
   createSecret: (body: CreateSecretRequest) =>
     call<unknown>("POST", "/api/secrets", { body }).then((v) => validateCreateSecret<CreateSecretResponse>(v)),
@@ -564,6 +685,9 @@ export const api = {
   receipt: (token: string) =>
     call<unknown>("GET", "/api/receipts", { headers: { "X-Receipt-Token": token } }).then((v) => validateReceipt<Receipt>(v)),
   revokeReceipt: (token: string) => call<void>("DELETE", "/api/receipts", { headers: { "X-Receipt-Token": token } }),
+  /** Deletes a file secret with its upload token (its creator's "Start over"; no receipt needed). */
+  deletePendingSecret: (id: string, uploadToken: string) =>
+    call<void>("DELETE", `/api/secrets/${enc(id)}`, { headers: { "X-Upload-Token": uploadToken } }),
 
   requestCode: (id: string, email: string) => call<unknown>("POST", `/api/secrets/${enc(id)}/code`, { body: { email } }),
   verifyCode: (id: string, email: string, code: string) =>
@@ -571,6 +695,8 @@ export const api = {
 
   createRequest: (body: {
     publicKey: string;
+    /** b64u(SHA-256(reply token)): the server checks the responder's X-Reply-Token against it (§1.4). */
+    replyVerifier: string;
     label: string;
     note?: string;
     notify?: boolean;
@@ -579,14 +705,18 @@ export const api = {
   }) => call<unknown>("POST", "/api/requests", { body }).then((v) => validateCreateRequest<CreateRequestResponse>(v)),
   replaceRequestKey: (id: string, manageToken: string, publicKey: string) =>
     call<void>("PUT", `/api/requests/${enc(id)}/key`, { body: { publicKey }, headers: { "X-Request-Token": manageToken } }),
-  getRequest: (id: string) =>
-    call<unknown>("GET", `/api/requests/${enc(id)}`).then((v) => validatePublicRequest<PublicRequest>(v)),
+  /** replyToken: derived from the link's label key; without it the server answers not_found (§1.4). */
+  getRequest: (id: string, replyToken: string) =>
+    call<unknown>("GET", `/api/requests/${enc(id)}`, { headers: { "X-Reply-Token": replyToken } }).then((v) =>
+      validatePublicRequest<PublicRequest>(v),
+    ),
   respondToRequest: (
     id: string,
+    replyToken: string,
     /** keyVersion: from the same fetch that supplied the public key (servers that send one). */
     body: { ciphertext: string; ephemeralPublicKey: string; hasFile: boolean; fileSize: number; keyVersion?: number },
   ) =>
-    call<unknown>("POST", `/api/requests/${enc(id)}/response`, { body }).then((v) =>
+    call<unknown>("POST", `/api/requests/${enc(id)}/response`, { body, headers: { "X-Reply-Token": replyToken } }).then((v) =>
       validateRespond<{ secretId: string; uploadToken: string | null }>(v),
     ),
   requestResponse: (id: string, manageToken: string) =>
@@ -615,7 +745,8 @@ export const api = {
       const res = await fetch(logoutUrl, {
         method: "POST",
         headers: { ...CLIENT_HEADER, Accept: "application/json" },
-        credentials: "same-origin",
+        credentials: credentialsFor(logoutUrl),
+        referrerPolicy: "no-referrer",
         redirect: "manual",
         signal: ac.signal,
       });
@@ -665,10 +796,12 @@ export function uploadFile(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
     let cause: "timeout" | "cancelled" | null = null;
+    const release = buildWatcher().hold();
     const done = (err?: ApiError) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      release();
       signal?.removeEventListener("abort", onAbort);
       if (err) reject(err);
       else resolve();
@@ -688,7 +821,11 @@ export function uploadFile(
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    xhr.open("PUT", `/api/secrets/${enc(secretId)}/file`);
+    const url = apiUrl(`/api/secrets/${enc(secretId)}/file`);
+    xhr.open("PUT", url);
+    // A separately hosted UI: the API is another origin (the upload token authorizes; the
+    // session cookie rides along as on every other API call).
+    if (credentialsFor(url) === "include") xhr.withCredentials = true;
     xhr.setRequestHeader("X-Hush-Client", "1");
     xhr.setRequestHeader("X-Upload-Token", uploadToken);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
@@ -702,12 +839,26 @@ export function uploadFile(
     xhr.onabort = () => done(cause === "timeout" ? timedOut() : cancelled());
     xhr.ontimeout = () => done(timedOut());
     xhr.onload = () => {
+      observeBuild(xhrHeader(xhr, BUILD_HEADER));
       if (xhr.status >= 200 && xhr.status < 300) done();
       else done(errorFromBody(xhr.status, xhr.responseText, xhr.getResponseHeader("Retry-After")));
     };
     watch(transferIdleMs());
     xhr.send(body);
   });
+}
+
+/**
+ * One response header of an XHR, or null. Read from getAllResponseHeaders(): getResponseHeader()
+ * logs a console error for a cross-origin header the server didn't expose (an older API).
+ */
+function xhrHeader(xhr: XMLHttpRequest, name: string): string | null {
+  const want = name.toLowerCase();
+  for (const line of xhr.getAllResponseHeaders().split(/\r?\n/)) {
+    const i = line.indexOf(":");
+    if (i > 0 && line.slice(0, i).trim().toLowerCase() === want) return line.slice(i + 1).trim();
+  }
+  return null;
 }
 
 /**
@@ -792,8 +943,9 @@ export async function downloadEncrypted(
   let res: Response;
   try {
     res = await fetch(url, {
-      credentials: "same-origin",
+      credentials: credentialsFor(url),
       cache: "no-store",
+      referrerPolicy: "no-referrer",
       headers: token ? { "X-Download-Token": token } : undefined,
       signal: ac.signal,
     });
@@ -807,6 +959,8 @@ export async function downloadEncrypted(
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }
+  // (A download runs only while its file secret is revealed, which holds off reloads already.)
+  observeBuild(res.headers.get(BUILD_HEADER));
   if (!res.ok) throw await toApiError(res);
   if (!res.body) {
     ac.abort();

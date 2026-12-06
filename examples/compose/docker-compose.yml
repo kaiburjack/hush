@@ -82,17 +82,24 @@ services:
     image: cgr.dev/chainguard/valkey:latest@sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d
     user: "65532:65532"
     # noeviction + maxmemory: never drop Hush's records silently; refuse writes
-    # instead when full. AOF: survive restarts. Auth via ACL file (hashed
-    # password, least-privilege user); the password never appears in argv.
+    # instead when full. maxmemory is half of mem_limit (256m): an AOF rewrite
+    # forks Valkey, and copy-on-write can duplicate every page written while
+    # it runs (the Helm chart uses the same 50% default). AOF with
+    # appendfsync always: every acknowledged write (also a one-time secret's
+    # "opened") is on disk and survives a power loss, like SQLite's
+    # synchronous=FULL. Auth via ACL file (hashed password, least-privilege
+    # user); the password never appears in argv.
     command:
       - --aclfile
       - /run/secrets/valkey_acl
       - --maxmemory
-      - 192mb
+      - 128mb
       - --maxmemory-policy
       - noeviction
       - --appendonly
       - "yes"
+      - --appendfsync
+      - always
       - --dir
       - /data
       # Protected mode refuses all non-local clients while `default` has no

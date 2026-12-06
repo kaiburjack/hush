@@ -105,8 +105,10 @@ export function pageOrigin(): string {
 }
 
 /**
- * The server's download location, only if it is a same-origin path under /api/secrets/.
- * Returns the normalized path (with query) to request, or null.
+ * The server's download location, only if it is a path under /api/secrets/ on `origin` (the
+ * API's origin: the page's own unless the UI is hosted separately). Relative values resolve
+ * against `origin`; any other origin is refused. Returns the normalized path (with query) to
+ * request on that origin, or null.
  */
 export function safeDownloadPath(url: unknown, origin = pageOrigin()): string | null {
   if (typeof url !== "string" || url === "" || UNSAFE_URL_CHARS.test(url)) return null;

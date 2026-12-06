@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -48,8 +47,15 @@ type Server struct {
 	index   []byte
 	indexA  *staticAsset
 	assets  map[string]*staticAsset
-	mux     *http.ServeMux
-	handler http.Handler
+	// buildID identifies the embedded UI bundle (X-Hush-Build, /api/config).
+	buildID string
+	// htmlCC: the shell's Cache-Control on ID-free pages; idCC on every
+	// other page (private, never stored by shared caches).
+	htmlCC, idCC string
+	mux          *http.ServeMux
+	// patterns: every pattern registered on mux, in order (routes).
+	patterns []string
+	handler  http.Handler
 	// limiter: state-changing / credentialed requests; reqLimiter: every
 	// API request; tokenLimit: per API token (all nil when rate limiting
 	// is off).
@@ -140,6 +146,8 @@ func New(o Options) (*Server, error) {
 		return nil, err
 	}
 	s.auth.SetSecureFunc(s.secureRequest)
+	s.auth.SetFrontend(s.cfg.FrontendURL, s.cfg.CORSOrigins(), s.cfg.CrossSiteOrigin() != "")
+	s.configWarnings()
 	s.mailer = o.Mailer
 	if s.mailer == nil && s.cfg.SMTP.Enabled() {
 		m := mail.New(s.cfg.SMTP, s.cfg.Theme.AppName)
@@ -152,25 +160,29 @@ func New(o Options) (*Server, error) {
 	if dir := s.cfg.Theme.AssetsDir; dir != "" {
 		s.brand = newBranding(dir, s.cfg.Theme.AssetsMaxAge.D())
 	}
+	s.htmlCC, s.idCC = htmlCacheControls(s.cfg.HTTP.HTMLCacheControl)
 	if s.static != nil {
+		if s.assets, err = loadAssets(s.static); err != nil {
+			return nil, err
+		}
+		s.buildID = buildID(s.assets)
 		s.index, err = s.renderIndex()
 		if err != nil {
 			return nil, err
 		}
 		s.indexA = newStaticAsset("index.html", s.index)
 		s.indexA.ctype = "text/html; charset=utf-8"
-		if s.assets, err = loadAssets(s.static); err != nil {
-			return nil, err
-		}
 		if s.public, err = loadPublicFiles(s.static); err != nil {
 			return nil, err
 		}
+	} else {
+		s.buildID = buildID(nil)
 	}
 	s.storeLog, s.revocationLog, s.totalFullLog = &logging.Sampler{}, &logging.Sampler{}, &logging.Sampler{Interval: time.Minute}
 	s.routes()
 	// rateLimit runs before deadlines: a refused request (a flood) costs no
 	// deadline timers.
-	s.handler = s.requestID(s.recoverer(s.securityHeaders(s.observe(s.drainClose(s.mockGuard(s.rateLimit(s.deadlines(s.csrf(s.auth.Middleware(s.tokenRateLimit(s.requireAll(s.mux))))))))))))
+	s.handler = s.requestID(s.recoverer(s.securityHeaders(s.observe(s.drainClose(s.cors(s.mockGuard(s.rateLimit(s.deadlines(s.csrf(s.auth.Middleware(s.tokenRateLimit(s.requireAll(s.mux)))))))))))))
 	return s, nil
 }
 
@@ -204,8 +216,28 @@ func (s *Server) Close() {
 	}
 }
 
+// routeMux registers handlers on a ServeMux and records their patterns,
+// which a ServeMux cannot list (the OpenAPI contract test compares them
+// with docs/openapi.yaml).
+type routeMux struct {
+	*http.ServeMux
+	patterns []string
+}
+
+func (m *routeMux) Handle(pattern string, h http.Handler) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.Handle(pattern, h)
+}
+
+func (m *routeMux) HandleFunc(pattern string, h func(http.ResponseWriter, *http.Request)) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.HandleFunc(pattern, h)
+}
+
 func (s *Server) routes() {
-	m := s.mux
+	m := &routeMux{ServeMux: s.mux}
+	defer func() { s.patterns = m.patterns }()
+	m.HandleFunc("GET /livez", s.live)
 	m.HandleFunc("GET /healthz", s.health)
 	m.HandleFunc("GET /readyz", s.ready)
 	m.HandleFunc("GET /api/config", s.getConfig)
@@ -213,6 +245,7 @@ func (s *Server) routes() {
 
 	m.HandleFunc("POST /api/secrets", s.createSecret)
 	m.HandleFunc("GET /api/secrets/{id}", withID(s.secretStatus))
+	m.HandleFunc("DELETE /api/secrets/{id}", withID(s.deleteByUploadToken))
 	m.HandleFunc("POST /api/secrets/{id}/open", withID(s.openSecret))
 	m.HandleFunc("POST /api/secrets/{id}/code", withID(s.requestCode))
 	m.HandleFunc("POST /api/secrets/{id}/code/verify", withID(s.verifyCode))
@@ -260,11 +293,23 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("ok")) // a failed write means the prober is gone
 }
 
+// live answers GET /livez, the liveness probe: 200 whenever the process
+// serves HTTP, without touching the store. /healthz pings the store, so as
+// a liveness probe a store outage would restart every instance at once
+// (and restarts cannot fix the store); it stays for health checks that
+// should notice one. /livez stays 200 during shutdown too, so the drain is
+// not cut short by a restart.
+func (s *Server) live(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", ccNoStore)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write([]byte("ok")) // a failed write means the prober is gone
+}
+
 // ---- lifecycle (graceful shutdown) ----
 
 // ready reports readiness: GET /readyz answers 503 {"status":"draining"}
 // once shutdown has begun, so load balancers stop routing here, while
-// /healthz (liveness) stays green so orchestrators don't kill us.
+// /livez (liveness) stays green so orchestrators don't kill us.
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", ccNoStore)
 	if s.notReady.Load() {
@@ -450,7 +495,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) bo
 		apiError(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
 		return false
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	data, err := readBody(http.MaxBytesReader(w, r.Body, limit), r.ContentLength)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -464,14 +509,8 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) bo
 		apiError(w, http.StatusBadRequest, "bad_request", jsonErrorMessage(err))
 		return false
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	if err := strictUnmarshal(data, dst); err != nil {
 		apiError(w, http.StatusBadRequest, "bad_request", jsonErrorMessage(err))
-		return false
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		apiError(w, http.StatusBadRequest, "bad_request", jsonErrorMessage(errTrailing))
 		return false
 	}
 	return true
@@ -748,13 +787,30 @@ func (s *Server) csp() string {
 			}
 		}
 	}
-	csp := "default-src 'self'; script-src 'self'; style-src " + style + "; img-src " + img +
+	script := "'self'"
+	if o := s.assetsOrigin(); o != "" {
+		script += " " + o
+		style += " " + o
+	}
+	csp := "default-src 'self'; script-src " + script + "; style-src " + style + "; img-src " + img +
 		"; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action " + form +
 		"; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'"
 	if strings.HasPrefix(s.baseURL, "https://") {
 		csp += "; upgrade-insecure-requests"
 	}
 	return csp + s.cspReport()
+}
+
+// assetsOrigin is http.assets_url's origin ("" when unset): the only
+// other source of scripts and styles. An origin, not a path: CSP ignores
+// paths after a redirect anyway, and Subresource Integrity, not the
+// source list, is what vouches for the files.
+func (s *Server) assetsOrigin() string {
+	u, err := url.Parse(s.cfg.HTTP.AssetsURL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 func (s *Server) cspReport() string {
@@ -800,7 +856,7 @@ func minimalCSPPath(p string) bool {
 			return true
 		}
 	}
-	return p == "/healthz" || p == "/readyz" || p == "/metrics"
+	return p == "/livez" || p == "/healthz" || p == "/readyz" || p == "/metrics"
 }
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
@@ -820,6 +876,16 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	if len(s.externalImageHosts()) > 0 {
 		coep = "credentialless" // external logo/favicon without CORP headers
 	}
+	// A UI on another origin loads /branding/ files (logo, custom CSS) as
+	// no-cors subresources: CORP same-origin would block them.
+	var brandCORPV []string
+	switch {
+	case len(s.cfg.CORSOrigins()) == 0:
+	case s.cfg.CrossSiteOrigin() != "":
+		brandCORPV = []string{"cross-origin"}[:1:1]
+	default:
+		brandCORPV = []string{"same-site"}[:1:1]
+	}
 	// Header values are shared, capacity-capped slices: no allocation per
 	// response (an Add on one of these copies; nothing writes them in place).
 	one := func(v string) []string { return []string{v}[:1:1] }
@@ -834,6 +900,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	}
 	brandV, minimalV, minimalQuietV, htmlV, htmlQuietV := one(brand), one(minimal), one(minimalCSP), one(htmlCSP), one(htmlQuiet)
 	reportingV, hstsV, ccAPIV := one(`csp="`+s.cfg.HTTP.CSPReportURI+`"`), one(hstsVal), one(ccAPI)
+	integrityV, buildV := one(integrityPolicy), one(s.buildID)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		p := r.URL.Path
@@ -851,15 +918,20 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 			}
 		case reportable:
 			h["Content-Security-Policy"] = htmlV
+			h["Integrity-Policy"] = integrityV
 		default:
 			minimalHere = minimalCSP
 			h["Content-Security-Policy"] = htmlQuietV
+			h["Integrity-Policy"] = integrityV
 		}
 		if reportable {
 			h["Reporting-Endpoints"] = reportingV
 		}
 		for i, k := range fixedKeys {
 			h[k] = fixedVals[i]
+		}
+		if brandCORPV != nil && strings.HasPrefix(p, "/branding/") {
+			h["Cross-Origin-Resource-Policy"] = brandCORPV
 		}
 		// HSTS only on a request that really arrived over HTTPS (TLS here or
 		// a trusted proxy saying so) for an https public_url.
@@ -870,12 +942,24 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 			// no-transform: no intermediary may compress API JSON (BREACH).
 			h["Cache-Control"] = ccAPIV
 		}
-		next.ServeHTTP(&cacheGuard{ResponseWriter: w, minimalCSP: minimalHere}, r)
+		if strings.HasPrefix(p, "/api/") {
+			h[buildHeader] = buildV
+		}
+		// Hard rule: a response for a path that may carry an ID is never
+		// stored by a shared cache (cacheGuard enforces it on the way out).
+		brandPath := s.brandingPath(p)
+		idPath := !brandPath && !s.idFreePath(p)
+		if idPath {
+			h["Cdn-Cache-Control"] = noStoreV
+			h["Surrogate-Control"] = noStoreV
+		}
+		next.ServeHTTP(&cacheGuard{ResponseWriter: w, minimalCSP: minimalHere, idPath: idPath, brandPath: brandPath}, r)
 	})
 }
 
 // csrf requires a custom header on state-changing API calls. Browsers cannot
-// add custom headers cross-origin without a CORS preflight, which we never allow.
+// add custom headers cross-origin without a CORS preflight, which only the
+// listed UI origins pass (see cors).
 func (s *Server) csrf(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") && r.Method != http.MethodGet && r.Method != http.MethodHead &&
@@ -916,7 +1000,7 @@ func (s *Server) requestLimited(r *http.Request) bool {
 	switch {
 	case strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/auth/"):
 		return true
-	case p == "/healthz" || p == "/readyz":
+	case p == "/livez" || p == "/healthz" || p == "/readyz":
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		ip := net.ParseIP(host)
 		return !(ip != nil && ip.IsLoopback()) && !s.isTrusted(host)
@@ -1093,8 +1177,45 @@ func (s *Server) renderIndex() ([]byte, error) {
 	if t.PrimaryColor != "" {
 		fmt.Fprintf(&head, `<meta name="theme-color" content="%s">`, htmlEscape(t.PrimaryColor))
 	}
+	// The bundle this page runs; the UI compares it with X-Hush-Build. The
+	// Vite build writes the same tag (for a separately hosted UI): keep it
+	// when it agrees, else serve ours, which matches the header.
+	b = s.buildMeta(b, &head)
 	b = bytes.Replace(b, []byte("</head>"), append(head.Bytes(), []byte("</head>")...), 1)
-	return b, nil
+	// Subresource Integrity on every bundle tag, and the asset origin.
+	return rewriteAssetTags(b, s.assets, s.cfg.HTTP.AssetsURL)
+}
+
+// buildMetaRe matches a <meta name="hush-build"> tag; buildContentRe its content.
+var (
+	buildMetaRe    = regexp.MustCompile(`(?is)<meta\b[^>]*\bname\s*=\s*"hush-build"[^>]*>`)
+	buildContentRe = regexp.MustCompile(`(?is)\scontent\s*=\s*"([^"]*)"`)
+)
+
+// buildMeta makes index.html name s.buildID exactly once: the build's own
+// tag (web/vite.config.ts, the same algorithm) is kept when it agrees; one
+// that disagrees (dist/assets changed after the build?) is replaced, with a
+// warning; without one, the tag is added to head.
+func (s *Server) buildMeta(b []byte, head *bytes.Buffer) []byte {
+	tags := buildMetaRe.FindAll(b, -1)
+	if len(tags) == 0 {
+		fmt.Fprintf(head, `<meta name="hush-build" content="%s">`, s.buildID)
+		return b
+	}
+	own := []byte(`<meta name="hush-build" content="` + s.buildID + `">`)
+	first := true
+	return buildMetaRe.ReplaceAllFunc(b, func(tag []byte) []byte {
+		if !first {
+			return nil // one tag only
+		}
+		first = false
+		if m := buildContentRe.FindSubmatch(tag); len(m) == 2 && string(m[1]) == s.buildID {
+			return tag
+		}
+		slog.Warn("index.html names another UI build than its assets/ files; serving the computed one (was web/dist changed after the build?)",
+			"index_build", string(tag), "build", s.buildID)
+		return own
+	})
 }
 
 func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
@@ -1103,7 +1224,7 @@ func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.static == nil {
+	if s.static == nil && s.cfg.FrontendURL == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -1116,6 +1237,7 @@ func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
 		}
 		if a := s.public[p]; a != nil {
 			w.Header().Set("Cache-Control", ccRevalidate)
+			w.Header().Del("Integrity-Policy") // not a page
 			if cspReportable(r.URL.Path) {
 				w.Header().Set("Content-Security-Policy", minimalCSP+s.cspReport())
 			} else {
@@ -1131,10 +1253,19 @@ func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// The shell is identical for every user (no per-user content), so
-	// shared caches may store it; they revalidate via the ETag.
-	w.Header().Set("Cache-Control", ccHTML)
-	s.htmlCDNHeaders(w.Header())
+	// With frontend_url the UI lives there: its pages redirect.
+	if s.toFrontend(w, r) {
+		return
+	}
+	// The shell is identical for every user (no per-user content): on
+	// ID-free pages shared caches may store it (http.html_cache_control,
+	// html_cdn_max_age); on every other page, never.
+	if s.idFreePath(r.URL.Path) {
+		w.Header().Set("Cache-Control", s.htmlCC)
+		s.htmlCDNHeaders(w.Header())
+	} else {
+		w.Header().Set("Cache-Control", s.idCC)
+	}
 	s.indexA.serve(w, r, "index.html")
 }
 

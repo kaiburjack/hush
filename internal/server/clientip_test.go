@@ -160,6 +160,11 @@ func TestClientIPProtoHeader(t *testing.T) {
 		{"default header", "10.0.0.1:1", []string{"X-Forwarded-Proto", "https"}, true},
 		{"untrusted peer", "203.0.113.1:1", []string{"X-Forwarded-Proto", "https"}, false},
 		{"Forwarded ignored by default", "10.0.0.1:1", []string{"Forwarded", "for=1.2.3.4;proto=https"}, false},
+		// Info 2: the rightmost value counts (the proxy's), as for addresses.
+		{"client-sent https left of the proxy's http", "10.0.0.1:1", []string{"X-Forwarded-Proto", "https, http"}, false},
+		{"proxy appended https", "10.0.0.1:1", []string{"X-Forwarded-Proto", "http, https"}, true},
+		{"client line, then the proxy's line", "10.0.0.1:1", []string{"X-Forwarded-Proto", "https", "X-Forwarded-Proto", "http"}, false},
+		{"last line counts", "10.0.0.1:1", []string{"X-Forwarded-Proto", "http", "X-Forwarded-Proto", " HTTPS "}, true},
 	})
 	run(ipServer(t, []string{"10.0.0.0/8"}, "Forwarded", ""), []pc{
 		{"proto= of the client's element", "10.0.0.1:1", []string{"Forwarded", "for=198.51.100.7;proto=https"}, true},

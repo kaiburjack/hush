@@ -92,7 +92,7 @@ func openWithLimit(output string, logIP bool, maxBytes int64, maxBackups int) (*
 func New(w io.Writer, logIP bool) *Logger { return &Logger{w: w, logIP: logIP, direct: true} }
 
 // SchemaVersion is the audit line format version, written as "v" in every
-// line (docs/DESIGN.md §4 describes the schema). It changes only when a
+// line (docs/DESIGN.md §5 describes the schema). It changes only when a
 // field is renamed or removed or its meaning changes; new fields and event
 // types may appear without a bump.
 const SchemaVersion = 1

@@ -6,6 +6,7 @@ import { LanguageSwitcher, useI18n } from "../i18n/react";
 import { useWaitingReplies } from "../lib/requestStatus";
 import { clearRevocationFailed, revocationFailed, signOut } from "../lib/signOut";
 import { ErrorBoundary, Notice } from "./ui";
+import { UpdateNotice, useReloadOnNavigation } from "./UpdateNotice";
 
 function Mark() {
   // Default mark: a closed envelope flap, drawn in the primary color.
@@ -63,6 +64,7 @@ export function Layout() {
   const canCreate = !cfg.features.readOnly;
   const showRequests = canCreate && cfg.features.requests;
   const waiting = useWaitingReplies(showRequests);
+  useReloadOnNavigation();
   // Shown once, from the first render of the page sign-out led to, so it moves nothing (M7).
   const [revokeFailed, setRevokeFailed] = useState(revocationFailed);
   useEffect(() => {
@@ -164,6 +166,7 @@ export function Layout() {
           </div>
         </div>
       </footer>
+      <UpdateNotice />
     </div>
   );
 }

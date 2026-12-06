@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -127,10 +128,10 @@ func TestMaxLivePerOwner(t *testing.T) {
 	// Other owners have their own budget; anonymous creation is unaffected.
 	mustCreate(t, e.signedIn(t, "bob@example.com"), nil)
 
-	if r := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600}); r.status != 201 {
+	if r := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600}); r.status != 201 {
 		t.Fatalf("first request: %d %s", r.status, r.body)
 	}
-	if r := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600}); r.status != 429 {
+	if r := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600}); r.status != 429 {
 		t.Fatalf("second open request: %d", r.status)
 	}
 }
@@ -165,8 +166,71 @@ func TestStorageFullIs507(t *testing.T) {
 	if r.status != 507 || errCode(r) != "storage_full" {
 		t.Fatalf("secret: %d %s", r.status, r.body)
 	}
-	r = e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600})
+	r = e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600})
 	if r.status != 507 {
 		t.Fatalf("request: %d %s", r.status, r.body)
+	}
+}
+
+// A refund lands only in the hourly window that was charged: once that
+// window has ended (its counter expired, and the next charge started a new
+// one), the refund is dropped. Counter IDs carry no window, so it used to
+// be taken off the next window's count.
+func TestHourlyRefundStaysInItsWindow(t *testing.T) {
+	t.Parallel()
+
+	for name, mk := range storeBackends() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			e := newEnvWith(t, mk(t), func(c *config.Config) { c.Limits.BytesPerIPPerHour = 1000 })
+			req := httptest.NewRequestWithContext(t.Context(), "POST", "/api/secrets", nil)
+			req.RemoteAddr = "192.0.2.7:4321"
+			id := e.srv.quotaKey("ip", limitKey(e.srv.clientIP(req)))
+			hourly := func() int64 {
+				rec, err := e.st.Get(context.Background(), store.KindQuota, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q, err := decodeRec[quotaRec](rec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return q.N
+			}
+			reserve := func(n int64) *reservation {
+				res, status, code, msg := e.srv.reserveBytes(req, "", n, 0)
+				if status != 0 {
+					t.Fatalf("reserve: %d %s %s", status, code, msg)
+				}
+				return res
+			}
+
+			// Same window: refunded.
+			e.srv.refund(context.Background(), reserve(300))
+			if n := hourly(); n != 0 {
+				t.Fatalf("after a refund in the same window: %d", n)
+			}
+
+			// The window ends before the refund: the next window's counter
+			// (here 200 bytes charged by someone else) keeps its count.
+			res := reserve(300)
+			if _, err := e.st.Delete(context.Background(), store.KindQuota, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.st.Create(context.Background(), store.Record{Kind: store.KindQuota, ID: id, Data: encodeRec(quotaRec{N: 200}),
+				ExpiresAt: time.Now().Add(time.Hour + time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
+			e.srv.refund(context.Background(), res)
+			if n := hourly(); n != 200 {
+				t.Fatalf("the refund landed in the next window: %d, want 200", n)
+			}
+			// A charge in this window is refunded into it.
+			e.srv.refund(context.Background(), reserve(100))
+			if n := hourly(); n != 200 {
+				t.Fatalf("after a refund in the new window: %d, want 200", n)
+			}
+		})
 	}
 }

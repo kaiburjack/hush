@@ -42,8 +42,11 @@ function decodeNonce(nonce: string): Bytes {
 }
 
 /**
- * Encrypts a Blob chunk by chunk. Returns a Blob of the concatenated ciphertext chunks
- * (the browser may back large Blobs with disk instead of memory).
+ * Encrypts a Blob chunk by chunk. Returns a Blob of the concatenated ciphertext chunks.
+ *
+ * Each chunk is wrapped in its own Blob as soon as it is encrypted, so its ArrayBuffer can be
+ * freed right away and the browser may page the Blob data out to disk: memory stays near one
+ * chunk instead of the whole file held twice (chunk buffers plus the final Blob).
  */
 export async function encryptFile(
   file: Blob,
@@ -54,7 +57,7 @@ export async function encryptFile(
 ): Promise<Blob> {
   const n = decodeNonce(nonce);
   const total = chunkCount(file.size, chunkSize);
-  const parts: ArrayBuffer[] = [];
+  const parts: Blob[] = [];
   for (let i = 0; i < total; i++) {
     const start = i * chunkSize;
     const plain = await file.slice(start, Math.min(start + chunkSize, file.size)).arrayBuffer();
@@ -63,7 +66,7 @@ export async function encryptFile(
       fileKey,
       plain,
     );
-    parts.push(ct);
+    parts.push(new Blob([ct]));
     onProgress?.(Math.min(start + chunkSize, file.size), file.size);
   }
   return new Blob(parts, { type: "application/octet-stream" });
@@ -125,19 +128,19 @@ export async function decryptFileStream(
   const nonce = decodeNonce(opts.nonce);
   const encChunk = opts.chunkSize + TAG_BYTES;
   const queue = new ByteQueue();
-  const parts: ArrayBuffer[] = [];
+  /** One Blob per decrypted chunk (see encryptFile): the plaintext never sits in memory twice. */
+  const parts: Blob[] = [];
   let index = 0;
   let received = 0;
 
   const decryptChunk = async (ct: Bytes, last: boolean) => {
     try {
-      parts.push(
-        await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: chunkIv(nonce, index), additionalData: last ? AAD_LAST : AAD_MORE },
-          opts.fileKey,
-          ct,
-        ),
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: chunkIv(nonce, index), additionalData: last ? AAD_LAST : AAD_MORE },
+        opts.fileKey,
+        ct,
       );
+      parts.push(new Blob([plain]));
     } catch {
       throw new DecryptError("wrong_key", last ? "The file is incomplete or was modified" : "The file could not be decrypted");
     }

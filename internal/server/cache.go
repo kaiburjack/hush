@@ -15,23 +15,28 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/HBTGmbH/hush/internal/config"
 )
 
 // HTTP caching policy (works behind Varnish or a CDN; see README "Behind
 // Varnish or a CDN"):
 //
 //	/assets/* (content-hashed)      public, max-age=31536000, immutable (+ETag, Vary)
-//	index.html and SPA routes       no-cache (+ETag; optional CDN-Cache-Control)
+//	ID-free SPA pages (idFreePages) http.html_cache_control, default no-cache (+ETag; optional CDN-Cache-Control)
+//	every other path (may carry an  private, no-cache (no-store stays no-store) and
+//	  ID: /s/<id>, /r/<id>, API…)     CDN-Cache-Control/Surrogate-Control: no-store, always
 //	other embedded files (favicon)  public, no-cache (+ETag)
 //	/branding/*?v=<current hash>    public, max-age=31536000, immutable
 //	/branding/* otherwise           public, no-cache or theme.assets_max_age (+ETag)
 //	/api/*, /auth/*                 no-store, no-transform
-//	/healthz, /readyz               no-store
+//	/livez, /healthz, /readyz       no-store
 //	any other status >= 300 (≠304)  no-store unless the handler chose otherwise
 const (
 	ccImmutable  = "public, max-age=31536000, immutable"
 	ccRevalidate = "public, no-cache"
 	ccHTML       = "no-cache"
+	ccPrivate    = "private, no-cache"
 	ccNoStore    = "no-store"
 	ccAPI        = "no-store, no-transform"
 )
@@ -44,7 +49,17 @@ type cacheGuard struct {
 	http.ResponseWriter
 	wrote      bool
 	minimalCSP string
+	// idPath: the request path may carry a secret, request or inbox ID
+	// (anything not known to be ID-free): no shared cache may store the
+	// response, whatever the handler chose (see idFreePath).
+	idPath bool
+	// brandPath: a /branding/ file. Operator content, ID-free when it is
+	// served (200, 304); any other answer is treated like an ID path.
+	brandPath bool
 }
+
+// noStoreV is the shared header value "no-store" (capacity-capped).
+var noStoreV = []string{ccNoStore}[:1:1]
 
 var cookieGuardOnce sync.Once
 
@@ -65,6 +80,16 @@ func (g *cacheGuard) WriteHeader(code int) {
 			h.Del("CDN-Cache-Control")
 			h.Del("Surrogate-Control")
 			cookieGuardOnce.Do(func() { slog.Warn("cacheable response carried Set-Cookie; downgraded to private, no-store") })
+		}
+		if g.idPath || g.brandPath && code != http.StatusOK && code != http.StatusNotModified {
+			// 304s and errors included: a shared cache could otherwise key
+			// an entry (and its logs) by the ID. Explicit CDN headers too,
+			// for edges configured to ignore Cache-Control.
+			if !strings.Contains(strings.ToLower(h.Get("Cache-Control")), "no-store") {
+				h.Set("Cache-Control", ccPrivate)
+			}
+			h["Cdn-Cache-Control"] = noStoreV
+			h["Surrogate-Control"] = noStoreV
 		}
 	}
 	g.ResponseWriter.WriteHeader(code)
@@ -263,6 +288,46 @@ func (s *Server) brandingURL(u string) string {
 		return u + "?v=" + v
 	}
 	return u
+}
+
+// idFreePath reports whether no response for path p can carry a secret,
+// request or inbox ID: the ID-free SPA pages (idFreePages) and the
+// embedded files. Default deny: everything else (/s/<id>, /r/<id>,
+// /inbox/<id>, unknown paths, the API, unclean paths that the mux
+// redirects) counts as carrying an ID; /branding/ files are decided by
+// cacheGuard once it is known whether a file was served (brandingPath).
+func (s *Server) idFreePath(p string) bool {
+	if p == "/" || idFreePages[p] {
+		return true
+	}
+	if !cleanPath(p) {
+		return false
+	}
+	if strings.HasPrefix(p, "/assets/") {
+		return s.assets[p[1:]] != nil
+	}
+	return s.public[p[1:]] != nil
+}
+
+// brandingPath: a clean path under /branding/ with branding configured.
+func (s *Server) brandingPath(p string) bool {
+	return s.brand != nil && strings.HasPrefix(p, "/branding/") && cleanPath(p)
+}
+
+func cleanPath(p string) bool { return strings.HasPrefix(p, "/") && path.Clean(p) == p }
+
+// htmlCacheControls returns the shell's Cache-Control for ID-free pages
+// (http.html_cache_control, validated by config) and for every other page:
+// "private, no-cache", or "no-store" when the configured value has it.
+func htmlCacheControls(v string) (idFree, idPage string) {
+	cc, err := config.ParseCacheControl(v)
+	if err != nil { // not validated (tests): the default
+		return ccHTML, ccPrivate
+	}
+	if cc.Has("no-store") {
+		return cc.String(), ccNoStore
+	}
+	return cc.String(), ccPrivate
 }
 
 // htmlCDNHeaders lets an edge cache keep the HTML shell for

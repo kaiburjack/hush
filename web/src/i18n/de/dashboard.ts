@@ -33,4 +33,5 @@ export const dashboard = {
   "dashboard.cancel": "Zurückziehen",
   "dashboard.cancelRequest": "Anfrage zurückziehen",
   "dashboard.forgetKey": "Schlüssel vergessen",
+  "dashboard.forgetUnread": "Ungelesene Antwort vergessen",
 } as const satisfies Translation<typeof En>;

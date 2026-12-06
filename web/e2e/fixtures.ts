@@ -1,6 +1,8 @@
 import { test as base, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { b64uDecode } from "../src/crypto/encoding";
+import { deriveReplyToken } from "../src/crypto/request";
 
 /** Origins of the server instances started by playwright.config.ts. */
 export const SSO = "http://localhost:18401"; // mock OIDC, audit, webhooks, metrics
@@ -11,6 +13,14 @@ export const SMALL = "http://localhost:18405"; // small size/expiry limits, no r
 export const PARITY = "http://localhost:18406"; // restricted recipients, email codes, SMTP sink, API token, logout redirect
 export const PARITY_LINKS = "http://127.0.0.1:18406"; // PARITY's links_url (a different origin)
 export const STRICT = "http://localhost:18407"; // require_for_all + every policy flag forced
+/** A separately hosted UI (e2e/static-ui.mjs serving dist/) and its APIs (README "Hosting the UI separately"). */
+export const SPLIT_API = "http://localhost:18411"; // "split": frontend_url = SPLIT_UI, same site (SameSite=Lax)
+export const SPLIT_UI = "http://localhost:18412"; // config.json → SPLIT_API
+export const SPLIT_UNLISTED = "http://localhost:18413"; // config.json → SPLIT_API, but not a listed origin
+export const XSITE_API = "https://localhost:18414"; // "split-xsite": https, frontend_url = XSITE_UI (SameSite=None)
+export const XSITE_UI = "http://127.0.0.1:18415"; // config.json → XSITE_API; another site than localhost
+export const BAD_CONFIG_UI = "http://localhost:18416"; // config.json names a plain-http remote API
+export const NO_CONFIG_UI = "http://localhost:18417"; // no config.json: same-origin mode on a static host
 
 // Expected noise: the browser logs every 4xx response the UI handles deliberately.
 const IGNORED = [
@@ -51,6 +61,8 @@ async function instrument(context: BrowserContext, errors: string[]) {
     if (/^Blocked script execution in '[^']*\/(auth|mock-oidc)\/[^']*' because the document's frame is sandboxed/.test(text)) return;
     // security-extra's cross-origin attacker page (port 18409) is meant to be blocked by CORS.
     if (/from origin 'http:\/\/127\.0\.0\.1:18409' has been blocked by CORS policy/.test(text)) return;
+    // split-ui's unlisted UI origin is meant to be refused by the API's CORS policy.
+    if (/from origin 'http:\/\/localhost:18413' has been blocked by CORS policy/.test(text)) return;
     if (m.type() === "error") errors.push(`console: ${text}`);
     else if (m.type() === "warning" && POLICY_MESSAGE.test(text)) errors.push(`console warning: ${text}`);
   });
@@ -87,6 +99,14 @@ export { expect };
 
 let counter = 0;
 /** A unique email per call so parallel tests never share a dashboard. */
+/**
+ * The responder's X-Reply-Token header for a request whose label key (b64u, from the link or the
+ * stored record) is given: without it the server treats the request as unknown (DESIGN §1.4).
+ */
+export async function replyAuth(labelKey: string): Promise<Record<string, string>> {
+  return { "X-Reply-Token": await deriveReplyToken(b64uDecode(labelKey)) };
+}
+
 export const uniqueEmail = (prefix: string, domain = "example.com") =>
   `${prefix}-${process.pid}-${Date.now().toString(36)}-${counter++}@${domain}`;
 

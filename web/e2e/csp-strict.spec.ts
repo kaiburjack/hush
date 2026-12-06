@@ -206,7 +206,8 @@ test.describe("strict CSP, Trusted Types, COEP and Permissions-Policy", () => {
   test("branded instance: theme colors, logo and custom CSS under the strict policy", async ({ context }) => {
     const page = await strictPage(context, BRANDED);
     await page.goto(BRANDED + "/");
-    await expect(page.locator("#hush-custom-css")).toHaveCount(1);
+    // Rendered into the shell by the server; the app doesn't add it a second time.
+    await expect(page.locator('link[rel="stylesheet"][href*="/branding/custom.css"]')).toHaveCount(1);
     // Wait for the custom stylesheet and logo to finish loading (a blocked load would be a violation).
     await page.waitForLoadState("networkidle");
     await expect(page.locator("main")).toBeVisible();

@@ -231,14 +231,14 @@ func TestNoSecretsInOperatorOutputs(t *testing.T) {
 	e.fresh(t).do("DELETE", "/api/receipts", nil, "X-Receipt-Token", "BADRECEIPTMARK")
 	raw = append(raw, "BADBEARERMARK", "BADRECEIPTMARK")
 
-	rr := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600})
+	rr := alice.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600})
 	var rq struct {
 		ID          string `json:"id"`
 		ManageToken string `json:"manageToken"`
 	}
 	rr.json(&rq)
 	raw = append(raw, rq.ID, rq.ManageToken)
-	bob.do("POST", "/api/requests/"+rq.ID+"/response", map[string]any{"ciphertext": envelope(false, 64), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1})
+	bob.do("POST", "/api/requests/"+rq.ID+"/response", map[string]any{"ciphertext": envelope(false, 64), "ephemeralPublicKey": replyKeyMaterial(), "keyVersion": 1}, replyAuth()...)
 	alice.do("GET", "/api/requests/"+rq.ID+"/response", nil, "X-Request-Token", rq.ManageToken)
 
 	f := e.fresh(t)

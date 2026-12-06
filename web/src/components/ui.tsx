@@ -1,6 +1,6 @@
 import { Component, useEffect, useId, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
-import { ApiError } from "../api";
+import { ApiError, type ErrorCode } from "../api";
 import { useConfig } from "../config";
 import { translate, type MsgKey } from "../i18n/core";
 import { describeError, isTransient, type ErrorOverrides } from "../i18n/errors";
@@ -61,6 +61,54 @@ export function StableLabel({ current, variants }: { current: string; variants: 
       ))}
     </span>
   );
+}
+
+/**
+ * A message line whose space is reserved before any message arrives (e.g. "wrong password" after
+ * a slow server round trip): the slot is always rendered and sized to the longest of `reserve`
+ * (one grid cell, like StableLabel), so a message appearing late moves nothing.
+ *
+ * The message is inserted as a fresh role="alert" element; `attempt` re-keys it, so the same
+ * message after another failed try is inserted again and screen readers announce it again.
+ */
+export function ReservedMessage({
+  message,
+  reserve,
+  attempt = 0,
+  className = "field-error",
+}: {
+  message: string | null;
+  reserve: string[];
+  attempt?: number;
+  className?: string;
+}) {
+  return (
+    <div className={`reserved-message ${className}`}>
+      {/* The reserved text is drawn by CSS (attr()), so it is never found as page text. */}
+      {reserve.map((r) => (
+        <p key={`reserve:${r}`} className="is-off" aria-hidden="true" data-text={r} />
+      ))}
+      {message && (
+        <p key={`message:${attempt}`} role="alert">
+          {message}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Focuses the returned element once, when it mounts. For a view that replaces the one the user
+ * just acted in (a link that is ready, a revealed secret): without it focus falls to <body> and
+ * screen readers say nothing. Give the target tabIndex={-1} (a heading names the new view).
+ */
+export function useFocusOnMount<T extends HTMLElement>(enabled = true) {
+  const ref = useRef<T>(null);
+  useEffect(() => {
+    if (enabled) ref.current?.focus();
+    // Only on mount: later renders must not pull focus back.
+  }, []);
+  return ref;
 }
 
 export function CopyButton({ text, label, className = "btn" }: { text: string; label?: string; className?: string }) {
@@ -154,6 +202,14 @@ const SIGN_IN_WHAT: Record<SignInWhat, MsgKey> = {
   dashboard: "ui.signInWhatDashboard",
 };
 
+/** The sign-in panel's texts (also laid out, hidden, by ErrorSlot to reserve its space). */
+function useSignInTexts(what: SignInWhat) {
+  const cfg = useConfig();
+  const { t } = useI18n();
+  const action = t(SIGN_IN_WHAT[what] as "ui.signInWhatCreate");
+  return { title: t("ui.signInTitle", { what: action }), body: t("ui.signInBody", { what: action, app: cfg.appName }), button: t("ui.signIn") };
+}
+
 export function SignInPrompt({ what = "create" }: { what?: SignInWhat }) {
   const cfg = useConfig();
   const loc = useLocation();
@@ -233,12 +289,15 @@ export function ErrorNotice({
   overrides,
   onRetry,
   retryLabel,
+  retryOn = [],
 }: {
   error: unknown;
   what?: SignInWhat;
   overrides?: ErrorOverrides;
   onRetry?: () => void;
   retryLabel?: string;
+  /** More codes for which `onRetry` is offered (beyond the transient ones), where repeating is safe here. */
+  retryOn?: ErrorCode[];
 }) {
   const { t, lang } = useI18n();
   if (error instanceof ApiError && error.code === "unauthorized" && !overrides?.unauthorized) return <SignInPrompt what={what} />;
@@ -259,7 +318,7 @@ export function ErrorNotice({
           describeError(error, overrides, lang)
         )}
       </Notice>
-      {onRetry && isTransient(error) && (
+      {onRetry && (isTransient(error) || (error instanceof ApiError && retryOn.includes(error.code))) && (
         <div className="form-actions">
           <button type="button" className="btn" onClick={onRetry}>
             {retryLabel ?? t("ui.tryAgain")}
@@ -270,10 +329,75 @@ export function ErrorNotice({
   );
 }
 
-export function PageHeader({ title, children }: { title: string; children?: ReactNode }) {
+/**
+ * Page title and lede. `focus`: the page replaced the view the user acted in (a result after a
+ * submit): its heading takes focus on mount, so keyboard and screen reader users land on it.
+ */
+/**
+ * Where an action's error appears when the answer can come long after the click (below the
+ * action buttons). While `active` (from the click until the next try), the slot keeps the space
+ * of an error notice with `longest` (see longestErrorMessage) and, with `retryLabel`, a retry
+ * button, so the real error landing late moves nothing below it, not even the footer. The
+ * reserve is hidden, inert and drawn by CSS from data attributes (never found as page text).
+ */
+export function ErrorSlot({
+  active,
+  longest,
+  retryLabel,
+  signIn,
+  children,
+}: {
+  active: boolean;
+  longest: string;
+  retryLabel?: string;
+  /**
+   * The action can answer 401, which ErrorNotice shows as the (taller) sign-in panel for this
+   * `what`: its space is reserved too, so a late 401 moves nothing either.
+   */
+  signIn?: SignInWhat;
+  /** The error itself (or nothing yet). */
+  children: ReactNode;
+}) {
+  const { t } = useI18n();
+  const signInTexts = useSignInTexts(signIn ?? "create");
+  if (!active) return children;
+  const titles = [t("ui.errorTitle"), t("err.rateLimitedTitle")];
+  return (
+    <div className="swap-slot">
+      <div className="swap-layer">{children}</div>
+      <div className="swap-layer is-off" aria-hidden="true" inert>
+        <div className="error-block">
+          <div className="notice">
+            <p className="notice-title" data-reserve={titles[0]!.length >= titles[1]!.length ? titles[0] : titles[1]} />
+            <div className="notice-body" data-reserve={longest} />
+          </div>
+          {retryLabel && (
+            <div className="form-actions">
+              <span className="btn" data-reserve={retryLabel} />
+            </div>
+          )}
+        </div>
+      </div>
+      {signIn && (
+        <div className="swap-layer is-off" aria-hidden="true" inert>
+          <div className="panel signin">
+            <h2 data-reserve={signInTexts.title} />
+            <p data-reserve={signInTexts.body} />
+            <span className="btn btn-primary" data-reserve={signInTexts.button} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function PageHeader({ title, children, focus = false }: { title: string; children?: ReactNode; focus?: boolean }) {
+  const heading = useFocusOnMount<HTMLHeadingElement>(focus);
   return (
     <header className="page-header">
-      <h1>{title}</h1>
+      <h1 ref={heading} tabIndex={focus ? -1 : undefined}>
+        {title}
+      </h1>
       {children && <p className="lede">{children}</p>}
     </header>
   );

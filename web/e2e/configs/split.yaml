@@ -1,0 +1,30 @@
+# E2E instance "split": the API for a separately hosted UI on the same site
+# (README "Hosting the UI separately"). e2e/static-ui.mjs serves web/dist at
+# http://localhost:18412 with config.json {"apiUrl": "http://localhost:18411"};
+# http://localhost:18413 does the same but is not listed (denied).
+# Same site (localhost): the session cookie stays SameSite=Lax.
+addr: "127.0.0.1:18411"
+public_url: "http://localhost:18411"
+frontend_url: "http://localhost:18412"
+database: { driver: sqlite, path: "${E2E_RUN_DIR}/split.db" }
+files: { enabled: true, min_free_bytes: 0, driver: disk, dir: "${E2E_RUN_DIR}/split-files" }
+auth:
+  enabled: true
+  mock: true
+  logout_redirect: true
+  require_for_create: false   # anonymous creation, plus sign-in for the dashboard
+  allowed_domains: [example.com]
+  session_key: "e2e-session-key-split-0123456789abcdef"
+theme:
+  app_name: "Split Hush"
+  logo_url: /branding/logo.svg
+  favicon_url: /branding/logo.svg
+  primary_color: "#c2410c"
+  assets_dir: "${E2E_BRANDING_DIR}"
+  custom_css: custom.css
+audit: { enabled: false }
+rate_limit: { enabled: false }
+
+# All Playwright workers connect from 127.0.0.1: lift the per-client connection
+# cap (default 64) so parallel workers are not reset.
+http: { max_connections_per_ip: 1024 }

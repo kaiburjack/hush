@@ -11,6 +11,10 @@ metadata:
   labels:
     {{- include "hush.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
@@ -34,12 +38,18 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ $config | sha256sum }}
-        checksum/secret: {{ include "hush.secretData" . | sha256sum }}
+        # Credentials the chart can see: its own Secret's values and the
+        # generated Valkey password. An existingSecret's are not: restart
+        # the pods after changing one (or use Stakater Reloader).
+        checksum/secret: {{ printf "%s\n%s" (include "hush.secretData" .) (include "hush.valkeyPasswordChecksum" .) | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      # The app version (it comes with a new image anyway), but not the chart
+      # version: a chart-only upgrade must not restart the pods for nothing.
       labels:
-        {{- include "hush.labels" . | nindent 8 }}
+        {{- include "hush.stableLabels" . | nindent 8 }}
+        app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
         app.kubernetes.io/component: server
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
@@ -89,6 +99,9 @@ spec:
           {{- range $kind, $probe := dict "startupProbe" .Values.probes.startup "livenessProbe" .Values.probes.liveness "readinessProbe" .Values.probes.readiness }}
           {{- $p := deepCopy $probe }}
           {{- if and (eq $scheme "HTTPS") (kindIs "map" $p.httpGet) }}{{ $_ := set $p.httpGet "scheme" "HTTPS" }}{{ end }}
+          {{- if and (eq $kind "startupProbe") (not $p.failureThreshold) }}
+          {{- $_ := set $p "failureThreshold" (include "hush.startupFailureThreshold" $ | int) }}
+          {{- end }}
           {{ $kind }}:
             {{- toYaml $p | nindent 12 }}
           {{- end }}

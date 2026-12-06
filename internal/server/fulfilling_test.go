@@ -3,7 +3,7 @@ package server
 // review6 M6: the "fulfilling" protocol. A request answered with a file is
 // fulfilling until the file arrives, fulfilled afterwards, and reopened by
 // the sweeper when the upload does not finish within
-// requests.reply_upload_window.
+// limits.upload_window.
 
 import (
 	"bytes"
@@ -51,7 +51,7 @@ func requestState(t *testing.T, e *env, cr createdReq) responseState {
 	}
 	r.json(&st)
 	var pub struct{ Status string }
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub.Status != st.Status {
 		t.Fatalf("public status %q != requester status %q", pub.Status, st.Status)
 	}
@@ -111,7 +111,7 @@ func TestUnfinishedFileReplyReopensRequest(t *testing.T) {
 	t.Parallel()
 
 	e := newEnv(t, func(c *config.Config) {
-		c.Requests.ReplyUploadWindow = config.Duration(time.Hour)
+		c.Limits.UploadWindow = config.Duration(time.Hour)
 		c.Limits.MaxTotalBytes = 1 << 30
 	})
 	cr := createRequest(t, e)
@@ -121,7 +121,7 @@ func TestUnfinishedFileReplyReopensRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	if d := time.Until(rec.ExpiresAt); d > time.Hour || d < 50*time.Minute {
-		t.Fatalf("pending reply expires in %v, want the reply_upload_window", d)
+		t.Fatalf("pending reply expires in %v, want the upload_window", d)
 	}
 	if q := quotaCounter(t, e.st); q != `{"n":1064}` { // the file and its 64-byte envelope
 		t.Fatalf("reserved: %s", q)
@@ -164,13 +164,13 @@ func TestFulfillingSettledOnRead(t *testing.T) {
 	cr := createRequest(t, e)
 	payload := []byte("encrypted-reply-file-0123456789")
 	fr := respondWithFile(t, e, cr.ID, len(payload))
-	fs.set(func() { fs.failUpd = func(k store.Kind, _ int) bool { return k == store.KindRequest } })
+	failFulfilment(fs)
 	if r := e.do("PUT", "/api/secrets/"+fr.SecretID+"/file", payload, "X-Upload-Token", *fr.UploadToken); r.status != 204 {
 		t.Fatalf("upload: %d %s", r.status, r.body)
 	}
 	fs.set(func() { fs.failUpd = nil })
 	rq, err := e.srv.loadRequest(context.Background(), cr.ID)
-	if err != nil || rq.Status != reqFulfilling {
+	if err != nil || rq.Status != reqFulfilling || !rq.ReplyStored {
 		t.Fatalf("precondition: %v %v", rq, err)
 	}
 	if st := requestState(t, e, cr); st.Status != reqFulfilled || st.SecretID == nil {
@@ -178,6 +178,103 @@ func TestFulfillingSettledOnRead(t *testing.T) {
 	}
 	if n := e.count(events.RequestFulfilled, nil); n != 1 {
 		t.Fatalf("request.fulfilled events: %d", n)
+	}
+}
+
+// failFulfilment makes request updates fail from the third on: after the
+// reply's attach (1) and the stored-file mark (2), so the fulfilment after
+// the upload is lost.
+func failFulfilment(fs *faultStore) {
+	fs.set(func() { fs.failUpd = func(k store.Kind, n int) bool { return k == store.KindRequest && n >= 3 } })
+}
+
+// A request whose fulfilment was lost and whose reply, once ready, is gone
+// when the request is next read (expired and swept, or opened) is settled
+// as fulfilled, not reopened: it was answered, and reopening it would let
+// a second reply in. Only a reply that never got its file reopens it.
+func TestFulfillingWithReadyReplyGoneIsNotReopened(t *testing.T) {
+	t.Parallel()
+
+	for _, how := range []string{"expired", "opened"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+
+			fs := &faultStore{Store: store.NewMemory()}
+			e := newFaultEnv(t, fs, faultOpts{fastRetries: true})
+			cr := createRequest(t, e)
+			payload := []byte("encrypted-reply-file-0123456789")
+			fr := respondWithFile(t, e, cr.ID, len(payload))
+			failFulfilment(fs)
+			if r := e.do("PUT", "/api/secrets/"+fr.SecretID+"/file", payload, "X-Upload-Token", *fr.UploadToken); r.status != 204 {
+				t.Fatalf("upload: %d %s", r.status, r.body)
+			}
+			if how == "expired" {
+				expireNow(t, e, store.KindSecret, fr.SecretID)
+				e.srv.SweepOnce(context.Background())
+			} else {
+				_ = e.download(fr.SecretID) // one-time: burned
+			}
+			if _, err := e.st.Get(context.Background(), store.KindSecret, fr.SecretID); err == nil {
+				t.Fatal("reply still there")
+			}
+			fs.set(func() { fs.failUpd = nil })
+			st := requestState(t, e, cr)
+			if st.Status != reqFulfilled || st.SecretID == nil || *st.SecretID != fr.SecretID {
+				t.Fatalf("after the reply is gone: %+v", st)
+			}
+			if r := respond(e, cr.ID); r.status != 409 {
+				t.Fatalf("a second reply: %d %s", r.status, r.body)
+			}
+			if n := e.count(events.RequestReopened, nil); n != 0 {
+				t.Fatalf("request.reopened events: %d", n)
+			}
+		})
+	}
+}
+
+// A fulfilling request whose reply never got its file and is gone without
+// the sweeper's reopen (a lost report) is reopened when next read.
+func TestFulfillingWithUnstoredReplyGoneReopens(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, nil)
+	cr := createRequest(t, e)
+	fr := respondWithFile(t, e, cr.ID, 100)
+	if _, err := e.st.Delete(context.Background(), store.KindSecret, fr.SecretID); err != nil { // swept; report lost
+		t.Fatal(err)
+	}
+	if st := requestState(t, e, cr); st.Status != reqOpen || st.SecretID != nil {
+		t.Fatalf("%+v", st)
+	}
+	if r := respond(e, cr.ID); r.status != 201 {
+		t.Fatalf("respond after reopen: %d %s", r.status, r.body)
+	}
+}
+
+// When the stored-file mark cannot be written, the upload fails retryably
+// (the reply must not become ready without it) and a retry succeeds.
+func TestReplyStoredMarkFailureFailsUpload(t *testing.T) {
+	t.Parallel()
+
+	fs := &faultStore{Store: store.NewMemory()}
+	e := newFaultEnv(t, fs, faultOpts{fastRetries: true})
+	cr := createRequest(t, e)
+	payload := []byte("encrypted-reply-file-0123456789")
+	fr := respondWithFile(t, e, cr.ID, len(payload))
+	fs.set(func() { fs.failUpd = func(k store.Kind, _ int) bool { return k == store.KindRequest } })
+	r := e.do("PUT", "/api/secrets/"+fr.SecretID+"/file", payload, "X-Upload-Token", *fr.UploadToken)
+	if r.status != 503 || errCode(r) != "unavailable" || r.header.Get("Retry-After") == "" {
+		t.Fatalf("upload: %d %v %s", r.status, r.header, r.body)
+	}
+	if st := fileState(t, e, fr.SecretID); st != filePending {
+		t.Fatalf("file state %q", st)
+	}
+	fs.set(func() { fs.failUpd = nil })
+	if r := e.do("PUT", "/api/secrets/"+fr.SecretID+"/file", payload, "X-Upload-Token", *fr.UploadToken); r.status != 204 {
+		t.Fatalf("retry: %d %s", r.status, r.body)
+	}
+	if st := requestState(t, e, cr); st.Status != reqFulfilled {
+		t.Fatalf("%+v", st)
 	}
 }
 

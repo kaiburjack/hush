@@ -5,7 +5,7 @@
  * - Notes are limited in Unicode code points: exactly max_note_length CJK characters go through.
  */
 import type { Browser, Page } from "@playwright/test";
-import { OPEN, PARITY, PARITY_LINKS, expect, test, uniqueEmail } from "./fixtures";
+import { OPEN, PARITY, PARITY_LINKS, expect, replyAuth, test, uniqueEmail } from "./fixtures";
 
 /** Makes localStorage refuse writes of request records while window.__quota is set (QuotaExceededError). */
 async function quotaSwitch(page: Page) {
@@ -58,7 +58,7 @@ test.describe("replace key pair", () => {
     expect(puts, "the new public key must not be sent").toEqual([]);
     expect(await stored()).toBe(before);
     // The server still has the old key, and the export carries exactly that record.
-    const serverKey = (await (await page.request.get(`${OPEN}/api/requests/${id}`)).json()).publicKey;
+    const serverKey = (await (await page.request.get(`${OPEN}/api/requests/${id}`, { headers: await replyAuth(JSON.parse(before!).labelKey) })).json()).publicKey;
     expect(serverKey).toBe(JSON.parse(before!).publicKey);
     await row.getByRole("button", { name: "Export" }).click();
     expect(await row.getByLabel("Export data").inputValue()).toBe(before);

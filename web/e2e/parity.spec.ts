@@ -7,7 +7,7 @@
 import type { Browser, Page } from "@playwright/test";
 import { b64uEncode } from "../src/crypto/encoding";
 import { generateLinkKey, sealEnvelope } from "../src/crypto/envelope";
-import { PARITY, PARITY_LINKS, STRICT, expect, readNdjson, test, uniqueEmail } from "./fixtures";
+import { PARITY, PARITY_LINKS, STRICT, expect, readNdjson, replyAuth, test, uniqueEmail } from "./fixtures";
 
 interface Mail {
   from: string;
@@ -251,7 +251,10 @@ test.describe("parity instance", () => {
     expect(after.privateKey).not.toBe(before.privateKey);
     expect(after.pqSeed).not.toBe(before.pqSeed);
     expect(after.publicKey).not.toBe(before.publicKey);
-    expect((await (await page.request.get(`${PARITY}/api/requests/${id}`)).json()).publicKey).toBe(after.publicKey);
+    // The label key (and so the reply token) is unchanged by the rotation.
+    expect(after.labelKey).toBe(before.labelKey);
+    const auth = await replyAuth(after.labelKey);
+    expect((await (await page.request.get(`${PARITY}/api/requests/${id}`, { headers: auth })).json()).publicKey).toBe(after.publicKey);
 
     const r = await fresh(browser);
     await r.goto(oldLink);

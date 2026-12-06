@@ -118,7 +118,13 @@ func TestNoRawIDsInOperatorOutputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, b := do("POST", "/api/requests", map[string]any{"publicKey": b64u.EncodeToString(k.PublicKey()), "expiresIn": 3600, "responseExpiresIn": 3600})
+	replyToken, err := hushcrypto.ReplyToken(hushcrypto.NewLinkKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	replyAuth := []string{"X-Reply-Token", b64u.EncodeToString(replyToken)}
+	code, b := do("POST", "/api/requests", map[string]any{"publicKey": b64u.EncodeToString(k.PublicKey()), "expiresIn": 3600, "responseExpiresIn": 3600,
+		"replyVerifier": b64u.EncodeToString(hushcrypto.ReplyVerifier(replyToken))})
 	if code != 201 {
 		t.Fatalf("request: %d %s", code, b)
 	}
@@ -127,12 +133,15 @@ func TestNoRawIDsInOperatorOutputs(t *testing.T) {
 		ManageToken string `json:"manageToken"`
 	}
 	_ = json.Unmarshal(b, &rq)
-	raw = append(raw, rq.ID, rq.ManageToken)
+	raw = append(raw, rq.ID, rq.ManageToken, replyAuth[1])
+	do("GET", "/api/requests/"+rq.ID, nil, replyAuth...)
+	do("GET", "/api/requests/"+rq.ID, nil, "X-Reply-Token", "a-wrong-reply-token-xyz") // refused: logged as an unknown request
+	raw = append(raw, "a-wrong-reply-token-xyz")
 	_, mat, err := hushcrypto.CreateResponseKey(nil, "test", k.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, b := do("POST", "/api/requests/"+rq.ID+"/response", map[string]any{"ciphertext": randEnvelope(64), "ephemeralPublicKey": b64u.EncodeToString(mat), "keyVersion": 1}); code != 201 {
+	if code, b := do("POST", "/api/requests/"+rq.ID+"/response", map[string]any{"ciphertext": randEnvelope(64), "ephemeralPublicKey": b64u.EncodeToString(mat), "keyVersion": 1}, replyAuth...); code != 201 {
 		t.Fatalf("respond: %d %s", code, b)
 	}
 	if code, b := do("GET", "/api/requests/"+rq.ID+"/response", nil, "X-Request-Token", rq.ManageToken); code != 200 {

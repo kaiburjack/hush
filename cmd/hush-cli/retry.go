@@ -13,9 +13,10 @@ import (
 	"time"
 )
 
-// Retries. Only idempotent reads (config, secret status) are retried, via
-// request.retry. Anything that creates, burns, uploads, downloads (one-time
-// download token) or deletes is sent exactly once.
+// Retries. Idempotent reads (config, secret status) are retried via
+// request.retry. File uploads and downloads have retry loops of their own
+// that reuse their token (upload in send.go, fetchDownload in open.go).
+// Anything that creates, burns (open) or deletes is sent exactly once.
 const (
 	maxAttempts   = 3
 	backoffBase   = 250 * time.Millisecond

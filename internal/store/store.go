@@ -119,14 +119,28 @@ type OwnerCounter interface {
 	CountByOwner(ctx context.Context, kind Kind, owner string) (int, error)
 }
 
-// KindScanner is implemented by stores that can visit every stored record
-// of a kind, expired-but-unswept ones included, in no particular order (used
-// by bounded maintenance passes such as re-deriving byte counters). fn
-// returning an error stops the scan and ScanKind returns that error. Reads
-// only; memory stays bounded (the scan is paged).
-type KindScanner interface {
-	ScanKind(ctx context.Context, kind Kind, fn func(Record) error) error
+// SnapshotScanner is implemented by stores that can read a record and
+// visit every stored record of a kind as of one instant T (used to
+// re-derive a byte counter exactly while records keep changing): the
+// record (refKind, refID) is read at T (found reports whether it was live
+// then), and fn visits each record of kind that existed at T exactly once,
+// expired-but-unswept ones included, in no particular order. Records
+// created after T are not visited; records deleted or swept after T still
+// are. A visited record carries its data as of T or later (Redis: as of
+// its visit or deletion), so it may show updates made after T. fn returning
+// an error stops the scan and ScanSnapshot returns that error. Memory stays
+// bounded except in the in-memory store (whose records are in memory
+// anyway).
+//
+// Redis runs one snapshot scan per prefix at a time: another one fails
+// with ErrScanBusy while it runs.
+type SnapshotScanner interface {
+	ScanSnapshot(ctx context.Context, refKind Kind, refID string, kind Kind, fn func(Record) error) (ref Record, found bool, err error)
 }
+
+// ErrScanBusy: another snapshot scan is running (Redis; e.g. on another
+// instance).
+var ErrScanBusy = errors.New("store: another snapshot scan is running")
 
 // ListLimit bounds ListByOwner results (callers show at most 500 and use
 // the rest to report truncation).

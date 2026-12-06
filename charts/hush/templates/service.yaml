@@ -1,4 +1,10 @@
-{{- $metricsPort := include "hush.metricsPort" . }}
+{{- $s := .Values.service }}
+{{- if and $s.loadBalancerSourceRanges (ne $s.type "LoadBalancer") }}
+{{- fail "service.loadBalancerSourceRanges needs service.type: LoadBalancer" }}
+{{- end }}
+{{- if and $s.externalTrafficPolicy (eq $s.type "ClusterIP") }}
+{{- fail "service.externalTrafficPolicy needs service.type NodePort or LoadBalancer" }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -6,22 +12,26 @@ metadata:
   labels:
     {{- include "hush.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
-  {{- with .Values.service.annotations }}
+  {{- with $s.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.service.type }}
+  type: {{ $s.type }}
+  {{- with $s.externalTrafficPolicy }}
+  # Local keeps the client's source address (no SNAT to a node address).
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
+  {{- with $s.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     {{- include "hush.selectorLabels" . | nindent 4 }}
   ports:
     - name: http
-      port: {{ .Values.service.port }}
+      port: {{ $s.port }}
       targetPort: http
       protocol: TCP
-    {{- if $metricsPort }}
-    - name: metrics
-      port: {{ $metricsPort }}
-      targetPort: metrics
-      protocol: TCP
-    {{- end }}
+    # Never the metrics port: this Service may be a LoadBalancer or NodePort.
+    # /metrics has its own ClusterIP Service (service-metrics.yaml).

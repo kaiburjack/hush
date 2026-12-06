@@ -9,7 +9,7 @@
  */
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { b64uDecode, b64uEncode, concatBytes, randomBytes, utf8, type Bytes } from "./encoding";
-import { LINK_KEY_BYTES, generateLinkKey, openEnvelope, sealEnvelope } from "./envelope";
+import { LINK_KEY_BYTES, generateLinkKey, openEnvelope, sealEnvelope, type Payload, type TextPayload } from "./envelope";
 
 const EC = { name: "ECDH", namedCurve: "P-256" } as const;
 export const REQUEST_KEY_VERSION = 0x02;
@@ -214,18 +214,134 @@ export function decodeRespondFragment(fragment: string): RespondFragment | null 
   }
 }
 
-/** Encrypts a request label; returns "" (and no key) for an empty label. */
-export async function sealLabel(label: string): Promise<{ ciphertext: string; labelKey: Bytes | null }> {
-  if (label === "") return { ciphertext: "", labelKey: null };
-  const labelKey = generateLinkKey();
-  const { envelope } = await sealEnvelope({ v: 1, type: "text", text: label }, labelKey);
-  return { ciphertext: b64uEncode(envelope), labelKey };
+/** Which text of a request a sealed payload belongs to (§1.4, "Label and note"). */
+export type RequestTextField = "label" | "note";
+
+/** The label or note of a request failed to open: wrong key, or the server changed, swapped or dropped a text. */
+export class RequestTextError extends Error {}
+
+/**
+ * Seals a request's label and note with one fresh label key (§1.4). Each payload names its field
+ * (`"field": "label" | "note"`), so the server can't swap them, and the label records whether a
+ * note exists (`"hasNote"`), so dropping the note is detected too. The label is ALWAYS sealed,
+ * even when empty, and its key always travels in the link: the server can then never slip in an
+ * unauthenticated label. An empty note is omitted (the server contract keeps `note` optional).
+ */
+export async function sealRequestTexts(label: string, note: string, labelKey: Bytes = generateLinkKey()): Promise<{ label: string; note: string; labelKey: Bytes }> {
+  const seal = async (payload: Record<string, unknown>) =>
+    b64uEncode((await sealEnvelope(payload as unknown as TextPayload, labelKey)).envelope);
+  const hasNote = note !== "";
+  return {
+    // Key order is part of the format (the CLI writes the same bytes): v, type, text, field[, hasNote].
+    label: await seal({ v: 1, type: "text", text: label, field: "label", hasNote }),
+    note: hasNote ? await seal({ v: 1, type: "text", text: note, field: "note" }) : "",
+    labelKey,
+  };
 }
 
-/** Decrypts a request label sealed with sealLabel. Throws on a wrong key or tampering. */
-export async function openLabel(ciphertext: string, labelKey: Bytes): Promise<string> {
-  if (ciphertext === "") return "";
-  const { payload } = await openEnvelope(b64uDecode(ciphertext), labelKey);
-  if (payload.type !== "text") throw new Error("Request label has an unexpected shape");
-  return payload.text;
+/** Opens one sealed request text and checks that it is the expected field. */
+async function openRequestField(ciphertext: string, labelKey: Bytes, field: RequestTextField): Promise<{ text: string; hasNote: boolean | null }> {
+  let payload: Payload;
+  try {
+    ({ payload } = await openEnvelope(b64uDecode(ciphertext), labelKey));
+  } catch (e) {
+    throw new RequestTextError(`The request's ${field} doesn't open with the label key`, { cause: e });
+  }
+  const o = payload as unknown as Record<string, unknown>;
+  if (payload.type !== "text" || o.field !== field) throw new RequestTextError(`The request's ${field} has an unexpected shape`);
+  if (field === "label" && typeof o.hasNote !== "boolean") throw new RequestTextError("The request's label has an unexpected shape");
+  return { text: payload.text, hasNote: field === "label" ? (o.hasNote as boolean) : null };
+}
+
+/**
+ * Opens a request's label and note with the label key from the link. Throws RequestTextError
+ * unless the label is there, each text is the field it is sent as (no swap), and a note is
+ * present exactly when the label says so (none dropped or added).
+ */
+export async function openRequestTexts(label: string | undefined, note: string | undefined, labelKey: Bytes): Promise<{ label: string; note: string }> {
+  if (!label) throw new RequestTextError("The request has no sealed label");
+  const l = await openRequestField(label, labelKey, "label");
+  if (l.hasNote !== !!note) throw new RequestTextError(l.hasNote ? "The request's note is missing" : "The request has an unexpected note");
+  const n = note ? await openRequestField(note, labelKey, "note") : null;
+  return { label: l.text, note: n?.text ?? "" };
+}
+
+/** Opens only the label (lists that show no note); still refuses a note or a foreign payload in its place. */
+export async function openRequestLabel(label: string, labelKey: Bytes): Promise<string> {
+  return (await openRequestField(label, labelKey, "label")).text;
+}
+
+/*
+ * Reply authorisation (§1.4): both keys come from the label key, which only the respond link's
+ * fragment carries (the server never sees it, and a key rotation keeps it).
+ *
+ *   replyToken    = HKDF-SHA256(labelKey, salt "hush/v1", info "hush/request/reply-token/v1", 32)
+ *   replyVerifier = SHA-256(replyToken)                       (sent on create; the server keeps it)
+ *   replyMacKey   = HKDF-SHA256(labelKey, salt "hush/v1", info "hush/request/reply-mac/v1", 32)
+ *   replyMac      = HMAC-SHA256(replyMacKey, utf8(requestId) || 0x00 || responseKeyMaterial)
+ *
+ * The responder sends the token as X-Reply-Token to read the request and to reply; without it
+ * the server answers as for an unknown request. The MAC goes into the reply's payload
+ * ("replyMac", the last key), and the requester refuses a reply without a valid one.
+ */
+export const REPLY_TOKEN_BYTES = 32;
+export const REPLY_MAC_BYTES = 32;
+const REPLY_HKDF_SALT = utf8("hush/v1");
+const REPLY_TOKEN_INFO = "hush/request/reply-token/v1";
+const REPLY_MAC_INFO = "hush/request/reply-mac/v1";
+
+/** A reply without a valid MAC under the request link's label key. */
+export class ReplyUnverifiedError extends Error {
+  constructor() {
+    super("This reply can't be verified: it was not made with the request link");
+    this.name = "ReplyUnverifiedError";
+  }
+}
+
+async function replyKeyBits(labelKey: Bytes, info: string): Promise<Bytes> {
+  if (labelKey.length !== LINK_KEY_BYTES) throw new RequestKeyError("Invalid label key");
+  const base = await crypto.subtle.importKey("raw", labelKey, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: REPLY_HKDF_SALT, info: utf8(info) }, base, 256));
+}
+
+/** The responder's reply token (b64u), sent as X-Reply-Token. */
+export async function deriveReplyToken(labelKey: Bytes): Promise<string> {
+  return b64uEncode(await replyKeyBits(labelKey, REPLY_TOKEN_INFO));
+}
+
+/** b64u(SHA-256(replyToken)): what the requester sends on create as `replyVerifier`. */
+export async function deriveReplyVerifier(labelKey: Bytes): Promise<string> {
+  const token = await replyKeyBits(labelKey, REPLY_TOKEN_INFO);
+  return b64uEncode(new Uint8Array(await crypto.subtle.digest("SHA-256", token)));
+}
+
+async function replyMacKey(labelKey: Bytes, usage: "sign" | "verify"): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", await replyKeyBits(labelKey, REPLY_MAC_INFO), { name: "HMAC", hash: "SHA-256" }, false, [usage]);
+}
+
+function replyMacMessage(requestId: string, responseKeyMaterial: Bytes): Bytes {
+  return concatBytes(utf8(requestId), Uint8Array.of(0), responseKeyMaterial);
+}
+
+/** The responder's MAC over the request ID and the reply's key material (b64u). */
+export async function deriveReplyMac(labelKey: Bytes, requestId: string, responseKeyMaterial: Bytes): Promise<string> {
+  const sig = await crypto.subtle.sign("HMAC", await replyMacKey(labelKey, "sign"), replyMacMessage(requestId, responseKeyMaterial));
+  return b64uEncode(new Uint8Array(sig));
+}
+
+/**
+ * Checks a reply's `replyMac` (as found in its payload: anything but a valid MAC fails). Throws
+ * ReplyUnverifiedError; HMAC verification in WebCrypto compares in constant time.
+ */
+export async function verifyReplyMac(labelKey: Bytes, requestId: string, responseKeyMaterial: Bytes, mac: unknown): Promise<void> {
+  let sig: Bytes;
+  try {
+    if (typeof mac !== "string") throw new ReplyUnverifiedError();
+    sig = b64uDecode(mac);
+  } catch {
+    throw new ReplyUnverifiedError();
+  }
+  if (sig.length !== REPLY_MAC_BYTES) throw new ReplyUnverifiedError();
+  const ok = await crypto.subtle.verify("HMAC", await replyMacKey(labelKey, "verify"), sig, replyMacMessage(requestId, responseKeyMaterial));
+  if (!ok) throw new ReplyUnverifiedError();
 }

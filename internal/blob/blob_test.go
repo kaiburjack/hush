@@ -121,12 +121,6 @@ func conformance(t *testing.T, k *keyed, names func() []string) {
 	if got, err := s.Expiry(ctx, es[0]); err != nil || !got.Equal(exp) {
 		t.Fatalf("stored expiry %v (%v), want %v", got, err, exp)
 	}
-	if m := s.Match([]string{"otherID_1234", id}); m(es[0]) != id {
-		t.Fatal("Match missed the file")
-	}
-	if m := s.Match([]string{"otherID_1234"}); m(es[0]) != "" {
-		t.Fatal("Match matched another ID")
-	}
 	stop := errors.New("stop")
 	if err := s.Scan(ctx, time.Time{}, func(Entry) error { return stop }); !errors.Is(err, stop) {
 		t.Fatalf("callback error not propagated: %v", err)
@@ -170,13 +164,10 @@ func conformance(t *testing.T, k *keyed, names func() []string) {
 	if len(es) != 1 || es[0].LegacyID != legacy || es[0].Modified.IsZero() {
 		t.Fatalf("legacy scan %+v", es)
 	}
-	if m := s.Match([]string{legacy}); m(es[0]) != legacy {
-		t.Fatal("Match missed the legacy file")
-	}
-	if err := s.Migrate(ctx, es[0], exp); err != nil {
+	if err := s.Migrate(ctx, es[0], exp, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Migrate(ctx, es[0], exp); err != nil { // idempotent: already moved
+	if err := s.Migrate(ctx, es[0], exp, nil); err != nil { // idempotent: already moved
 		t.Fatalf("second migrate: %v", err)
 	}
 	if ns := names(); len(ns) != 1 || ns[0] != k.n.Name(legacy) {
@@ -189,7 +180,7 @@ func conformance(t *testing.T, k *keyed, names func() []string) {
 	if got, err := s.Expiry(ctx, es[0]); len(es) != 1 || es[0].LegacyID != "" || err != nil || !got.Equal(exp) {
 		t.Fatalf("migrated entry %+v expiry %v %v", es, got, err)
 	}
-	if err := s.Migrate(ctx, es[0], exp); err == nil {
+	if err := s.Migrate(ctx, es[0], exp, nil); err == nil {
 		t.Fatal("migrate of a keyed file accepted")
 	}
 	// Delete removes both names (a migration copy in flight).
@@ -211,6 +202,29 @@ func conformance(t *testing.T, k *keyed, names func() []string) {
 	}
 	if ns := names(); len(ns) != 0 {
 		t.Fatalf("remove left %v", ns)
+	}
+	// The record was deleted while the file was being moved (S3: its Delete
+	// ran during CopyObject, before the keyed copy existed): the keyed copy
+	// is removed again instead of outliving its record.
+	if err := k.b.put(ctx, legacy, strings.NewReader("old"), 3, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	asked := false
+	if err := s.Migrate(ctx, scanAll(t, s)[0], exp, func(context.Context) bool { asked = true; return true }); err != nil {
+		t.Fatal(err)
+	}
+	if ns := names(); !asked || len(ns) != 0 {
+		t.Fatalf("migration of a deleted record left %v (asked %v)", ns, asked)
+	}
+	// Still live: the keyed copy stays.
+	if err := k.b.put(ctx, legacy, strings.NewReader("old"), 3, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(ctx, scanAll(t, s)[0], exp, func(context.Context) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	if ns := names(); len(ns) != 1 || ns[0] != k.n.Name(legacy) {
+		t.Fatalf("live migration: %v", ns)
 	}
 }
 
@@ -509,5 +523,56 @@ func TestNewDriverSelection(t *testing.T) {
 	}
 	if _, ok := s.(*Disk); !ok {
 		t.Fatalf("got %T", s)
+	}
+}
+
+// A stored file's rename is made durable before Put returns (the upload is
+// then answered and its secret becomes ready): the directory is fsynced
+// after the rename, and a failed fsync fails the Put. The same for a
+// migration's rename.
+func TestDiskSyncsDirAfterRename(t *testing.T) {
+	t.Parallel()
+
+	d, dir := newDisk(t)
+	fs, ok := d.b.(*diskFS)
+	if !ok {
+		t.Fatalf("backend %T", d.b)
+	}
+	var synced []string // the directory's names at each sync
+	fs.syncDir = func(got string) error {
+		if got != dir {
+			t.Errorf("synced %q, want %q", got, dir)
+		}
+		synced = append(synced, strings.Join(dirNames(t, dir), ","))
+		return nil
+	}
+	if err := d.Put(ctx, "durable1", strings.NewReader("abc"), 3, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	name := d.n.Name("durable1")
+	if len(synced) != 1 || synced[0] != name {
+		t.Fatalf("syncs %v, want one after the rename to %s", synced, name)
+	}
+
+	// Migration: a legacy-named file moved to its keyed name.
+	if err := os.WriteFile(filepath.Join(dir, "legacy12"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var legacy Entry
+	for _, e := range scanAll(t, d) {
+		if e.LegacyID == "legacy12" {
+			legacy = e
+		}
+	}
+	if err := d.Migrate(ctx, legacy, time.Now().Add(time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 2 || strings.Contains(synced[1], "legacy12") || !strings.Contains(synced[1], d.n.Name("legacy12")) {
+		t.Fatalf("syncs %v, want a second one after the migration's rename", synced)
+	}
+
+	fs.syncDir = func(string) error { return errors.New("injected fsync failure") }
+	if err := d.Put(ctx, "durable2", strings.NewReader("abc"), 3, time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("a failed directory sync was not reported")
 	}
 }

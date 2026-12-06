@@ -3,7 +3,9 @@
 # release-please picks them up: runtime dependencies as fix(deps) (a patch
 # release), tooling as chore(deps) (no release). Every ecosystem waits a
 # cooldown before proposing a new version, so a compromised release has time
-# to be caught and yanked upstream.
+# to be caught and yanked upstream. Groups take minor and patch updates only:
+# a major gets a PR of its own (and a review, see dependabot-auto-merge.yml),
+# instead of riding along with routine bumps.
 version: 2
 
 multi-ecosystem-groups:
@@ -52,6 +54,7 @@ updates:
     groups:
       go-tools:
         patterns: ["*"]
+        update-types: [minor, patch]
 
   - package-ecosystem: npm
     directory: /web
@@ -87,6 +90,7 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+        update-types: [minor, patch]
 
   # Base images of the release image: they ship in it, hence fix(deps).
   - package-ecosystem: docker
@@ -102,6 +106,7 @@ updates:
     groups:
       docker-base-images:
         patterns: ["*"]
+        update-types: [minor, patch]
 
   # The compose example's seaweedfs.Dockerfile, and tools/images.Dockerfile:
   # the images CI runs (BuildKit, hadolint) and the versions of the tools
@@ -119,17 +124,24 @@ updates:
     groups:
       tool-images:
         patterns: ["*"]
+        update-types: [minor, patch]
 
   # ... and the images in docker-compose.yml (Valkey, curl), together with
-  # the same images in the Helm chart's values.yaml (and its chart
-  # dependencies, none today): one PR for both (multi-ecosystem group), so
-  # the copies stay equal (scripts/check-version-sync.sh).
+  # the same images in the Helm chart's values.yaml: one PR for both
+  # (multi-ecosystem group), so the copies stay equal
+  # (scripts/check-version-sync.sh). This group keeps majors in: splitting a
+  # major off would split the two copies, and the auto-merge workflow leaves
+  # a major for a human anyway.
+  # The chart uses the docker ecosystem, not helm: Dependabot's docker parser
+  # reads `values*.yaml` image maps ({repository, tag}) and its updater
+  # rewrites `tag: X@sha256:...` in place, tag and digest together. The helm
+  # ecosystem would not touch a separate `digest:` key.
   # Not covered here: .nvmrc (bump it with the node image; the version-sync
   # check fails until then), go.mod's `go` line (a new Go minor in the
   # Dockerfile needs it), the kubeconform schema commits in
   # scripts/chart-lint.sh (bumped with a new Kubernetes minor), and the tools
-  # preinstalled on the runner image (helm, kind, kubectl, yamllint,
-  # shellcheck), which GitHub updates.
+  # preinstalled on the runner image (kind, kubectl, yamllint, shellcheck),
+  # which GitHub updates.
   - package-ecosystem: docker-compose
     directory: /examples/compose
     multi-ecosystem-group: compose-and-chart-images
@@ -137,7 +149,7 @@ updates:
     cooldown:
       default-days: 7
 
-  - package-ecosystem: helm
+  - package-ecosystem: docker
     directory: /charts/hush
     multi-ecosystem-group: compose-and-chart-images
     patterns: ["*"]

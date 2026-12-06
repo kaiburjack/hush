@@ -70,17 +70,23 @@ describe("prefetchSecret off (W2)", () => {
     expect(opened).toHaveBeenCalledTimes(1);
   });
 
-  it("asks for the password only after fetching, and a wrong one can be re-entered without refetching", async () => {
+  it("offers an optional password field from the start; a missing or wrong one can be re-entered without refetching", async () => {
     const key = generateLinkKey();
     srv.on(`POST /api/secrets/${ID}/open`, await textSecret("pw protected", key, "right"));
     mount(key);
-    expect(await screen.findByRole("button", { name: "Reveal secret" })).toBeTruthy();
-    expect(screen.queryByLabelText("Password", { exact: true })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Reveal secret" }));
-    const pw = await screen.findByLabelText("Password", { exact: true });
-    expect(screen.getByText(/held only in this tab/)).toBeTruthy();
+    const button = await screen.findByRole("button", { name: "Reveal secret" });
+    // Nothing is known before fetching: the field is there (optional), so its answer moves nothing.
+    const pw = screen.getByLabelText("Password", { exact: true });
+    expect(screen.getByText(/Only needed if the sender protected/)).toBeTruthy();
+    expect(document.activeElement).not.toBe(pw);
+    const held = () => screen.getByText(/held only in this tab/).closest(".swap-layer")!.classList.contains("is-off");
+    expect(held()).toBe(true); // laid out (hidden) from the start, in one cell with the warning
+    await userEvent.click(button);
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "This secret is protected with a password. Enter it and try again.");
+    expect(held()).toBe(false);
+    // The same button (never a new element in its place), now asking to try again.
+    expect(screen.getByRole("button", { name: "Try again" })).toBe(button);
     await userEvent.type(pw, "wrong");
-    expect(screen.queryByRole("alert")).toBeNull(); // the password field is the prompt, not an error
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText(/password isn't right/)).toBeTruthy();
     await userEvent.clear(pw);

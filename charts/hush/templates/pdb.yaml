@@ -1,5 +1,12 @@
 {{- $mode := include "hush.mode" . | fromYaml }}
-{{- if and $mode.multi .Values.podDisruptionBudget.enabled }}
+{{- /* The fewest pods that may run: the HPA's minimum or replicaCount. With
+fewer than two, a PDB would block every node drain. */}}
+{{- $minPods := int (ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled) }}
+{{- if and $mode.multi .Values.podDisruptionBudget.enabled (ge $minPods 2) }}
+{{- $pdb := .Values.podDisruptionBudget }}
+{{- if and (eq (toString $pdb.maxUnavailable) "") (not (kindIs "string" $pdb.minAvailable)) (ge (int $pdb.minAvailable) $minPods) }}
+{{- fail (printf "podDisruptionBudget.minAvailable (%v) must be below the pod count (%d), or no pod could ever be evicted" $pdb.minAvailable $minPods) }}
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -8,13 +15,13 @@ metadata:
     {{- include "hush.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
 spec:
-  {{- if not (eq (toString .Values.podDisruptionBudget.maxUnavailable) "") }}
-  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  {{- if not (eq (toString $pdb.maxUnavailable) "") }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
   {{- else }}
-  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  minAvailable: {{ $pdb.minAvailable }}
   {{- end }}
   # A pod that never became ready may always be evicted (it serves nothing).
-  unhealthyPodEvictionPolicy: {{ .Values.podDisruptionBudget.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ $pdb.unhealthyPodEvictionPolicy }}
   selector:
     matchLabels:
       {{- include "hush.selectorLabels" . | nindent 6 }}

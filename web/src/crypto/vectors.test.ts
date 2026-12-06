@@ -12,12 +12,17 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { b64uDecode, b64uEncode, fromUtf8, type Bytes } from "./encoding";
-import { openEnvelope, sealEnvelope, type FilePayload, type Payload } from "./envelope";
+import { b64uDecode, b64uEncode, fromUtf8, utf8, type Bytes } from "./encoding";
+import { openEnvelope, parsePayload, sealEnvelope, type FilePayload, type Payload } from "./envelope";
 import { decryptFileStream, encryptedSize, encryptFile } from "./file";
 import {
   createResponseKeyWith,
+  deriveReplyMac,
+  deriveReplyToken,
+  deriveReplyVerifier,
   generateRequestKeyPair,
+  ReplyUnverifiedError,
+  verifyReplyMac,
   publicKeyFingerprint,
   recoverResponseKey,
   requestPublicKeyFromPrivate,
@@ -299,5 +304,37 @@ describe("cross-implementation vectors", () => {
       const { payload } = await openEnvelope(b64uDecode(v.envelope), b64uDecode(v.linkKey), v.password ?? undefined);
       expect(fromUtf8(new TextEncoder().encode(JSON.stringify(payload)))).toBe(v.payload);
     }
+  });
+});
+
+/** testdata/reply-auth-vectors.json: produced by internal/hushcrypto (reply_test.go), checked here (§1.4). */
+interface ReplyVector {
+  name: string;
+  labelKey: string;
+  requestId: string;
+  responseKeyMaterial: string;
+  replyToken: string;
+  replyVerifier: string;
+  replyMac: string;
+  payload: string;
+}
+
+describe("reply authorisation vectors (Go → TypeScript)", () => {
+  const vectors = (JSON.parse(readFileSync(resolve(root, "testdata/reply-auth-vectors.json"), "utf8")) as { vectors: ReplyVector[] }).vectors;
+
+  it("has vectors", () => expect(vectors.length).toBeGreaterThan(1));
+
+  it.each(vectors.map((v) => [v.name, v] as const))("%s: same token, verifier and MAC; the payload carries it", async (_n, v) => {
+    const lk = b64uDecode(v.labelKey);
+    const material = b64uDecode(v.responseKeyMaterial);
+    expect(await deriveReplyToken(lk)).toBe(v.replyToken);
+    expect(await deriveReplyVerifier(lk)).toBe(v.replyVerifier);
+    expect(await deriveReplyMac(lk, v.requestId, material)).toBe(v.replyMac);
+    await verifyReplyMac(lk, v.requestId, material, v.replyMac);
+    // Go's payload (replyMac last) parses here, and the web writes the same bytes.
+    const payload = parsePayload(utf8(v.payload));
+    expect(payload.replyMac).toBe(v.replyMac);
+    expect(JSON.stringify(payload)).toBe(v.payload);
+    await expect(verifyReplyMac(lk, v.requestId + "x", material, v.replyMac)).rejects.toBeInstanceOf(ReplyUnverifiedError);
   });
 });

@@ -15,13 +15,13 @@ import {
   encodeRespondFragment,
   fingerprintsMatch,
   generateRequestKeyPair,
-  openLabel,
+  openRequestLabel,
   publicKeyFingerprint,
   publicKeyFromPrivate,
   recoverResponseKey,
   RequestKeyError,
   requestPublicKeyFromPrivate,
-  sealLabel,
+  sealRequestTexts,
 } from "./request";
 
 function streamOf(bytes: Uint8Array, pieceSize = 7): ReadableStream<Uint8Array> {
@@ -325,10 +325,9 @@ describe.concurrent("secret requests", () => {
   });
 
   it("encrypts labels so only the link key opens them", async () => {
-    const { ciphertext, labelKey } = await sealLabel("staging DB password");
-    expect(ciphertext).not.toContain("staging");
-    expect(await openLabel(ciphertext, labelKey!)).toBe("staging DB password");
-    await expect(openLabel(ciphertext, randomBytes(32))).rejects.toThrow();
-    expect(await sealLabel("")).toEqual({ ciphertext: "", labelKey: null });
+    const { label, labelKey } = await sealRequestTexts("staging DB password", "");
+    expect(label).not.toContain("staging");
+    expect(await openRequestLabel(label, labelKey)).toBe("staging DB password");
+    await expect(openRequestLabel(label, randomBytes(32))).rejects.toThrow();
   });
 });

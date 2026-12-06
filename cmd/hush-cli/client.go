@@ -242,15 +242,14 @@ type serverConfig struct {
 		RequireForCreate bool `json:"requireForCreate"`
 	} `json:"auth"`
 	Limits struct {
-		MaxSecretBytes int64 `json:"maxSecretBytes"`
-		// MaxSecretBytesSignedIn: the limit for request replies (and
-		// signed-in creators); absent on older servers.
-		MaxSecretBytesSignedIn int64   `json:"maxSecretBytesSignedIn"`
-		MaxFileBytes           int64   `json:"maxFileBytes"`
-		Expiries               []int64 `json:"expiries"`
-		DefaultExpiry          int64   `json:"defaultExpiry"`
-		MaxExpiry              int64   `json:"maxExpiry"`
-		AllowCustomExpiry      bool    `json:"allowCustomExpiry"`
+		// MaxSecretBytes: the envelope limit for this caller's secrets and
+		// request replies (the anonymous limit without an API token).
+		MaxSecretBytes    int64   `json:"maxSecretBytes"`
+		MaxFileBytes      int64   `json:"maxFileBytes"`
+		Expiries          []int64 `json:"expiries"`
+		DefaultExpiry     int64   `json:"defaultExpiry"`
+		MaxExpiry         int64   `json:"maxExpiry"`
+		AllowCustomExpiry bool    `json:"allowCustomExpiry"`
 	} `json:"limits"`
 	Policy *struct {
 		MinExpiry          int64  `json:"minExpiry"`

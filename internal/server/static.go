@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"io/fs"
 	"mime"
@@ -22,6 +24,9 @@ type staticAsset struct {
 	ctype      string
 	raw, gz    []byte // gz is nil when compression doesn't help
 	etag, gzET string
+	// sri is the Subresource Integrity value of raw ("sha384-<base64>"):
+	// SRI hashes the decoded body, so it holds for the gzip form too.
+	sri string
 }
 
 var compressible = map[string]bool{".js": true, ".mjs": true, ".css": true, ".html": true}
@@ -33,7 +38,9 @@ func newStaticAsset(name string, raw []byte) *staticAsset {
 	}
 	sum := sha256.Sum256(raw)
 	tag := hex.EncodeToString(sum[:12])
-	a := &staticAsset{ctype: ctype, raw: raw, etag: `"` + tag + `"`, gzET: `"` + tag + `-gz"`}
+	sri := sha512.Sum384(raw)
+	a := &staticAsset{ctype: ctype, raw: raw, etag: `"` + tag + `"`, gzET: `"` + tag + `-gz"`,
+		sri: "sha384-" + base64.StdEncoding.EncodeToString(sri[:])}
 	if compressible[path.Ext(name)] {
 		var b bytes.Buffer
 		zw, err := gzip.NewWriterLevel(&b, gzip.BestCompression)

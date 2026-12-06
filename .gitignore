@@ -53,3 +53,9 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Profiles, logs and Go test output from local runs
+*.pprof
+*.prof
+*.log
+*.out

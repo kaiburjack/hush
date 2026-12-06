@@ -89,6 +89,7 @@ export const request = {
   "request.replaced": "New keys are in place. Send this new link; the old one no longer works.",
   "request.replaceStoreFailed": "This browser couldn't store the new keys (storage is full or disabled), so nothing was changed. The current keys and link still work.",
   "request.replaceServerFailed": "The server didn't accept the new key, so the current keys and link still work.",
+  "request.outcomeUnknown": "The server couldn't confirm whether the request was created. Its key never left this page, so nobody can use it: create it again.",
   "request.replaceUnconfirmed": "The server didn't confirm the new key, so this browser kept the current keys. If the link you sent stops working, replace the key pair again.",
   "request.replaceRestoreFailed": "This browser couldn't put the current keys back. Export the request now: the export below has the keys the server still uses.",
 

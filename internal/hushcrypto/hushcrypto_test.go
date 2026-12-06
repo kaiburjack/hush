@@ -223,6 +223,41 @@ func TestParsePayloadRejects(t *testing.T) {
 	}
 }
 
+// ParsePayload reads a payload like the web app's strict decoder: invalid
+// UTF-8 is refused (it used to become U+FFFD), and members are read by exact
+// name, a duplicate name (exact or in another case) being refused (Go's
+// decoder took the last one).
+func TestParsePayloadStrict(t *testing.T) {
+	t.Parallel()
+
+	bad := map[string]string{
+		"invalid UTF-8 in a string": "{\"v\":1,\"type\":\"text\",\"text\":\"a\xffb\"}",
+		"invalid UTF-8 outside":     "{\"v\":1,\"type\":\"text\",\"text\":\"ab\"}\xff",
+		"duplicate name":            `{"v":1,"type":"text","text":"a","text":"b"}`,
+		"case-variant name":         `{"v":1,"type":"text","text":"a","Text":"b"}`,
+		"case-variant only":         `{"v":1,"type":"text","TEXT":"a"}`,
+		"case-variant version":      `{"V":1,"type":"text","text":"a"}`,
+		"duplicate type":            `{"v":1,"type":"file","type":"text","text":"a"}`,
+		"trailing data":             `{"v":1,"type":"text","text":"a"} {}`,
+		"two objects":               `{"v":1,"type":"text","text":"a"}{"v":1}`,
+		"duplicate file size":       `{"v":1,"type":"file","name":"a","mime":"b","size":3,"size":4,"chunkSize":2,"nonce":"n"}`,
+	}
+	for name, s := range bad {
+		if _, err := ParsePayload([]byte(s)); !errors.Is(err, ErrMalformed) && !errors.Is(err, ErrUnsupportedVersion) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A member in another case is not the member: no note.
+	p, err := ParsePayload([]byte(`{"v":1,"type":"file","name":"a","mime":"b","size":3,"chunkSize":2,"nonce":"n","Text":"t"}`))
+	if fp, ok := p.(*FilePayload); err != nil || !ok || fp.Note != "" {
+		t.Fatalf("%+v %v", p, err)
+	}
+	p, err = ParsePayload([]byte(`{"v":1,"type":"text","text":"Grüße \u00e4 ✓"}`))
+	if tp, ok := p.(*TextPayload); err != nil || !ok || tp.Text != "Grüße ä ✓" {
+		t.Fatalf("%+v %v", p, err)
+	}
+}
+
 func encryptAll(t *testing.T, plain []byte, chunk int) ([]byte, []byte, string) {
 	t.Helper()
 	key := NewLinkKey()

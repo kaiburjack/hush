@@ -99,6 +99,9 @@ h3 {
   letter-spacing: -0.012em;
   margin: 0;
   text-wrap: balance;
+  /* Headings can carry user input (an email, a file name): a long unbreakable token wraps
+     instead of overflowing a phone screen, in every language. */
+  overflow-wrap: anywhere;
 }
 
 h1 {
@@ -288,6 +291,8 @@ a {
   color: var(--muted);
   font-size: 1.0625rem;
   max-width: 56ch;
+  /* "…signed in as {email}" and similar: long addresses wrap. */
+  overflow-wrap: anywhere;
 }
 
 .stack {
@@ -338,11 +343,14 @@ a {
 .field-hint {
   font-size: 0.8125rem;
   color: var(--muted);
+  /* Hints and errors can name an email address or a file name. */
+  overflow-wrap: anywhere;
 }
 .field-error {
   font-size: 0.875rem;
   color: var(--danger);
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 input[type="text"],
@@ -515,12 +523,17 @@ input.mono-input {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
-.secret-input {
+.secret-input,
+.secret-input-panel {
   display: grid;
 }
-.secret-input > .field + .field,
-.secret-input > .dropzone + .field,
-.secret-input > .field-error + .field {
+/* The panel holds the text or file input (the tabpanel when files are allowed). */
+.secret-input-panel {
+  min-width: 0;
+}
+.secret-input-panel > .field + .field,
+.secret-input-panel > .dropzone + .field,
+.secret-input-panel > .field-error + .field {
   margin-top: 1rem;
 }
 
@@ -814,6 +827,19 @@ input.mono-input {
   flex-wrap: wrap;
   gap: 0.4rem;
   max-width: 100%;
+}
+.revealed-actions.is-off {
+  visibility: hidden;
+}
+
+/* "Show … again" after leaving the page: in the revealed content's cell (see SecretOpener). */
+.swap-slot > .concealed {
+  align-content: start;
+  justify-items: start;
+  gap: 0.6rem;
+}
+.concealed > p {
+  margin: 0;
 }
 
 .secret-reveal {
@@ -1147,8 +1173,46 @@ input.mono-input {
   visibility: hidden;
 }
 .pill .stable-label > *,
+h2 > .stable-label > *,
+.timeline-label .stable-label > *,
 .progress-label .stable-label > * {
   text-align: start;
+}
+
+/* A message line sized to the longest message it can show (ReservedMessage). */
+.reserved-message {
+  display: grid;
+}
+.reserved-message > * {
+  grid-area: 1 / 1;
+  margin: 0;
+  min-width: 0;
+}
+.reserved-message > .is-off {
+  visibility: hidden;
+}
+.reserved-message > [data-text]::before {
+  content: attr(data-text);
+}
+/* Reserved (hidden) copies of messages are drawn from an attribute: they size their box but are
+   not page text (find-in-page, tests and assistive technology never see them). */
+[data-reserve]::before {
+  content: attr(data-reserve);
+}
+
+/* Headings that take focus when their view replaces the one acted in: a programmatic focus
+   target, not a control, so no focus ring. */
+h1[tabindex="-1"]:focus,
+h2[tabindex="-1"]:focus,
+.focus-target:focus {
+  outline: none;
+}
+
+/* Text laid out but not shown (yet, or any more): it keeps its space, so nothing moves. */
+.row-main .is-off,
+.timeline .is-off,
+.confirm.is-off {
+  visibility: hidden;
 }
 
 /* A slot that is always there, so a message appearing pushes nothing down... */
@@ -1453,11 +1517,14 @@ input.mono-input {
   overflow-wrap: break-word;
 }
 :lang(de) .btn,
-:lang(de) .notice-title,
+:lang(de) .notice-title {
+  hyphens: auto;
+  overflow-wrap: break-word;
+}
+/* Headings hyphenate too, but keep breaking anywhere as the last resort (see h1–h3). */
 :lang(de) h1,
 :lang(de) h2 {
   hyphens: auto;
-  overflow-wrap: break-word;
 }
 
 /* Two states of one area share a grid cell sized to the larger; only the active one is shown. */
@@ -1486,4 +1553,43 @@ input.mono-input {
 }
 .session-notice > .notice {
   width: 100%;
+}
+
+/* "Update available — Reload": floats over the page (no layout shift), clear of the safe areas. */
+.update-notice {
+  position: fixed;
+  z-index: 50;
+  right: max(0.75rem, env(safe-area-inset-right));
+  bottom: max(0.75rem, env(safe-area-inset-bottom));
+  left: max(0.75rem, env(safe-area-inset-left));
+  margin-left: auto;
+  max-width: 26rem;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.75rem 0.75rem 0.75rem 1rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--primary);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  font-size: 0.9375rem;
+}
+.update-notice-text {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.update-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.update-notice-actions .btn {
+  min-height: 44px;
+  min-width: 44px;
 }

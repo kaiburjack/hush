@@ -32,6 +32,12 @@ fullnameOverride: ""
 # `*_file` keys of every credential under `secrets`, and refuses secret values
 # here (`database.password`, `files.s3.secret_key`, `auth.client_secret`,
 # `auth.session_key`, `smtp.password`, `auth.api_tokens`, `webhooks[].secret`).
+# `database.path` and `files.dir` must be absolute, clean paths below /data or a
+# writable `extraVolumeMounts` path; passwords in `database.url` (userinfo or
+# `password=`) are refused (use `secrets.databasePassword`, or
+# `secrets.sentinelPassword` for Sentinels).
+# With `metrics.enabled`, /metrics gets its own listener, `metrics.addr`
+# (default `:9090`), never the main port.
 # Behind an ingress controller, set `trusted_proxies` (and `client_ip.header` if
 # it is not X-Forwarded-For) or `proxy_protocol`; see the chart README.
 # Hush's process sandbox (Landlock and a seccomp exec filter, applied by Hush
@@ -39,6 +45,53 @@ fullnameOverride: ""
 # are set to false; see the chart README.
 # @default -- `{}` (SQLite and disk files on the PVC)
 config: {}
+
+# -- `frontend_url`: origin of a web UI hosted separately (a static host or CDN,
+# Yopass's `--frontend-url`), e.g. `https://secrets.example.com`. Sign-in and
+# sign-out return there, links and mails point there, the embedded UI
+# redirects there, and it may call the API with credentials (CORS). Needs
+# `config.public_url` (the API's own origin). Register `<frontendUrl>/` as the
+# IdP's post-logout redirect URI.
+frontendUrl: ""
+
+cors:
+  # -- `http.cors.allowed_origins`: further exact origins (`https://host[:port]`,
+  # http only for loopback) whose web UIs may call the API with credentials.
+  # `*` and `null` are refused. Needs `config.public_url`.
+  allowedOrigins: []
+
+# -- `http.assets_url`: base URL of an asset origin (a bucket behind nginx or a
+# CDN) that keeps every release's hashed `/assets/` files, e.g.
+# `https://static.example.com/hush` (https; http only for loopback; no query).
+# Pages then load the bundle from there (with Subresource Integrity), so a page
+# from the old release still loads while pods of the new one serve it.
+# Deploy order: export the new release's files (`hush -export-assets <dir>`),
+# sync them to the bucket, then roll out. See the chart README.
+# Not with `frontendUrl` (Hush serves no pages then).
+assetsUrl: ""
+
+# -- `http.html_cache_control`: Cache-Control of the HTML shell on ID-free
+# pages (`/`, `/help`, ...). Empty: Hush's default, `no-cache`. A value that
+# lets browsers or edges reuse the shell (`max-age`, `s-maxage`) needs
+# `assetsUrl` for rolling updates (Hush warns otherwise). Pages whose path may
+# carry a secret or request ID always get `private, no-cache`.
+htmlCacheControl: ""
+
+files:
+  # -- `files.sweep`: the periodic sweep that deletes orphaned files (one HEAD
+  # request per object). Turn it off on S3 when a bucket lifecycle rule
+  # deletes objects older than `limits.max_expiry` plus one hour, rounded up
+  # to whole days, instead (31 days for the default 30d; Hush logs the number
+  # at startup).
+  sweep: true
+  # -- `files.sweep_interval` (1m to 24h; empty: Hush's default, 1h)
+  sweepInterval: ""
+
+database:
+  # -- `database.sentinel_username`: user for the Redis Sentinels, with a
+  # Sentinel `config.database.url` (`redis://sentinel-1:26379/0?master_name=mymaster&addr=sentinel-2:26379`).
+  # Its password: `secrets.sentinelPassword`.
+  sentinelUsername: ""
 
 # Credentials, each mounted as a file under /run/secrets/hush/ and referenced
 # through Hush's matching *_file key. Never environment variables, never the
@@ -49,6 +102,10 @@ secrets:
   # -- `database.password_file`: external Redis/Valkey password (not with `valkey.enabled`)
   # @default -- `{"existingSecret": "", "key": "", "value": ""}`
   databasePassword: {existingSecret: "", key: "", value: ""}
+  # -- `database.sentinel_password_file`: password of the Redis Sentinels (Sentinel
+  # `config.database.url` only)
+  # @default -- `{"existingSecret": "", "key": "", "value": ""}`
+  sentinelPassword: {existingSecret: "", key: "", value: ""}
   # -- `files.s3.secret_key_file`: S3 secret access key
   # @default -- `{"existingSecret": "", "key": "", "value": ""}`
   s3SecretKey: {existingSecret: "", key: "", value: ""}
@@ -66,7 +123,8 @@ secrets:
   # @default -- `{"existingSecret": "", "key": "", "value": ""}`
   apiTokens: {existingSecret: "", key: "", value: ""}
   # -- `webhooks[].secret_file`, by webhook `name` (each name must exist in
-  # `config.webhooks`), e.g. `{alerts: {existingSecret: hush-webhooks, key: alerts}}`
+  # `config.webhooks`, each entry needs `existingSecret` or `value`), e.g.
+  # `{alerts: {existingSecret: hush-webhooks, key: alerts}}`
   webhooks: {}
 
 # -- Port Hush listens on (sets `config.addr`)
@@ -79,6 +137,11 @@ service:
   port: 80
   # -- Service annotations
   annotations: {}
+  # -- `Local` keeps the client's source address for NodePort/LoadBalancer
+  # Services (empty: Kubernetes' default, `Cluster`)
+  externalTrafficPolicy: ""
+  # -- CIDRs allowed to reach a LoadBalancer Service (empty: any)
+  loadBalancerSourceRanges: []
 
 ingress:
   # -- Create an Ingress
@@ -150,17 +213,20 @@ goMemLimit: ""
 terminationGracePeriodSeconds: 40
 
 probes:
-  # -- Startup probe (`/healthz`): allows `startup_timeout` (60s) of dependency retries
-  # @default -- every 2s, up to 45 failures
+  # -- Startup probe (`/livez`: Hush only listens once its store and file
+  # store are reachable). Without a `failureThreshold` the chart derives it
+  # from `config.startup_timeout` (Hush's dependency retries, default 60s, at
+  # most 10m) plus 30s.
+  # @default -- every 2s; 45 failures with the default startup_timeout
   startup:
-    httpGet: {path: /healthz, port: http}
+    httpGet: {path: /livez, port: http}
     periodSeconds: 2
     timeoutSeconds: 3
-    failureThreshold: 45
-  # -- Liveness probe (`/healthz`); tolerant of short database blips
+  # -- Liveness probe (`/livez`: the process only, never the store; a database
+  # outage must not restart every pod, and restarts cannot fix it)
   # @default -- every 10s, 6 failures
   liveness:
-    httpGet: {path: /healthz, port: http}
+    httpGet: {path: /livez, port: http}
     periodSeconds: 10
     timeoutSeconds: 5
     failureThreshold: 6
@@ -207,6 +273,10 @@ serviceAccount:
   # -- Annotations
   annotations: {}
 
+# -- Deployment annotations, e.g. Stakater Reloader's
+# `secret.reloader.stakater.com/reload: <tls Secret>`: Hush loads `config.tls`
+# certificates at startup only, so a renewed certificate needs a rollout.
+deploymentAnnotations: {}
 # -- Extra environment variables (no secrets: use `secrets`)
 extraEnv: []
 # -- Extra volumes
@@ -232,7 +302,8 @@ priorityClassName: ""
 autoscaling:
   # -- Create a HorizontalPodAutoscaler
   enabled: false
-  # -- Minimum replicas
+  # -- Minimum replicas (below 2 the chart creates no PodDisruptionBudget: it
+  # would block node drains)
   minReplicas: 2
   # -- Maximum replicas
   maxReplicas: 5
@@ -240,9 +311,10 @@ autoscaling:
   targetCPUUtilizationPercentage: 75
 
 podDisruptionBudget:
-  # -- Create a PodDisruptionBudget (only with more than one pod)
+  # -- Create a PodDisruptionBudget (only when at least two pods always run:
+  # `replicaCount`, or `autoscaling.minReplicas`)
   enabled: true
-  # -- minAvailable (ignored when maxUnavailable is set)
+  # -- minAvailable (ignored when maxUnavailable is set; a number must be below the pod count)
   minAvailable: 1
   # -- maxUnavailable
   maxUnavailable: ""
@@ -250,7 +322,8 @@ podDisruptionBudget:
   unhealthyPodEvictionPolicy: AlwaysAllow
 
 # Prometheus Operator ServiceMonitor. Requires `config.metrics.enabled: true`;
-# with `config.metrics.addr` (e.g. ":9090") the separate metrics port is scraped.
+# scrapes the separate metrics port (`config.metrics.addr`, default ":9090",
+# plain HTTP). With `networkPolicy.enabled` it needs `networkPolicy.metricsFrom`.
 serviceMonitor:
   # -- Create a ServiceMonitor
   enabled: false
@@ -295,10 +368,9 @@ valkey:
   image:
     # -- Valkey image (Chainguard, distroless)
     repository: cgr.dev/chainguard/valkey
-    # -- Tag
-    tag: latest
-    # -- Digest (Chainguard's free tier only publishes `latest`; the digest pins it)
-    digest: sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d
+    # -- Tag and digest (`tag@sha256:...`, the form Dependabot updates).
+    # Chainguard's free tier only publishes `latest`; the digest pins it.
+    tag: latest@sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d
     # -- Pull policy
     pullPolicy: IfNotPresent
   auth:
@@ -310,7 +382,9 @@ valkey:
     passwordKey: password
     # -- Key of the ACL file in existingSecret
     aclKey: users.acl
-  # -- Valkey's `maxmemory` (empty: 75% of `valkey.resources.limits.memory`)
+  # -- Valkey's `maxmemory`, a Kubernetes quantity (`200Mi`) or bytes, below the
+  # memory limit. Empty: 50% of `valkey.resources.limits.memory`, because an AOF
+  # rewrite forks Valkey and copy-on-write may duplicate the pages written meanwhile.
   maxmemory: ""
   # -- Close idle clients after this many seconds (must exceed Hush's
   # `database.conn_max_idle_time`, which the chart sets to 4m)
@@ -326,10 +400,13 @@ valkey:
     limits:
       cpu: "1"
       memory: 256Mi
+  # The StatefulSet's volumeClaimTemplate: Kubernetes refuses to change it, so
+  # `helm upgrade` fails when these change. To resize, expand the PVC
+  # (`data-<release>-hush-valkey-0`) directly if its StorageClass allows it.
   persistence:
-    # -- StorageClass (empty: the cluster default)
+    # -- StorageClass (empty: the cluster default). Fixed after the install (StatefulSet volumeClaimTemplate).
     storageClass: ""
-    # -- Size of the AOF volume
+    # -- Size of the AOF volume. Fixed after the install (StatefulSet volumeClaimTemplate).
     size: 2Gi
   # -- Node selector
   nodeSelector: {}
@@ -345,7 +422,7 @@ test:
   image:
     # -- curl image for the test pod
     repository: docker.io/curlimages/curl
-    # -- Tag
-    tag: 8.23.0
-    # -- Digest
-    digest: sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+    # -- Tag and digest (`tag@sha256:...`, the form Dependabot updates)
+    tag: 8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+    # -- Pull policy
+    pullPolicy: IfNotPresent

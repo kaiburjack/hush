@@ -1,0 +1,329 @@
+{
+  "comment": "Strict JSON (docs/DESIGN.md §1.2, \"Reading decrypted JSON\"): every case is checked by internal/hushcrypto (strictjson_test.go) and by the web (src/crypto/strictjson.test.ts). b64u is the exact input; text repeats it when it is valid UTF-8. strict: one strict JSON value; object: a strict JSON object; payload: what a secret payload parses as (text, file or reject). Edit this file by hand or with a script; both sides must agree on every case.",
+  "cases": [
+    {
+      "name": "text payload",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIn0",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "file payload",
+      "text": "{\"v\":1,\"type\":\"file\",\"name\":\"a.txt\",\"mime\":\"text/plain\",\"size\":3,\"chunkSize\":1048576,\"nonce\":\"AAAAAAAAAAA\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoiZmlsZSIsIm5hbWUiOiJhLnR4dCIsIm1pbWUiOiJ0ZXh0L3BsYWluIiwic2l6ZSI6MywiY2h1bmtTaXplIjoxMDQ4NTc2LCJub25jZSI6IkFBQUFBQUFBQUFBIn0",
+      "strict": true,
+      "object": true,
+      "payload": "file"
+    },
+    {
+      "name": "whitespace around the value",
+      "text": " \r\n\t{\"v\":1,\"type\":\"text\",\"text\":\"a\"} \n",
+      "b64u": "IA0KCXsidiI6MSwidHlwZSI6InRleHQiLCJ0ZXh0IjoiYSJ9IAo",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "duplicate name",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"text\":\"b\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwidGV4dCI6ImIifQ",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "duplicate name in another case",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"Text\":\"b\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiVGV4dCI6ImIifQ",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "duplicate written with an escape",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"\\u0074ext\":\"b\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiXHUwMDc0ZXh0IjoiYiJ9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "duplicate of an unknown member",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"x\":1,\"X\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwieCI6MSwiWCI6Mn0",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "duplicate __proto__",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"__proto__\":1,\"__PROTO__\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiX19wcm90b19fIjoxLCJfX1BST1RPX18iOjJ9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "non-ASCII names differing in case",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"ÄÖ\":1,\"äö\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiw4TDliI6MSwiw6TDtiI6Mn0",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "Kelvin sign folds to k",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"k\":1,\"K\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiayI6MSwi4oSqIjoyfQ",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "dotted capital I folds to i",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"i\":1,\"İ\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiaSI6MSwixLAiOjJ9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "capital sigma folds to small sigma",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"σ\":1,\"Σ\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiz4MiOjEsIs6jIjoyfQ",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "final sigma is not small sigma",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"ς\":1,\"Σ\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiz4IiOjEsIs6jIjoyfQ",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "sharp s is not ss",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"ß\":1,\"SS\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiw58iOjEsIlNTIjoyfQ",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "lone surrogate escapes in names collide",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"\\ud800\":1,\"\\udbff\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiXHVkODAwIjoxLCJcdWRiZmYiOjJ9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "lone surrogate escape and U+FFFD collide",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"\\ud800\":1,\"�\":2}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwiXHVkODAwIjoxLCLvv70iOjJ9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "lone surrogate escape in a value",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"\\ud800\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJcdWQ4MDAifQ",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "duplicate in a nested object",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"x\":{\"a\":1,\"A\":2}}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwieCI6eyJhIjoxLCJBIjoyfX0",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "duplicate in an object in an array",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"x\":[1,{\"a\":1,\"a\":2}]}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwieCI6WzEseyJhIjoxLCJhIjoyfV19",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "same name in different objects",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"x\":{\"text\":1,\"v\":2},\"y\":[{\"v\":3},{\"v\":4}]}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwieCI6eyJ0ZXh0IjoxLCJ2IjoyfSwieSI6W3sidiI6M30seyJ2Ijo0fV19",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "invalid UTF-8 in a string",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiL_In0",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "UTF-8 encoded surrogate",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiLtoIAifQ",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "overlong UTF-8",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiLAryJ9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "truncated UTF-8 sequence",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiLigiJ9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "byte order mark",
+      "text": "﻿{\"v\":1,\"type\":\"text\",\"text\":\"a\"}",
+      "b64u": "77u_eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIn0",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "raw control character in a string",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\u0001\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhASJ9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "data after the value",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\"} {}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIn0ge30",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "two values",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\"}{\"v\":1,\"type\":\"text\",\"text\":\"a\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIn17InYiOjEsInR5cGUiOiJ0ZXh0IiwidGV4dCI6ImEifQ",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "trailing comma",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIix9",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "empty input",
+      "text": "",
+      "b64u": "",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "nested 64 deep",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwieCI6W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dfQ",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "nested 65 deep",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwieCI6W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW11dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV19",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "number out of double range",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"n\":1e400}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwibiI6MWU0MDB9",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "version out of double range",
+      "text": "{\"v\":1e400,\"type\":\"text\",\"text\":\"a\"}",
+      "b64u": "eyJ2IjoxZTQwMCwidHlwZSI6InRleHQiLCJ0ZXh0IjoiYSJ9",
+      "strict": true,
+      "object": true,
+      "payload": "reject"
+    },
+    {
+      "name": "version written as 1.0",
+      "text": "{\"v\":1.0,\"type\":\"text\",\"text\":\"a\"}",
+      "b64u": "eyJ2IjoxLjAsInR5cGUiOiJ0ZXh0IiwidGV4dCI6ImEifQ",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "array at the top",
+      "text": "[1,2]",
+      "b64u": "WzEsMl0",
+      "strict": true,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "string at the top",
+      "text": "\"text\"",
+      "b64u": "InRleHQi",
+      "strict": true,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "replyMac that is not a string is ignored",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"a\",\"replyMac\":1}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJhIiwicmVwbHlNYWMiOjF9",
+      "strict": true,
+      "object": true,
+      "payload": "text"
+    },
+    {
+      "name": "file payload with a duplicate nonce",
+      "text": "{\"v\":1,\"type\":\"file\",\"name\":\"a\",\"mime\":\"b\",\"size\":0,\"chunkSize\":1,\"nonce\":\"AAAAAAAAAAA\",\"NONCE\":\"BBBBBBBBBBB\"}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoiZmlsZSIsIm5hbWUiOiJhIiwibWltZSI6ImIiLCJzaXplIjowLCJjaHVua1NpemUiOjEsIm5vbmNlIjoiQUFBQUFBQUFBQUEiLCJOT05DRSI6IkJCQkJCQkJCQkJCIn0",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "request label tag in another case",
+      "text": "{\"v\":1,\"type\":\"text\",\"text\":\"x\",\"field\":\"note\",\"Field\":\"label\",\"hasNote\":false}",
+      "b64u": "eyJ2IjoxLCJ0eXBlIjoidGV4dCIsInRleHQiOiJ4IiwiZmllbGQiOiJub3RlIiwiRmllbGQiOiJsYWJlbCIsImhhc05vdGUiOmZhbHNlfQ",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    },
+    {
+      "name": "key file with a case variant",
+      "text": "{\"v\":2,\"id\":\"a\",\"ID\":\"b\"}",
+      "b64u": "eyJ2IjoyLCJpZCI6ImEiLCJJRCI6ImIifQ",
+      "strict": false,
+      "object": false,
+      "payload": "reject"
+    }
+  ]
+}

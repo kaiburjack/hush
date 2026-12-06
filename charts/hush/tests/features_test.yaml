@@ -1,0 +1,70 @@
+suite: separate frontend (CORS), file sweep and Redis Sentinel
+templates:
+  - configmap.yaml
+  - deployment.yaml
+  - secret.yaml
+release:
+  name: rel
+tests:
+  - it: sets frontend_url and the CORS origins
+    template: configmap.yaml
+    set:
+      config.public_url: https://api.example.com
+      frontendUrl: https://secrets.example.com
+      cors.allowedOrigins: [https://tools.example.com, "http://localhost:5173"]
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "(?m)^frontend_url: https://secrets.example.com$"}
+      - matchRegex:
+          path: 'data["hush.yaml"]'
+          pattern: "http:\\n  cors:\\n    allowed_origins:\\n    - https://tools.example.com\\n    - http://localhost:5173\\n"
+  - it: leaves the sweep at Hush's defaults
+    template: configmap.yaml
+    asserts:
+      - notMatchRegex: {path: 'data["hush.yaml"]', pattern: "sweep"}
+  - it: turns the sweep off and sets its interval
+    template: configmap.yaml
+    set:
+      files.sweep: false
+      files.sweepInterval: 6h
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "files:\\n  dir: /data/files\\n  sweep: false\\n  sweep_interval: 6h\\n"}
+  - it: wires the Sentinel user and the Sentinel password file
+    set:
+      config.database.driver: redis
+      config.database.url: "redis://sentinel-1:26379/0?master_name=mymaster&addr=sentinel-2:26379"
+      config.files.enabled: false
+      database.sentinelUsername: sentinel-user
+      secrets.sentinelPassword: {existingSecret: hush-redis, key: sentinel-password}
+      secrets.databasePassword: {existingSecret: hush-redis, key: password}
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "sentinel_username: sentinel-user"}
+        template: configmap.yaml
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "sentinel_password_file: /run/secrets/hush/sentinelPassword"}
+        template: configmap.yaml
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "password_file: /run/secrets/hush/databasePassword"}
+        template: configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes[?(@.name == "secrets")].projected.sources
+          content: {secret: {name: hush-redis, items: [{key: sentinel-password, path: sentinelPassword}]}}
+        template: deployment.yaml
+  - it: stores a Sentinel password given as a value in the chart's Secret
+    template: secret.yaml
+    set:
+      config.database.driver: redis
+      config.database.url: "redis://sentinel-1:26379/0?master_name=mymaster"
+      config.files.enabled: false
+      secrets.sentinelPassword.value: example-sentinel-password
+    asserts:
+      - equal: {path: data.sentinelPassword, value: ZXhhbXBsZS1zZW50aW5lbC1wYXNzd29yZA==}
+  - it: sets the asset origin and the HTML Cache-Control
+    template: configmap.yaml
+    set:
+      assetsUrl: https://static.example.com/hush
+      htmlCacheControl: "public, max-age=60, stale-while-revalidate=300"
+    asserts:
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "(?m)^  assets_url: https://static.example.com/hush$"}
+      - matchRegex: {path: 'data["hush.yaml"]', pattern: "(?m)^  html_cache_control: public, max-age=60, stale-while-revalidate=300$"}
+  - it: leaves the asset origin and the HTML Cache-Control at Hush's defaults
+    template: configmap.yaml
+    asserts:
+      - notMatchRegex: {path: 'data["hush.yaml"]', pattern: "assets_url|html_cache_control"}

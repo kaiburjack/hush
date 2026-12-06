@@ -3,30 +3,21 @@
 One-time settings for `github.com/HBTGmbH/hush` that cannot live in the
 repository itself. Paths refer to the repository's **Settings** unless noted.
 
-## 1. First push and first release
+## 1. General (before the first push)
 
-1. Create the repository empty (no README, license or .gitignore), then push
-   `main`. **The first commit must be a `feat:` commit** (e.g.
-   `feat: initial release`): release-please opens a release PR only for
-   commits whose type it releases (`feat`, `fix`, `perf`, `revert`, `deps`),
-   ignores non-conventional commits, and with nothing but hidden types such
-   as `chore:` opens none. The **first release is then 0.1.0**
-   (`"initial-version"` in `release-please-config.json`). The manifest's
-   `0.0.0` and the `0.0.0` in `charts/hush/Chart.yaml` only mark
-   "unreleased". To start at another version, add a footer line
-   `Release-As: X.Y.Z` to the commit body.
-2. The Release workflow then opens the release PR `chore(main): release 0.1.0`
-   (with the CHANGELOG and the version bump in `web/package.json`,
-   `web/package-lock.json` and `charts/hush/Chart.yaml`). Merge it (squash) to
-   release; see section 7.
-
-## 2. General
+Create the repository empty (no README, license or .gitignore) and make these
+settings **before pushing anything**: the first push to `main` already runs
+the Release workflow, which needs the `release` environment and the
+permission to open the release PR. Do section 4 now as well, and section 6
+if you use the GitHub App. The ruleset (section 3) comes after the first
+push, once the workflows have run and their check names are selectable.
 
 - *General → Pull Requests*: allow **squash merging** only, with *Default
   commit message* = **Pull request title** (the title is the Conventional
   Commit release-please reads). Disable merge commits and rebase merging.
-  Enable *Always suggest updating pull request branches*, *Allow auto-merge*
-  (section 3a) and *Automatically delete head branches*.
+  Enable *Allow auto-merge* (section 3a) and *Automatically delete head
+  branches*. *Always suggest updating pull request branches* is optional: the
+  merge queue (section 3) tests every PR on top of the current `main` anyway.
 - *Actions → General*: *Workflow permissions* = **Read repository contents and
   packages permissions** (every workflow declares what it needs), and **allow
   GitHub Actions to create and approve pull requests** (release-please opens the
@@ -35,6 +26,24 @@ repository itself. Paths refer to the repository's **Settings** unless noted.
 - *Environments*: create **`release`** with *Deployment branches and tags* =
   **Selected branches and tags**, with one rule for the branch `main`; no
   required reviewers (it runs on every push to main). It holds the optional release-please App secret (section 6).
+
+## 2. First push and first release
+
+1. With the settings of section 1 in place, push `main`. **The first commit
+   must have a released type**, e.g. `feat: initial release` (`fix:` works
+   as well): release-please opens a
+   release PR only for commits whose type it releases (`feat`, `fix`, `perf`,
+   `revert`, `deps`), ignores non-conventional commits, and with nothing but
+   hidden types such as `chore:` or `docs:` opens none. With `feat:` or
+   `fix:` alike, the **first release is 0.1.0** (`"initial-version"` in
+   `release-please-config.json`). The manifest's
+   `0.0.0` and the `0.0.0` in `charts/hush/Chart.yaml` only mark
+   "unreleased". To start at another version, add a footer line
+   `Release-As: X.Y.Z` to the commit body.
+2. The Release workflow then opens the release PR `chore(main): release 0.1.0`
+   (with the CHANGELOG and the version bump in `web/package.json`,
+   `web/package-lock.json` and `charts/hush/Chart.yaml`). Merge it (squash) to
+   release; see section 7.
 
 ## 3. Ruleset for `main`
 
@@ -46,8 +55,11 @@ default branch:
 - **Require a pull request before merging**: 1 approval (or 0 for a solo
   maintainer), dismiss stale approvals, require conversation resolution,
   *Allowed merge methods* = **Squash**.
-- **Require status checks to pass**, *Require branches to be up to date*, with
-  these checks (source: GitHub Actions):
+- **Require status checks to pass**, with these checks (source: GitHub
+  Actions). Leave *Require branches to be up to date before merging* **off**:
+  the merge queue below does that job. With it on, every merge to `main`
+  makes the other PRs out of date, and auto-merge (Dependabot, section 3a)
+  stalls until someone updates each branch by hand.
 
   | Check | Workflow | Notes |
   |---|---|---|
@@ -60,10 +72,18 @@ default branch:
   Run each workflow once (open a test PR) before adding its checks, so the
   names are selectable.
 - **Require code scanning results** (CodeQL, *High or higher*) if desired.
+- **Require merge queue**: *Merge method* **Squash** (the queue's squash
+  commit takes the PR title, like a manual squash merge), *Build concurrency*
+  e.g. 5, *Only merge non-failing pull requests*, *Status check timeout* e.g.
+  60 minutes (above CI's longest job). The queue builds each PR on top of
+  `main` plus the PRs ahead of it and runs the required checks on that
+  `merge_group` commit: every required workflow also runs on `merge_group`
+  (`ci-ok` and `lint-ok` with all jobs, the CI path filter treating it like a
+  push; `pr-title` passes there because the title was checked on the PR;
+  `dependency-review` compares the queue's base and head; CodeQL analyses
+  the merge commit).
 - Bypass list: empty. (Release-please never pushes to `main` directly; it
   merges through the release PR like everyone else.)
-- Optional: **Require merge queue**; all required workflows also run on
-  `merge_group`.
 
 A tag ruleset for `v*` (restrict updates and deletions) protects published
 tags. If you also restrict *creation*, add the release-please App (or
@@ -73,32 +93,61 @@ tag.
 ## 3a. Dependabot auto-merge
 
 `.github/workflows/dependabot-auto-merge.yml` approves Dependabot's patch and
-minor updates and enables auto-merge (squash); GitHub merges them once the
-ruleset's checks pass. Majors and anything that fails a check wait for a
-human. It needs:
+minor updates and, **with the GitHub App from section 6**, enables
+auto-merge (`gh pr merge --auto`) with the App's token: once the PR's checks
+pass, GitHub adds it to the merge queue, which merges it after the checks
+pass again on top of `main`. It also approves **digest-only updates**: a
+container image whose tag stays and whose digest changes (e.g. Chainguard's
+Valkey, which only publishes `latest`). Dependabot reports no update type
+for those; the workflow accepts them only when every changed line of the
+diff differs in nothing but `sha256:` digests. Majors (which the Dependabot
+groups leave to PRs of their own), version changes Dependabot could not
+classify, and anything that fails a check wait for a human.
+
+**Without the App** the workflow only approves, and comments on the PR (once)
+that a maintainer must add it to the merge queue. It does not enable
+auto-merge with `GITHUB_TOKEN`: a merge-queue entry made with that token
+would most likely trigger no `merge_group` workflows (events caused by
+`GITHUB_TOKEN` start no workflows), so the required checks would never
+report and the PR would sit in the queue until it times out.
+
+Every new commit on the PR is judged again. When it is not eligible
+(Dependabot updated a grouped PR in place with a major, say, or someone else
+pushed to the branch), the run turns auto-merge off (`gh pr merge
+--disable-auto`), takes the PR out of the merge queue, and dismisses its own
+earlier approvals (best effort; *dismiss stale approvals* in the ruleset
+does it too). An approval or auto-merge for an earlier commit never merges a
+later one.
+
+It needs:
 
 - *General → Pull Requests → Allow auto-merge*: on.
 - *Actions → General → Allow GitHub Actions to create and approve pull
-  requests*: on (section 2). The approval comes from `github-actions[bot]`
-  and counts for the ruleset's required approval.
+  requests*: on (section 1). The approval comes from `github-actions[bot]`
+  and counts for the ruleset's required approval. If it is off, the
+  workflow warns, and the PR needs a human approval.
 - Required status checks in the ruleset (section 3): without them
   auto-merge would merge immediately.
-- The workflow runs on `pull_request` and only for PRs opened by
-  `dependabot[bot]`, whose runs GitHub grants the `contents: write` and
-  `pull-requests: write` the job asks for.
+- The App from section 6, for auto-merge (see above), with its key as a
+  Dependabot secret.
+- The workflow runs on `pull_request` for PRs opened by `dependabot[bot]`,
+  whose runs GitHub grants the `contents: write` and `pull-requests: write`
+  the job asks for. It approves and enables auto-merge only in runs
+  triggered by Dependabot itself; a run triggered by someone else (a
+  maintainer pushing to the Dependabot branch) only revokes, as above. The
+  approval and auto-merge are tied to the commit the run checked
+  (`commit_id`, `--match-head-commit`): with *dismiss stale approvals*, a
+  later push needs a human review.
 - Check on the first Dependabot PR: that the `github-actions[bot]` approval
   counts towards the ruleset's required approval, and that the run sees the
   repository variable `CI_APP_CLIENT_ID`. If `vars` are not available to
-  Dependabot-triggered runs, the token step is skipped and the merge falls
-  back to `GITHUB_TOKEN` (no push workflows, see below).
-- Recommended: the App from section 6. A merge that auto-merge performs for
-  a request made with `GITHUB_TOKEN` does not trigger workflows, so without
-  the App the push to `main` from a Dependabot merge doesn't run CI, Lint or
-  Release (no `edge` image, no cache refresh) until the next push to `main`.
+  Dependabot-triggered runs, the token step is skipped and the run falls
+  back to approving only (the comment asks for a manual enqueue).
 
-The merge queue, when enabled, still runs every required check before the
-merge. To turn auto-merge off, disable the workflow (*Actions → Dependabot
-auto-merge → Disable workflow*).
+With the App's token, the merge queue's `merge_group` runs and the push
+to `main` after the merge trigger workflows like a person's would (CI, Lint
+and Release run on `main`). To turn auto-merge off, disable the workflow
+(*Actions → Dependabot auto-merge → Disable workflow*).
 
 ## 4. Security features
 
@@ -144,10 +193,12 @@ or push an empty commit to it, to trigger CI). Tags and releases created with
 `GITHUB_TOKEN` don't trigger workflows either, which is why the release build
 runs inside the same workflow run (gated on `release_created`).
 
-The same goes for merges that auto-merge performs for a request made with
-`GITHUB_TOKEN` (section 3a): the push to `main` runs no workflows. One App
-fixes both: with its token the release PR runs CI like any other PR, and a
-Dependabot merge runs CI, Lint and Release on `main`.
+The same goes for auto-merge requested with `GITHUB_TOKEN` (section 3a):
+the merge queue's `merge_group` checks most likely never start, and the
+push to `main` runs no workflows. That is why the Dependabot workflow only
+enables auto-merge with the App's token. One App covers both: with its token
+the release PR runs CI like any other PR, and a Dependabot PR goes through
+the merge queue on its own and runs CI, Lint and Release on `main`.
 
 1. Create a GitHub App owned by the organisation (*Developer settings → GitHub
    Apps*): no webhook; repository permissions **Contents: Read and write**,
@@ -165,18 +216,21 @@ Dependabot merge runs CI, Lint and Release on `main`.
    environment secrets, so the auto-merge workflow needs that copy. Rotate
    both together.
 
-Both workflows use the App token when the variable is set, else
-`GITHUB_TOKEN`; release-please for the whole job, the auto-merge workflow
-only for `gh pr merge --auto` (the approval stays with `GITHUB_TOKEN`, a
-different identity from the one that merges). With the variable set but the
+Both workflows use the App token when the variable is set. Release-please
+uses it for the whole job, else `GITHUB_TOKEN`. The auto-merge workflow uses
+it only for `gh pr merge --auto` (the approval stays with `GITHUB_TOKEN`, a
+different identity from the one that merges); without it, that workflow
+approves only and asks for a manual enqueue. With the variable set but the
 Dependabot secret missing, the auto-merge job fails instead of falling back.
 
 Trade-off: the App can write to the repository's contents, so its key is a
 credential worth protecting (environment secret restricted to `main`, a
 Dependabot secret that only workflows referencing it receive, rotate it, no
 other installations). A fine-grained PAT would work too, but is tied to
-a person and expires; the App is preferred. Without either, everything still
-works; only the release PR's CI needs the manual nudge above.
+a person and expires; the App is preferred. Without either, releases still
+work, with two manual steps: the release PR's CI needs the nudge above, and
+a maintainer adds each approved Dependabot PR to the merge queue (section
+3a).
 
 ## 7. What a release does and how to recover
 
@@ -196,10 +250,12 @@ Merging the release PR triggers the Release workflow on `main`:
 4. `image` builds `linux/amd64` + `linux/arm64`, pushes `X.Y.Z`, `X.Y`, `X`
    (from 1.0), `latest`, `edge` and `sha-<short>`, signs the digest with
    cosign and attaches BuildKit SBOM/provenance plus a GitHub attestation.
+   `sha-<short>` and the `org.opencontainers.image.revision` label name the
+   commit built (release-please's `sha`); `edge` only moves when that commit
+   is the head of `main`.
 5. `chart` checks the chart package against `checksums.txt`, pushes it with
-   the runner's helm to
-   `oci://ghcr.io/hbtgmbh/charts`, signs its digest with cosign and attaches a
-   GitHub attestation.
+   the helm pinned in `tools/go.mod` to `oci://ghcr.io/hbtgmbh/charts`, signs
+   its digest with cosign and attaches a GitHub attestation.
 6. `publish-release` un-drafts the release (the notes list the image and
    chart digests).
 
@@ -217,8 +273,9 @@ those keep pointing at `main`). It moves `latest`, `X.Y` and `X` to that
 release, so use it for the newest release only. Do not delete the tag:
 release-please would not create it again.
 
-`make snapshot` (and CI's `release-snapshot` job on every pull request) runs
-the same GoReleaser build without signing or uploading. To check that a
+`make snapshot` (and CI's `release-snapshot` job, on pull requests that touch
+Go, web or chart files, in the merge queue and on `main`) runs the same
+GoReleaser build without signing or uploading. To check that a
 release is reproducible, check out its tag, build `web/dist` with
 `make web` (same Node major), and run GoReleaser at the version in
 `tools/images.Dockerfile` with `release --clean --skip=publish,sign,sbom`
@@ -287,22 +344,32 @@ These cannot be tested locally; check them after the first pushes:
   enforcement in the bundled-Valkey install (verified locally only with the
   policies off, see CONTRIBUTING.md);
 - the cache split: pull requests and the merge queue only restore, pushes to
-  `main` (and nightly runs) save;
+  `main` (and nightly runs) save; the Go caches and the BuildKit scope
+  (`ci-hush-<hash>`, with its `buildkit-exported-*` marker) only once per
+  dependency set, and the fuzz corpora survive (*Actions → Caches*);
 - GoReleaser finding and filling release-please's draft (`use_existing_draft`
   matches the draft by its name, `vX.Y.Z`) and keeping its notes;
-- Dependabot auto-merge: the approval counting for the ruleset, auto-merge
-  after the checks, and push workflows running after a merge with the App
-  token (and not without it); `vars` visible to Dependabot runs;
-- the compose/chart multi-ecosystem Dependabot PR, including whether the
-  `helm` ecosystem updates the `digest:` keys in `charts/hush/values.yaml`
-  (if not, the version-sync check fails that PR and a human copies them);
+- Dependabot auto-merge: the approval counting for the ruleset; with the
+  App token, auto-merge enqueueing the PR in the merge queue after the
+  checks, the `merge_group` checks reporting for that entry, a digest-only
+  refresh being auto-merged, and push workflows running after the merge;
+  without the App, the approval plus the "enqueue by hand" comment, and
+  whether a `GITHUB_TOKEN` queue entry really starts no `merge_group` runs
+  (the reason auto-merge needs the App); a Dependabot update of a grouped
+  PR to a major turning auto-merge off and leaving the queue; `vars`
+  visible to Dependabot runs;
+- the merge queue: the squash commit's message is the PR title, and the
+  required checks report on `merge_group`;
+- the compose/chart multi-ecosystem Dependabot PR: the `docker` ecosystem
+  rewriting `tag: X@sha256:...` in `charts/hush/values.yaml` together with
+  `docker-compose.yml` (dependabot-core's docker `FileParser#parse_helm` and
+  `SharedFileUpdater#update_helm`), so `scripts/check-version-sync.sh` passes;
 - a manual Release run with `tag` (recovery);
 - `dorny/paths-filter` on pull requests (docs-only PRs skip every CI job
   and `ci-ok` passes);
 - the test report (`test-summary/action`) in the job summary;
 - Dependabot picking up `tools/go.mod`, `tools/kube-linter/go.mod`,
   `tools/images.Dockerfile` and the composite actions in `.github/actions/`;
-- what Dependabot proposes for the `helm` ecosystem (`charts/hush/values.yaml`);
 - attestations (`gh attestation verify`);
 - the Scorecard publication (badge) and the code scanning uploads;
 - the e2e suite against the runner's Chrome, and Compose on the runner.

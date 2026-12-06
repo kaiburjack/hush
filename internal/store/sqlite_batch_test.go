@@ -391,7 +391,7 @@ func TestSQLiteInMemory(t *testing.T) {
 		t.Fatalf("list %+v %v", l, err)
 	}
 	n := 0
-	if err := s.ScanKind(bg, KindSecret, func(Record) error { n++; return nil }); err != nil || n != 2 {
+	if _, _, err := s.ScanSnapshot(bg, KindQuota, "none", KindSecret, func(Record) error { n++; return nil }); err != nil || n != 2 {
 		t.Fatalf("scan %d %v", n, err)
 	}
 	if sw, err := s.Sweep(bg, now, 10); err != nil || len(sw) != 1 || sw[0].ID != "m2" {

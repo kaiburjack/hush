@@ -113,6 +113,12 @@ func (h *harness) run(stdin string, envs map[string]string, args ...string) resu
 
 func runCLI(t *testing.T, home, stdin string, envs map[string]string, args ...string) result {
 	t.Helper()
+	return runCLIContext(context.Background(), t, home, stdin, envs, args...)
+}
+
+// runCLIContext is runCLI with a context the test can cancel (Ctrl-C).
+func runCLIContext(ctx context.Context, t *testing.T, home, stdin string, envs map[string]string, args ...string) result {
+	t.Helper()
 	var out, errb bytes.Buffer
 	e := env{
 		stdin: strings.NewReader(stdin), stdout: &out, stderr: &errb,
@@ -121,9 +127,9 @@ func runCLI(t *testing.T, home, stdin string, envs map[string]string, args ...st
 	}
 	if v, ok := testSeams.Load(t); ok {
 		s, _ := v.(*env)
-		e.clk, e.timeouts, e.isTTY, e.prompt, e.files = s.clk, s.timeouts, s.isTTY, s.prompt, s.files
+		e.clk, e.timeouts, e.isTTY, e.isTermW, e.prompt, e.files = s.clk, s.timeouts, s.isTTY, s.isTermW, s.prompt, s.files
 	}
-	code := run(context.Background(), args, e)
+	code := run(ctx, args, e)
 	return result{code, out.String(), errb.String()}
 }
 

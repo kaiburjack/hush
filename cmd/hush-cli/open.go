@@ -81,6 +81,9 @@ func cmdOpen(ctx context.Context, args []string, e env) error {
 		}
 	case len(pos) == 1:
 		rawLink = pos[0]
+		if strings.Contains(rawLink, "#") {
+			outln(e.stderr, "hush-cli: warning: the link on the command line (with its decryption key) is visible to other local users and in shell history; prefer \"open -\" with the link on stdin, or HUSH_LINK")
+		}
 	case len(pos) == 0 && e.getenv("HUSH_LINK") != "":
 		rawLink = e.getenv("HUSH_LINK")
 	default:
@@ -128,6 +131,9 @@ type openParams struct {
 	pwStdin          bool
 	requirePw        bool
 	onlyPasswordless bool // a request reply: never password protected
+	// verifyReply checks a request reply's "replyMac" (DESIGN §1.4 "Reply
+	// authorisation") before anything is written; nil for plain secrets.
+	verifyReply func(mac string) error
 }
 
 // outputMode checks an explicit -o before opening (opening a one-time secret
@@ -172,7 +178,7 @@ func openSecret(ctx context.Context, c *client, e env, p openParams) error {
 		return err
 	}
 	var st secretStatus
-	var password string
+	var pw password
 	if prefetch {
 		// Look before opening: opening a one-time secret destroys it.
 		if err = c.call(ctx, request{method: http.MethodGet, path: "/api/secrets/" + url.PathEscape(p.id), retry: true}, &st); err != nil {
@@ -190,13 +196,12 @@ func openSecret(ctx context.Context, c *client, e env, p openParams) error {
 		if st.PasswordProtected && p.onlyPasswordless {
 			return cryptoErr("open: the server says this reply is password protected, which replies never are; nothing was opened")
 		}
+		if st.HasFile && out == "-" && e.stdoutIsTerminal() {
+			return usageErr("open: this secret is a file: its raw bytes are not written to a terminal. Save it with -o FILE (or without -o, under its own name), or pipe the output; nothing was opened")
+		}
 		if st.PasswordProtected {
-			if p.pwStdin {
-				if password, err = readPasswordLine(e.stdin); err != nil {
-					return err
-				}
-			} else if password = e.getenv("HUSH_PASSWORD"); password == "" {
-				return usageErr("open: this secret is password protected: use --password-stdin or HUSH_PASSWORD (nothing was opened)")
+			if pw, err = passwordBeforeOpen(ctx, e, p.pwStdin); err != nil {
+				return err
 			}
 		}
 	} else {
@@ -211,11 +216,17 @@ func openSecret(ctx context.Context, c *client, e env, p openParams) error {
 	// opening (which may destroy a one-time secret), not after.
 	if dir, ok := outputDir(out, !prefetch || st.HasFile); ok {
 		pre, perr := prepareTemp(dir)
-		if perr != nil {
+		switch {
+		case perr == nil:
+			defer pre.discard()
+			sv.pre = pre
+		case out == "" && !prefetch:
+			// Only a file would be saved here, and nothing says this secret
+			// is one: text still goes to stdout, and a file is saved in a
+			// private temporary directory instead (downloadFile).
+		default:
 			return usageErr("open: cannot write to %s: %v. Nothing was opened: the secret is unchanged on the server", termSafe(dir, false), unwrapPathError(perr))
 		}
-		defer pre.discard()
-		sv.pre = pre
 	}
 
 	// Opening is not idempotent (it burns a one-time secret): never retried.
@@ -241,40 +252,30 @@ func openSecret(ctx context.Context, c *client, e env, p openParams) error {
 		}
 		return serverErr("open: the connection failed while opening the secret: %v. %s", err, lost)
 	}
-	burned := ""
-	if o.OneTime {
-		burned = " The one-time secret has now been destroyed."
-	}
 	sv.oneTime = o.OneTime
 	env, err := hushcrypto.DecodeB64Strict(o.Ciphertext)
 	if err != nil {
 		return serverErr("open: the server returned malformed data")
 	}
-	if !prefetch {
-		// Only now do we learn (from the envelope header) whether a password
-		// is needed. The ciphertext is in memory: reading it late loses nothing.
-		if info, perr := hushcrypto.ParseEnvelope(env); perr == nil && info.PasswordProtected {
-			if p.onlyPasswordless {
-				return cryptoErr("open: the reply is password protected, which replies never are; it was modified")
-			}
-			if password, err = passwordAfterOpen(e, p.pwStdin); err != nil {
-				return err
-			}
-		}
-	}
-	plain, keys, err := hushcrypto.OpenEnvelope(env, linkKey, password)
+	plain, keys, err := decryptOpened(ctx, e, env, linkKey, pw, p, o.OneTime)
 	if err != nil {
-		switch {
-		case errors.Is(err, hushcrypto.ErrPasswordRequired):
-			return usageErr("open: this secret is password protected.%s", burned)
-		case errors.Is(err, hushcrypto.ErrWrongKey):
-			return cryptoErr("open: decryption failed: wrong key or password, or the secret was modified.%s", burned)
-		}
-		return cryptoErr("open: %v.%s", err, burned)
+		return err
 	}
-	payload, err := hushcrypto.ParsePayload(plain)
+	payload, err := parsePayloadStrict(plain)
 	if err != nil {
 		return cryptoErr("open: %v", err)
+	}
+	if p.verifyReply != nil {
+		mac := ""
+		switch pl := payload.(type) {
+		case *hushcrypto.TextPayload:
+			mac = pl.ReplyMAC
+		case *hushcrypto.FilePayload:
+			mac = pl.ReplyMAC
+		}
+		if err := p.verifyReply(mac); err != nil {
+			return cryptoErr("open: this reply can't be verified: it was not made with your request link, so it may be forged (by someone who learned only the request ID, or by the server). Nothing was shown or saved, and the reply is gone from the server; ask the person you sent the link to for the secret again, with a new request")
+		}
 	}
 	switch pl := payload.(type) {
 	case *hushcrypto.TextPayload:
@@ -283,9 +284,100 @@ func openSecret(ctx context.Context, c *client, e env, p openParams) error {
 		if o.DownloadURL == nil || o.DownloadToken == nil {
 			return serverErr("open: the server did not provide a download for this file")
 		}
+		if out == "-" && e.stdoutIsTerminal() {
+			// Only now known to be a file (the server hid it): it is opened,
+			// so save it rather than refuse.
+			outln(e.stderr, "hush-cli: this secret is a file: its raw bytes are not written to a terminal; saving it under its own name instead")
+			out = ""
+		}
 		return downloadFile(ctx, c, e, *o.DownloadURL, *o.DownloadToken, pl, keys, out, sv)
 	}
 	return cryptoErr("open: unexpected payload")
+}
+
+// maxPasswordTries bounds the password attempts on an opened secret. Like the
+// web app, the CLI keeps the opened envelope in memory, so a mistyped
+// password can be entered again without opening (and burning) it again.
+const maxPasswordTries = 5
+
+// password is a secret's password and where it came from.
+type password struct {
+	value  string
+	source pwSource
+}
+
+type pwSource int
+
+const (
+	pwNone   pwSource = iota
+	pwStdin           // --password-stdin: stdin is used up, no prompt possible
+	pwEnv             // HUSH_PASSWORD
+	pwPrompt          // typed at the terminal
+)
+
+// retryable: a wrong password may be asked for again on the terminal. Not
+// after --password-stdin (stdin is not a terminal, or its line is used up);
+// after a wrong HUSH_PASSWORD only when stdin is a terminal, so someone is
+// there to answer (and giving up loses no more than failing at once would).
+func (pw password) retryable(e env) bool {
+	return pw.source != pwStdin && e.stdinIsTTY()
+}
+
+// decryptOpened decrypts an opened secret's envelope. A password the envelope
+// needs but that was not asked for before opening (the server hides password
+// protection, or did not report it) is read now. A wrong password is asked
+// for again on a terminal, up to maxPasswordTries in all.
+func decryptOpened(ctx context.Context, e env, envlp, linkKey []byte, pw password, p openParams, oneTime bool) ([]byte, hushcrypto.Keys, error) {
+	gone := ""
+	if oneTime {
+		gone = " The one-time secret has now been destroyed."
+	}
+	info, err := hushcrypto.ParseEnvelope(envlp)
+	if err != nil {
+		return nil, hushcrypto.Keys{}, cryptoErr("open: %v.%s", err, gone)
+	}
+	if info.PasswordProtected {
+		if p.onlyPasswordless {
+			return nil, hushcrypto.Keys{}, cryptoErr("open: the reply is password protected, which replies never are; it was modified")
+		}
+		if pw.value == "" {
+			if pw, err = passwordAfterOpen(ctx, e, p.pwStdin, oneTime); err != nil {
+				return nil, hushcrypto.Keys{}, err
+			}
+		}
+	}
+	for try := 1; ; try++ {
+		plain, keys, err := hushcrypto.OpenEnvelope(envlp, linkKey, pw.value)
+		switch {
+		case err == nil:
+			return plain, keys, nil
+		case errors.Is(err, hushcrypto.ErrPasswordRequired):
+			return nil, hushcrypto.Keys{}, usageErr("open: this secret is password protected.%s", gone)
+		case !errors.Is(err, hushcrypto.ErrWrongKey):
+			return nil, hushcrypto.Keys{}, cryptoErr("open: %v.%s", err, gone)
+		case !info.PasswordProtected || try >= maxPasswordTries || !pw.retryable(e):
+			return nil, hushcrypto.Keys{}, cryptoErr("open: decryption failed: wrong key or password, or the secret was modified.%s", gone)
+		}
+		what := "The password is wrong"
+		if pw.source == pwEnv {
+			what = "The password in HUSH_PASSWORD is wrong"
+		}
+		keep := "The secret was opened and is kept in memory"
+		if oneTime {
+			keep = "The one-time secret was opened and is kept in memory: if you give up (an empty line), it is lost"
+		}
+		outf(e.stderr, "hush-cli: %s (or the link is incomplete). %s. Try again (%d of %d tries left).\n", what, keep, maxPasswordTries-try, maxPasswordTries)
+		v, perr := e.promptPassword(ctx)
+		switch {
+		case ctx.Err() != nil:
+			return nil, hushcrypto.Keys{}, usageErr("open: interrupted while asking for the password.%s", gone)
+		case perr != nil:
+			return nil, hushcrypto.Keys{}, usageErr("open: reading the password failed: %v.%s", perr, gone)
+		case v == "":
+			return nil, hushcrypto.Keys{}, usageErr("open: no password entered.%s", gone)
+		}
+		pw = password{v, pwPrompt}
+	}
 }
 
 func writeText(e env, out string, sv saver, text string) error {
@@ -314,13 +406,14 @@ func writeText(e env, out string, sv saver, text string) error {
 
 // printText writes a text secret to stdout.
 func printText(e env, text string) error {
-	if isTerminal(e.stdout) {
+	term := e.stdoutIsTerminal()
+	if term {
 		// On a terminal the sender's text must not drive it (escape
 		// sequences); piped or redirected output stays byte-exact.
 		text = termSafe(text, true)
 	}
 	_, err := io.WriteString(e.stdout, text)
-	if err == nil && isTerminal(e.stdout) && !strings.HasSuffix(text, "\n") {
+	if err == nil && term && !strings.HasSuffix(text, "\n") {
 		_, err = io.WriteString(e.stdout, "\n")
 	}
 	return err
@@ -422,9 +515,27 @@ func downloadFile(ctx context.Context, c *client, e env, downloadURL, token stri
 	if err != nil || du.IsAbs() || du.Host != "" || !strings.HasPrefix(du.Path, "/api/") {
 		return serverErr("open: the server returned an unexpected download location")
 	}
-	res, err := c.send(ctx, request{method: http.MethodGet, path: du.Path, headers: map[string]string{"X-Download-Token": token}})
+	// A file saved under the sender's name needs a writable directory before
+	// the download starts (a one-time file can be fetched only once).
+	dest := out
+	if dest == "" {
+		dir, cleanup, derr := sv.fileDir(e)
+		if derr != nil {
+			return derr
+		}
+		defer cleanup()
+		name := safeFileName(meta.Name)
+		if name == "" {
+			name = "hush-download.bin"
+			outf(e.stderr, "hush-cli: the file name \"%s\" is unsafe; saving as %s\n", termSafe(meta.Name, false), name)
+		} else if name != meta.Name {
+			outf(e.stderr, "hush-cli: the file name \"%s\" was changed to \"%s\" for safety\n", termSafe(meta.Name, false), name)
+		}
+		dest = filepath.Join(dir, name)
+	}
+	res, err := fetchDownload(ctx, c, e.stderr, du.Path, token)
 	if err != nil {
-		return asCLI(err)
+		return downloadError(err, sv)
 	}
 	defer func() { _ = res.Body.Close() }() // read side: the decrypt result is what counts
 	// The encrypted size follows from the authenticated metadata: anything
@@ -445,7 +556,7 @@ func downloadFile(ctx context.Context, c *client, e env, downloadURL, token stri
 				return n, cryptoErr("open: the file could not be decrypted: it is incomplete or was modified")
 			}
 			if ctx.Err() != nil {
-				return n, ctx.Err()
+				return n, interruptedDownload(sv)
 			}
 			if tw, ok := w.(*trackWriter); ok && tw.err != nil {
 				return n, derr // a local write failure: save reports it
@@ -465,17 +576,6 @@ func downloadFile(ctx context.Context, c *client, e env, downloadURL, token stri
 		_, err = decrypt(e.stdout)
 		return err
 	}
-	dest := out
-	if dest == "" {
-		name := safeFileName(meta.Name)
-		if name == "" {
-			name = "hush-download.bin"
-			outf(e.stderr, "hush-cli: the file name \"%s\" is unsafe; saving as %s\n", termSafe(meta.Name, false), name)
-		} else if name != meta.Name {
-			outf(e.stderr, "hush-cli: the file name \"%s\" was changed to \"%s\" for safety\n", termSafe(meta.Name, false), name)
-		}
-		dest = name
-	}
 	final, err := sv.save(dest, decrypt)
 	var we *diskWriteErr
 	if errors.As(err, &we) {
@@ -486,6 +586,110 @@ func downloadFile(ctx context.Context, c *client, e env, downloadURL, token stri
 	}
 	outf(e.stderr, "Saved %s (%s)\n", termSafe(final, false), humanBytes(meta.Size))
 	return nil
+}
+
+// maxDownloadAttempts bounds automatic retries of a file download's GET.
+const maxDownloadAttempts = 4
+
+// fetchDownload sends the download request, repeating it with the same
+// token after a failure that came before any response body was accepted:
+// network errors and 429/502/503/504 (outcome_unknown included), honouring
+// Retry-After, within the --timeout budget. That is always safe: the server
+// streams a one-time file at most once (it consumes the claim before the
+// first byte), and when its file store fails before that byte it restores
+// the claim and answers 503, so the same token works again; a repeat whose
+// predecessor did consume the claim just gets 404. A response that has
+// started is never repeated. The token lives only in this process, so for
+// a one-time file this is the only chance to retry.
+func fetchDownload(ctx context.Context, c *client, log io.Writer, path, token string) (*http.Response, error) {
+	start := c.clk.now()
+	for attempt := 1; ; attempt++ {
+		res, err := c.send(ctx, request{method: http.MethodGet, path: path, headers: map[string]string{"X-Download-Token": token}})
+		if err == nil {
+			return res, nil
+		}
+		var ae *apiError
+		isAPI := errors.As(err, &ae)
+		if attempt > 1 && isAPI && ae.Status == http.StatusNotFound {
+			return nil, &downloadGoneErr{err}
+		}
+		if ctx.Err() != nil || attempt >= maxDownloadAttempts || !retryableDownload(err) {
+			return nil, err
+		}
+		delay := c.clk.backoff(attempt)
+		if isAPI && ae.RetryAfter >= 0 {
+			delay = min(ae.RetryAfter, retryAfterCap)
+		}
+		if c.clk.now().Add(delay).Sub(start) > c.callTimeout {
+			return nil, err // beyond --timeout
+		}
+		outf(log, "hush-cli: the download failed (%s); retrying in %ds\n", termSafe(err.Error(), false), secondsCeil(delay))
+		if serr := c.clk.sleep(ctx, delay); serr != nil {
+			return nil, serr
+		}
+	}
+}
+
+// retryableDownload: a failure before any response was accepted that is
+// worth repeating the download request for.
+func retryableDownload(err error) bool {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		switch ae.Status {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true // outcome_unknown too: a repeat cannot get the file twice
+		}
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ce *cliError
+	return errors.As(err, &ce) && ce.code == exitServer // network errors, no response in time
+}
+
+// downloadGoneErr: a repeated download request was refused with 404, so an
+// earlier attempt reached the server and consumed the one-time claim (its
+// answer was lost), or the file is gone.
+type downloadGoneErr struct{ err error }
+
+func (e *downloadGoneErr) Error() string { return e.err.Error() }
+func (e *downloadGoneErr) Unwrap() error { return e.err }
+
+// downloadError explains a download that never started. For a one-time
+// file, opening it claimed the file and only this run held its download
+// token: the file cannot be fetched again.
+func downloadError(err error, sv saver) error {
+	if errors.Is(err, context.Canceled) {
+		return interruptedDownload(sv)
+	}
+	cause := asCLI(err)
+	code := exitServer
+	if ce := (*cliError)(nil); errors.As(cause, &ce) {
+		code = ce.code
+	}
+	used := ""
+	if gone := (*downloadGoneErr)(nil); sv.oneTime && errors.As(err, &gone) {
+		used = "; an earlier attempt may have reached the server and used up the download"
+	}
+	return &cliError{code, fmt.Sprintf("open: download failed: %v%s.%s", cause, used, sv.downloadLostNote())}
+}
+
+// interruptedDownload: Ctrl-C (or SIGTERM, SIGHUP) stopped a download; the
+// partial file has been removed.
+func interruptedDownload(sv saver) error {
+	return serverErr("open: interrupted during the download; nothing was saved.%s", sv.downloadLostNote())
+}
+
+// downloadLostNote says whether a file whose download failed can be opened
+// again.
+func (sv saver) downloadLostNote() string {
+	if sv.oneTime {
+		return " The one-time file was claimed when it was opened, so the link no longer opens it, and the download token" +
+			" that could still fetch it existed only in this run: it is destroyed (the server deletes it when it expires)." +
+			" Ask the sender to send it again."
+	}
+	return sv.lostNote()
 }
 
 type saveMode int
@@ -515,6 +719,39 @@ func (sv saver) lostNote() string {
 		return " The one-time secret has been destroyed on the server and was not saved."
 	}
 	return " The secret was not destroyed: open the link again (until it expires)."
+}
+
+// fileDir is the directory a file secret saved under the sender's name goes
+// to: the working directory, whose temp file is normally prepared before
+// opening; else, when that was not possible (the server hid that the secret
+// is a file, or -o - pointed at a terminal), the working directory if it is
+// writable now, or a new private directory (0700) in the OS temp directory.
+// cleanup removes what was prepared but not used.
+func (sv *saver) fileDir(e env) (dir string, cleanup func(), err error) {
+	if sv.pre != nil {
+		return "", func() {}, nil
+	}
+	pre, cwdErr := prepareTemp(".")
+	if cwdErr == nil {
+		sv.pre = pre
+		return "", pre.discard, nil
+	}
+	tdir, err := os.MkdirTemp("", "hush-")
+	if err == nil {
+		if pre, err = prepareTemp(tdir); err != nil {
+			_ = os.Remove(tdir) // best effort: our own empty directory
+		}
+	}
+	if err != nil {
+		return "", nil, usageErr("open: cannot write to the working directory (%v) or to a temporary directory (%v).%s",
+			unwrapPathError(cwdErr), unwrapPathError(err), sv.downloadLostNote())
+	}
+	sv.pre = pre
+	outf(e.stderr, "hush-cli: the working directory is not writable (%v); saving the file in %s instead\n", unwrapPathError(cwdErr), termSafe(tdir, false))
+	return tdir, func() {
+		pre.discard()
+		_ = os.Remove(tdir) // only if empty: the file was not saved there
+	}, nil
 }
 
 // preparedTemp is a temp file created in the destination directory before
@@ -786,34 +1023,70 @@ var (
 		f, ok := r.(*os.File)
 		return ok && ttyIsTerminal(f)
 	}
-	promptPassword = func(r io.Reader, w io.Writer) (string, error) {
+	promptPassword = func(ctx context.Context, r io.Reader, w io.Writer) (string, error) {
 		f, ok := r.(*os.File)
 		if !ok {
 			return "", errors.New("a password prompt needs a terminal")
 		}
-		return ttyReadPassword(f, w)
+		return ttyReadPassword(ctx, f, w)
 	}
 )
 
-// passwordAfterOpen gets the password once the secret has been opened (the
-// server hides password protection): --password-stdin, HUSH_PASSWORD, or a
-// prompt on a terminal.
-func passwordAfterOpen(e env, pwStdin bool) (string, error) {
-	if pwStdin {
-		return readPasswordLine(e.stdin)
+// passwordBeforeOpen gets the password of a secret the status lookup says is
+// password protected, before anything is opened: --password-stdin,
+// HUSH_PASSWORD, or a prompt on a terminal.
+func passwordBeforeOpen(ctx context.Context, e env, fromStdin bool) (password, error) {
+	if fromStdin {
+		v, err := readPasswordLine(e.stdin)
+		return password{v, pwStdin}, err
 	}
-	if p := e.getenv("HUSH_PASSWORD"); p != "" {
-		return p, nil
+	if v := e.getenv("HUSH_PASSWORD"); v != "" {
+		return password{v, pwEnv}, nil
+	}
+	if !e.stdinIsTTY() {
+		return password{}, usageErr("open: this secret is password protected: use --password-stdin or HUSH_PASSWORD (nothing was opened)")
+	}
+	v, err := e.promptPassword(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return password{}, ctx.Err()
+	case err != nil:
+		return password{}, usageErr("open: reading the password failed (%v); nothing was opened", err)
+	case v == "":
+		return password{}, usageErr("open: no password entered; nothing was opened")
+	}
+	return password{v, pwPrompt}, nil
+}
+
+// passwordAfterOpen gets the password once the secret has been opened (the
+// server hides password protection, or did not report it): --password-stdin,
+// HUSH_PASSWORD, or a prompt on a terminal.
+func passwordAfterOpen(ctx context.Context, e env, fromStdin, oneTime bool) (password, error) {
+	gone := "it was opened on the server (if one-time, it is now destroyed)"
+	if !oneTime {
+		gone = "it was opened on the server, but it is not one-time: open the link again"
+	}
+	if fromStdin {
+		v, err := readPasswordLine(e.stdin)
+		if err != nil {
+			return password{}, usageErr("open: %v; %s", err, gone)
+		}
+		return password{v, pwStdin}, nil
+	}
+	if v := e.getenv("HUSH_PASSWORD"); v != "" {
+		return password{v, pwEnv}, nil
 	}
 	if e.stdinIsTTY() {
-		p, err := e.promptPassword()
-		if err != nil {
-			return "", usageErr("open: reading the password failed (%v); it was opened on the server (if one-time, it is now destroyed)", err)
+		v, err := e.promptPassword(ctx)
+		switch {
+		case ctx.Err() != nil:
+			return password{}, usageErr("open: interrupted while asking for the password; %s", gone)
+		case err != nil:
+			return password{}, usageErr("open: reading the password failed (%v); %s", err, gone)
+		case v == "":
+			return password{}, usageErr("open: the password is empty; %s", gone)
 		}
-		if p == "" {
-			return "", usageErr("open: the password is empty; it was opened on the server (if one-time, it is now destroyed)")
-		}
-		return p, nil
+		return password{v, pwPrompt}, nil
 	}
-	return "", usageErr("open: the secret was password protected and no password was given; it was opened on the server (if one-time, it is now destroyed)")
+	return password{}, usageErr("open: the secret was password protected and no password was given; %s", gone)
 }

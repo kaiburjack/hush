@@ -1,0 +1,3291 @@
+openapi: 3.1.1
+info:
+  title: Hush HTTP API
+  # The Hush release; release-please sets it (0.0.0 = unreleased).
+  version: 0.0.0 # x-release-please-version
+  summary: End-to-end encrypted secret sharing (one-time links, files, read receipts, secret requests).
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    The HTTP API of a Hush server: the contract the web app, `hush-cli` and
+    third-party clients use. It is machine-checked: the contract test
+    (`internal/server/openapi_test.go`) compares the server's routes with this
+    file and validates real traffic against it, so every route, parameter,
+    status and field the server uses is listed here. The prose contract,
+    with the reasons behind it, is [docs/DESIGN.md §2](DESIGN.md#2-http-api).
+
+    ## Encryption happens in the client
+
+    The server never sees a key or plaintext. Fields marked as envelopes
+    (`ciphertext`, request `label` and `note`) and the file stream are
+    opaque ciphertext produced by the client; request public keys and reply
+    key material are the hybrid P-256 + ML-KEM-768 formats. A client must
+    implement the formats of [DESIGN §1](DESIGN.md#1-cryptography-all-in-the-browser-server-never-sees-keys-or-plaintext)
+    and check itself against the shared test vectors in `testdata/`
+    (`crypto-vectors.json`, `crypto-vectors-go.json`), or use `hush-cli`
+    (`internal/hushcrypto` is the Go implementation). The server only
+    checks the outer structure of an envelope (version byte, flags, minimum
+    length) and the key formats.
+
+    ## Conventions
+
+    * JSON bodies are strict: `Content-Type: application/json` (optionally
+      with `charset=utf-8`; anything else is 415), exactly one JSON object,
+      no unknown, duplicate or case-variant field names and nothing after
+      the object (400). Every request schema here is therefore closed
+      (`additionalProperties: false`).
+    * Binary fields are unpadded base64url (RFC 4648 §5): no padding,
+      whitespace or non-canonical trailing bits (400).
+    * IDs in paths match `[A-Za-z0-9_-]{8,64}`; anything else is 404 before
+      the handler runs. Server-generated IDs are 22 characters, bearer
+      tokens 27.
+    * Timestamps are RFC 3339 strings, durations integer seconds.
+    * `HEAD` is answered wherever `GET` is (same headers, no body); it is
+      listed separately only where it matters (file downloads).
+    * Request byte limits depend on the configuration (`limits.*`,
+      `requests.*`); `GET /api/config` reports them. The limits below are
+      stated as descriptions for that reason.
+    * Unknown paths under `/api/` answer 404 `not_found` for every method.
+    * There is no idempotency key: creates are not idempotent (a client
+      that lost a 201 creates again), while uploads, revocations and
+      cancellations are safe to repeat (see the operations).
+
+    ## Compatibility
+
+    API changes are additive; a renamed or removed field or endpoint keeps
+    working for at least one minor release (CONTRIBUTING "API
+    compatibility"). Response schemas list exactly the fields this version
+    sends (`additionalProperties: false`, enforced by the contract test);
+    clients must still ignore fields they don't know, which a later server
+    may add.
+
+    ## Errors
+
+    API errors are JSON `{"error": "<human readable>", "code": "<machine code>"}`.
+    Each response below lists the codes possible for its status. Only a
+    missing record is 404; a storage outage is 503 `unavailable` (or
+    `outcome_unknown` when a change may or may not have been applied), a
+    full store 507 `storage_full`, never 404. Every 503 carries
+    `Retry-After`. A stored record that no longer decodes answers 500
+    `internal` once and is then expired (later requests get 404). Errors
+    that net/http writes before any handler runs (400 for a malformed
+    request line, 431 for oversized headers) are plain text and not listed.
+    `/auth/*` answers HTML pages or plain text (it serves browser
+    navigations), and `/livez`, `/healthz` and `/metrics` answer plain text
+    when healthy.
+
+    ## CSRF
+
+    Every non-GET `/api/*` request must carry `X-Hush-Client` (any
+    non-empty value; the web app sends `1`, `hush-cli` sends `cli`) and must
+    not carry `Origin: null`; otherwise 403 `forbidden`. Browsers cannot add
+    a custom header cross-origin without a CORS preflight, which only listed
+    UI origins pass. `POST /auth/logout` accepts `X-Hush-Client` or a
+    same-origin (or listed) `Origin`.
+
+    ## Identities and authorisation
+
+    * **Session cookie** (`sessionCookie`): set by the OIDC sign-in
+      (`/auth/login` → IdP → `/auth/callback`). Ignored on requests from
+      foreign origins (`Sec-Fetch-Site: cross-site|same-site`, or an
+      `Origin` other than `public_url` and the listed UI origins), so those
+      are anonymous.
+    * **API tokens** (`apiToken`, `Authorization: Bearer <secret>`,
+      `auth.api_tokens`): machine clients. A token counts as signed in for
+      creating secrets and requests (`POST /api/secrets`, `POST /api/requests`)
+      and for the text limit of a request reply; it may read and revoke
+      receipts, and with `auth.require_for_all` it may call the status, open
+      and download endpoints of secrets that are neither `requireAuth` nor
+      restricted (401 for those). It is never a session: the dashboard
+      (`/api/me/*`) and `GET /api/me` ignore it. A bearer token that matches
+      no configured token is 401 `unauthorized` on every `/api/*` route,
+      even where anonymous access is allowed. The CSRF header is still
+      required.
+    * **Per-secret bearer tokens** (`uploadToken`, `downloadToken`,
+      `receiptToken`, `requestToken`): capabilities handed out by the
+      create, open and request-create responses, sent in headers (never in
+      URLs). The server stores only their SHA-256 (the multi-view download
+      token excepted).
+    * **Reply token** (`replyToken`, header `X-Reply-Token`): the
+      responder's capability for a secret request. Clients derive it from
+      the label key in the respond link's fragment (DESIGN §1.4 "Reply
+      authorisation"), which the server never sees; the requester sends only
+      its SHA-256 (`replyVerifier`) on create. `GET /api/requests/{id}` and
+      `POST /api/requests/{id}/response` need it: a missing, malformed or
+      wrong token gets exactly the 404 `not_found` of a request that doesn't
+      exist, so a request ID alone (from a log or a Referer) reveals nothing
+      and allows no reply.
+    * **Email-code grant** (`emailCodeGrant`): a cookie
+      `hush_grant_<secret id>`, scoped to `/api/secrets/<id>`, issued by a
+      verified email code (restricted recipients outside the allowed
+      domains), valid 15 minutes.
+    * `auth.require_for_create`: anonymous creates (secrets, requests) are
+      401 `unauthorized`.
+    * `auth.require_for_all`: every `/api/*` route answers 401
+      `unauthorized` to anonymous callers, except `GET /api/config`,
+      `GET /api/me`, `GET /api/requests/{id}` and
+      `POST /api/requests/{id}/response` (reply token), `PUT /api/secrets/{id}/file`
+      (upload token), `DELETE /api/secrets/{id}` with an `X-Upload-Token`
+      and the two email-code endpoints; API tokens pass as
+      described above, and a valid email-code grant passes on that secret's
+      status, open and download endpoints.
+
+    ## Rate limits and quotas
+
+    Every `/api/*` and `/auth/*` request counts against a per-client budget
+    (`rate_limit.requests_*`); state-changing calls, calls with
+    `Authorization`, and sign-in additionally against a stricter one
+    (`rate_limit.per_minute`/`burst`); each API token has its own budget.
+    Over a budget: 429 `rate_limited` with `Retry-After` (seconds). Health
+    probes count only for clients that are neither loopback nor trusted
+    proxies. Byte and live-record quotas answer 429 `quota_exceeded`
+    (no `Retry-After`); concurrent transfers per client
+    (`limits.max_concurrent_transfers_per_ip`) 429 `rate_limited`.
+
+    ## Common response headers
+
+    * `X-Request-ID` on every response: a trusted proxy's `X-Request-ID`
+      when it matches `[A-Za-z0-9._:-]{1,64}`, otherwise a random one. It
+      is logged as `request_id`.
+    * `X-Hush-Build` on every `/api/*` response (errors and 429s included):
+      the build ID of the embedded web UI; a UI offers a reload when it
+      changes.
+    * Security headers on every response (DESIGN §2.9): a
+      Content-Security-Policy (`default-src 'none'; frame-ancestors 'none'; sandbox`
+      on everything that is not an HTML page), `X-Content-Type-Options`,
+      `X-Frame-Options`, `Referrer-Policy: no-referrer`, COOP/CORP/COEP,
+      `Permissions-Policy`, and HSTS on HTTPS.
+
+    ## Caching
+
+    | Response | `Cache-Control` |
+    |---|---|
+    | `/api/*`, `/auth/*` (downloads included) | `no-store, no-transform` (`/auth/logout`'s JSON: `no-store`) |
+    | `/livez`, `/healthz`, `/readyz`; any other status ≥ 300 except 304 without a policy of its own | `no-store` |
+    | `/assets/*` | `public, max-age=31536000, immutable` |
+    | ID-free pages (`/`, `/index.html`, `/receipt`, `/request`, `/dashboard`, `/receipts`, `/help`) | `http.html_cache_control` (default `no-cache`) |
+    | `/favicon.svg`, `/config.json` | `public, no-cache` |
+    | `/branding/*` | `public, max-age=31536000, immutable` for the current `?v=` hash, else `public, no-cache` or `theme.assets_max_age` |
+    | every other path (it may carry an ID: `/s/<id>`, `/api/...`, `/metrics` on the main listener, unknown paths) | `private, no-cache` unless already `no-store` |
+
+    **ID rule (not configurable):** every response for a path that may
+    carry an ID (anything not on the ID-free list above, every status
+    including 304, redirects, errors and 429) is never stored by a shared
+    cache: `Cache-Control` is `private` or `no-store`, and
+    `CDN-Cache-Control: no-store` and `Surrogate-Control: no-store` are
+    always set. A cacheable response never carries `Set-Cookie`.
+
+    ## CORS
+
+    Off unless `frontend_url` or `http.cors.allowed_origins` list UI
+    origins (exact origins, never `*`). Then `/api/*` and `/auth/*` answer
+    a preflight (`OPTIONS` with `Access-Control-Request-Method`) from a
+    listed origin with 204 and `Access-Control-Allow-Origin: <origin>`,
+    `-Allow-Credentials: true`,
+    `-Allow-Methods: GET, HEAD, POST, PUT, DELETE`,
+    `-Allow-Headers: Content-Type, X-Hush-Client, X-Upload-Token, X-Download-Token, X-Receipt-Token, X-Request-Token, X-Reply-Token, X-Request-ID`
+    (never `Authorization`: API tokens are not for browsers) and
+    `-Max-Age: 600`; from any other origin with 403 `forbidden` and no CORS
+    headers. Actual responses to a listed origin (errors and 429 included)
+    carry `-Allow-Origin`, `-Allow-Credentials` and
+    `-Expose-Headers: Retry-After, X-Request-ID, X-Hush-Revocation, X-Hush-Build`;
+    every `/api` and `/auth` response then carries `Vary: Origin`.
+    Preflights are not operations of this document.
+servers:
+  - url: '{baseUrl}'
+    description: The server's public origin (`public_url`).
+    variables:
+      baseUrl:
+        default: https://hush.example.com
+tags:
+  - name: ops
+    description: Health probes and metrics.
+  - name: config
+    description: Server configuration and the caller's identity.
+  - name: secrets
+    description: Create, inspect, open and delete secrets.
+  - name: files
+    description: Encrypted file streams of file secrets.
+  - name: receipts
+    description: Read receipts (the creator's view of a secret).
+  - name: requests
+    description: Secret requests (someone asks for a secret, a responder answers).
+  - name: dashboard
+    description: A signed-in user's own secrets and requests.
+  - name: auth
+    description: OIDC sign-in and sign-out (browser navigations; only with `auth.enabled`).
+  - name: pages
+    description: |
+      The embedded web UI, its static files and the operator's branding
+      files. These return HTML or files, not JSON; they are listed for
+      their caching and conditional-request behaviour.
+paths:
+  # ---------------------------------------------------------------- ops
+  /livez:
+    get:
+      operationId: getLivez
+      tags: [ops]
+      summary: Liveness probe
+      description: |
+        200 whenever the process serves HTTP, also while draining; never
+        touches the store. Use it for liveness and startup probes.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/ProbeOK'
+        '429':
+          $ref: '#/components/responses/PlainRateLimited'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /healthz:
+    get:
+      operationId: getHealthz
+      tags: [ops]
+      summary: Health check including the record store
+      description: |
+        Pings the record store. For monitoring and the image's
+        `HEALTHCHECK`, not for liveness probes (a store outage would
+        restart every instance).
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/ProbeOK'
+        '429':
+          $ref: '#/components/responses/PlainRateLimited'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+        '503':
+          description: The record store is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties:
+                  code:
+                    const: unavailable
+  /readyz:
+    get:
+      operationId: getReadyz
+      tags: [ops]
+      summary: Readiness probe
+      description: |
+        503 once graceful shutdown has begun, so load balancers stop
+        routing here while in-flight requests finish.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: Ready.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Readiness'
+        '429':
+          $ref: '#/components/responses/PlainRateLimited'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+        '503':
+          description: Shutting down (draining).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Draining'
+  /metrics:
+    servers:
+      - url: '{metricsUrl}'
+        description: The dedicated metrics listener (`metrics.addr`), which sends only `X-Content-Type-Options`, `Cache-Control` and a CSP.
+        variables:
+          metricsUrl:
+            default: http://127.0.0.1:9090
+      - url: '{baseUrl}'
+        description: The main listener, when `metrics.addr` is empty.
+        variables:
+          baseUrl:
+            default: https://hush.example.com
+    get:
+      operationId: getMetrics
+      tags: [ops]
+      summary: Prometheus metrics
+      description: |
+        Only with `metrics.enabled`. Served on `metrics.addr` when set
+        (`Cache-Control: no-store`), otherwise on the main listener, where
+        the ID rule makes it `private, no-cache` and it gets the main
+        listener's headers. Not rate limited: restrict access at the
+        network level.
+      responses:
+        '200':
+          description: Prometheus text exposition format (or another format negotiated by `Accept`).
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store, 'private, no-cache']
+          content:
+            text/plain:
+              schema:
+                type: string
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+
+  # ---------------------------------------------------------- config
+  /api/config:
+    get:
+      operationId: getConfig
+      tags: [config]
+      summary: Server configuration for clients
+      description: |
+        Limits, features, policies and UI settings, plus the session user.
+        Signed-out callers all get the same document (it does not depend
+        on request headers, so it carries no `Vary`). `limits.maxSecretBytes`
+        is the text limit for this caller: the anonymous limit when signed
+        out, the full one for a session or an API token.
+      security:
+        - {}
+        - sessionCookie: []
+        - apiToken: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The configuration.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Config'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /api/me:
+    get:
+      operationId: getMe
+      tags: [config]
+      summary: The signed-in user
+      description: The session user, or `null` (also for API tokens, which are not sessions).
+      security:
+        - {}
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The session user or null.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+
+  # --------------------------------------------------------- secrets
+  /api/secrets:
+    post:
+      operationId: createSecret
+      tags: [secrets]
+      summary: Create a secret
+      description: |
+        Stores a client-encrypted envelope. With `hasFile`, the response
+        carries an upload token and the file must be uploaded
+        (`PUT /api/secrets/{id}/file`) within `limits.upload_window`; until
+        then the secret cannot be opened. The envelope (decoded) may hold
+        at most `limits.maxSecretBytes` of `GET /api/config` (signed out:
+        `limits.max_secret_bytes_anonymous`, default 64 KiB; signed in or
+        API token: `limits.max_secret_bytes`, default 1 MiB), the file
+        `limits.max_file_bytes` (413 above); the body may be about 4/3 of
+        the envelope limit plus 8 KiB. Text and declared file size count
+        against the byte quotas (429 `quota_exceeded`, 507 `storage_full`
+        for `limits.max_total_bytes` or `files.min_free_bytes`).
+        Not idempotent: retrying after a lost answer creates another secret.
+      security:
+        - {}
+        - sessionCookie: []
+        - apiToken: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSecretRequest'
+      responses:
+        '201':
+          description: Created.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateSecretResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitedOrQuota'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+  /api/secrets/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SecretId'
+    get:
+      operationId: getSecretStatus
+      tags: [secrets]
+      summary: Secret status (does not count as a view)
+      description: |
+        What the UI needs before opening: flags, size and whether the file
+        is uploaded. Never burns. With `policy.prefetch_secret: false` every
+        ID is 404 (nobody can probe whether a secret exists). API tokens get
+        401 for restricted and `requireAuth` secrets.
+      security:
+        - {}
+        - sessionCookie: []
+        - apiToken: []
+        - emailCodeGrant: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The secret exists.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecretStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: deleteSecretByUploadToken
+      tags: [secrets]
+      summary: Delete a file secret with its upload token
+      description: |
+        The creator of a file secret deletes it (the web app's "Start
+        over" after an unfinished upload; no read receipt needed). Any file
+        state; the file, its reserved bytes and its receipt go with it, and
+        a request reply's request reopens. 404 for a wrong token, a text
+        secret or a secret that is gone. Safe to repeat (404 after the
+        first success). With `auth.require_for_all` no session is needed
+        when the `X-Upload-Token` header is sent (an anonymous responder
+        starting over); without it the answer is 401.
+      security:
+        - uploadToken: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+  /api/secrets/{id}/open:
+    parameters:
+      - $ref: '#/components/parameters/SecretId'
+    post:
+      operationId: openSecret
+      tags: [secrets]
+      summary: Open a secret (counts as a view; burns one-time text)
+      description: |
+        Returns the envelope. A one-time text secret is deleted atomically;
+        a one-time file secret is claimed (any later open is 404) and
+        deleted when its download ends; a multi-view secret counts a view.
+        File secrets also get a download URL and token. Authorisation
+        (DESIGN §4.5) is checked before anything is consumed, so a refusal
+        never burns: `requireAuth` or `require_for_all` without a session
+        → 401 `unauthorized`; a restricted secret without a session or
+        email-code grant → 401 `recipient_required`, signed in as someone
+        else → 403 `not_recipient`; API tokens never open restricted or
+        `requireAuth` secrets. 409 `not_ready` while the file is still
+        being uploaded. 503 `outcome_unknown`: the burn may have happened
+        (never retried by the server). No request body.
+      security:
+        - {}
+        - sessionCookie: []
+        - apiToken: []
+        - emailCodeGrant: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The envelope (and, for file secrets, how to download the file).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenSecretResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedOpen'
+        '403':
+          $ref: '#/components/responses/ForbiddenOpen'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/NotReady'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+  /api/secrets/{id}/code:
+    parameters:
+      - $ref: '#/components/parameters/SecretId'
+    post:
+      operationId: requestEmailCode
+      tags: [secrets]
+      summary: Ask for an email code (restricted recipients)
+      description: |
+        Always 202 for a well-formed address, whether or not it is the
+        recipient or the secret exists; the lookup and the mail happen in
+        the background, so neither status, body nor timing tells them
+        apart. A 6-digit code (valid 10 minutes, single use) is mailed only
+        to the recipient of a restricted secret who cannot sign in (outside
+        `auth.allowed_domains`); at most 3 per 10 minutes and 10 per
+        secret, plus per-address and per-sender daily caps. 404 when
+        `restricted_recipients.email_codes` is off. Body at most 4 KiB.
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CodeRequest'
+      responses:
+        '202':
+          description: Accepted (says nothing about the secret or the address).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Accepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /api/secrets/{id}/code/verify:
+    parameters:
+      - $ref: '#/components/parameters/SecretId'
+    post:
+      operationId: verifyEmailCode
+      tags: [secrets]
+      summary: Verify an email code
+      description: |
+        On success sets the grant cookie `hush_grant_<id>` (Path
+        `/api/secrets/<id>`, HttpOnly, SameSite=Strict, or None +
+        Partitioned + Secure for a cross-site UI; 15 minutes), which
+        satisfies the recipient check of that one secret. Every failure is
+        403 `invalid_code` (a wrong, expired or burned code, a malformed
+        address or code, another address, a secret that is not restricted
+        or does not exist), indistinguishable in body and timing. Only
+        guesses with the recipient's address count; after 5 wrong ones the
+        code is burned. A JSON error is 400; body at most 4 KiB.
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CodeVerifyRequest'
+      responses:
+        '204':
+          description: Verified; the grant cookie is set.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+            Set-Cookie:
+              $ref: '#/components/headers/SetGrantCookie'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenCode'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+
+  # ----------------------------------------------------------- files
+  /api/secrets/{id}/file:
+    parameters:
+      - $ref: '#/components/parameters/SecretId'
+    put:
+      operationId: uploadSecretFile
+      tags: [files]
+      summary: Upload a file secret's encrypted stream
+      description: |
+        The body is the encrypted file stream (DESIGN §1.3: 64 KiB records,
+        each sealed with AES-256-GCM), exactly `fileSize` bytes as declared
+        at create, sent with that `Content-Length` (chunked uploads are
+        refused: 400). The server streams it to the file store; the
+        `Content-Type` is not checked (clients send
+        `application/octet-stream`). Per-transfer deadlines: the stream may
+        stall at most `http.transfer_idle_timeout`, and after 30 s it must
+        average `limits.min_transfer_bytes_per_sec` (408 `too_slow`).
+
+        Retry with the same upload token after any failure: every failed
+        attempt hands the secret back to `pending`. 409 `already_uploaded`
+        means a previous attempt stored the file (treat as success); 409
+        `upload_in_progress` (with `Retry-After`) that another attempt
+        holds it (an attempt on this instance is stopped first; one on
+        another instance is taken over once it has made no progress for
+        `http.transfer_idle_timeout` plus a quarter of it). 404 for a wrong token or a secret
+        that is gone (revoked, expired, or past `limits.upload_window`).
+        With `auth.require_for_all` no session is needed (the upload token
+        authorises it).
+      security:
+        - uploadToken: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/ContentLength'
+      requestBody:
+        required: true
+        description: The encrypted stream; opaque to the server.
+        content:
+          application/octet-stream: {}
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/TooSlow'
+        '409':
+          $ref: '#/components/responses/UploadConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+    get:
+      operationId: downloadSecretFile
+      tags: [files]
+      summary: Download a file secret's encrypted stream
+      description: |
+        Needs the download token from `open`. A one-time file's token is
+        single-use: it is consumed before streaming, and the secret and
+        file are deleted when the transfer ends, complete or not. A
+        multi-view file's token is valid until the secret expires. If the
+        file store fails before any byte is sent, the answer is 503 and a
+        one-time claim is restored, so the same token works again. A
+        client may repeat a download that failed before its answer started
+        (network error, 429, 502, 503, 504) with the same token: the file
+        is never streamed twice, and a repeat whose predecessor consumed
+        the claim gets 404. The same transfer deadlines as uploads apply.
+      security:
+        - downloadToken: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The encrypted stream.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+          content:
+            application/octet-stream: {}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/NotReady'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+    head:
+      operationId: headSecretFile
+      tags: [files]
+      summary: Check a download without consuming it
+      description: Like the download, without a body; never consumes a one-time file and takes no transfer slot.
+      security:
+        - downloadToken: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The download would succeed; `Content-Length` is the stream's size.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/NotReady'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  # -------------------------------------------------------- receipts
+  /api/receipts:
+    get:
+      operationId: getReceipt
+      tags: [receipts]
+      summary: Read a receipt
+      description: |
+        The creator's view of a secret, by the receipt token from create.
+        404 when `receipts.enabled` is off or the receipt is unknown or
+        past its retention (`expiresAt + receipts.retention`).
+      security:
+        - receiptToken: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The receipt.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: revokeByReceipt
+      tags: [receipts]
+      summary: Revoke a secret by its receipt
+      description: |
+        Deletes the secret (and its file); the receipt shows `revoked`.
+        409 `conflict` when the secret was already viewed (one-time),
+        revoked or has expired, so a repeat is safe.
+      security:
+        - receiptToken: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+
+  # -------------------------------------------------------- requests
+  /api/requests:
+    post:
+      operationId: createRequest
+      tags: [requests]
+      summary: Create a secret request
+      description: |
+        The requester publishes a hybrid public key (DESIGN §1.4); a
+        responder encrypts a reply to it. Auth as for creating secrets.
+        `replyVerifier` (required) is the SHA-256 of the reply token the
+        responder derives from the link's label key: the responder's routes
+        need that token (`X-Reply-Token`).
+        The manage token (shown once) reads the response, cancels the
+        request and replaces its key. `label` and `note` are envelopes
+        sealed with the link's `labelKey`, at most
+        `4 * requests.max_label_length + 512` / `4 * requests.max_note_length + 512`
+        bytes decoded (`features.maxLabelLength` / `maxNoteLength` of
+        `GET /api/config`); a note when notes are disabled is 400. 404 when
+        `requests.enabled` is off. 429 `quota_exceeded`:
+        `limits.max_live_requests_per_owner`.
+      security:
+        - {}
+        - sessionCookie: []
+        - apiToken: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRequestRequest'
+      responses:
+        '201':
+          description: Created.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateRequestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitedOrQuota'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+  /api/requests/{id}:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    get:
+      operationId: getRequest
+      tags: [requests]
+      summary: Read a request (for the responder)
+      description: |
+        For whoever holds the whole respond link: `X-Reply-Token` (derived
+        from the link's label key) is required, also under
+        `auth.require_for_all`, where it replaces a sign-in. Without it, or
+        with a wrong one, the answer is exactly the 404 `not_found` of an
+        unknown request. `requestedBy` is null when the requester was not
+        signed in (the UI then warns that the identity is unverified).
+        Label and note are cleared once the request is fulfilled.
+      security:
+        - replyToken: []
+        - replyToken: []
+          sessionCookie: []
+        - replyToken: []
+          apiToken: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The request.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecretRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: cancelRequest
+      tags: [requests]
+      summary: Cancel a request
+      description: Cancels the request and deletes an uncollected reply. 409 `conflict` when already cancelled (a repeat is safe).
+      security:
+        - requestToken: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+  /api/requests/{id}/response:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    post:
+      operationId: respondToRequest
+      tags: [requests]
+      summary: Answer a request
+      description: |
+        Needs `X-Reply-Token` (derived from the link's label key); a
+        missing or wrong token is the 404 `not_found` of an unknown
+        request, checked before anything else about the request (its
+        status, key version). Anonymous allowed (also under
+        `auth.require_for_all`). The reply's file is then uploaded with the
+        returned upload token. Stores a
+        one-time secret that expires after the request's
+        `responseExpiresIn`. Only one reply per request: 409 `conflict`
+        afterwards (also while a file reply is still being uploaded, and
+        for a cancelled or expired request). `keyVersion` must equal the
+        request's current key version, else 412 `key_changed` (the
+        requester replaced the key; ask for a new link). With `hasFile`
+        the request is `fulfilling` until the file is uploaded with the
+        returned upload token. The reply counts against the responder's
+        text limit (signed out: `limits.max_secret_bytes_anonymous`;
+        session or API token: `limits.max_secret_bytes`).
+      security:
+        - replyToken: []
+        - replyToken: []
+          sessionCookie: []
+        - replyToken: []
+          apiToken: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RespondRequest'
+      responses:
+        '201':
+          description: Stored.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RespondResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/KeyChanged'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitedOrQuota'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+    get:
+      operationId: getRequestResponse
+      tags: [requests]
+      summary: Poll a request's reply (requester)
+      description: |
+        `secretId` and `ephemeralPublicKey` are set once the request is
+        `fulfilled`; while `fulfilling` (a file reply still uploading)
+        there is nothing to collect yet. The reply secret is then opened
+        like any other one-time secret.
+      security:
+        - requestToken: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The request's state.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestResponseStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/requests/{id}/key:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    put:
+      operationId: replaceRequestKey
+      tags: [requests]
+      summary: Replace a request's public key
+      description: |
+        Replaces the key and increments `keyVersion` atomically, only while
+        the request is `open` (409 `conflict` otherwise). Replies encrypted
+        to the old key are refused with 412. Body at most 4 KiB.
+      security:
+        - requestToken: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplaceKeyRequest'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+
+  # ------------------------------------------------------- dashboard
+  /api/me/secrets:
+    get:
+      operationId: listMySecrets
+      tags: [dashboard]
+      summary: The signed-in user's secrets
+      description: Receipts of the user's secrets, newest expiry first, at most 500 (`truncated` when there are more). Needs a session (API tokens are not sessions).
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The list.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReceiptList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/me/secrets/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SecretId'
+    delete:
+      operationId: revokeMySecret
+      tags: [dashboard]
+      summary: Revoke one of the user's secrets
+      description: |
+        By secret ID (not receipt ID). 404 unless the secret still exists
+        and the session user created it, so a secret already viewed
+        (one-time), revoked or expired is 404 as well; 409 `conflict` only
+        when it disappears between that check and the delete.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+  /api/me/requests:
+    get:
+      operationId: listMyRequests
+      tags: [dashboard]
+      summary: The signed-in user's requests
+      description: Newest expiry first, at most 500 (`truncated` when there are more). Labels and notes are encrypted; the UI decrypts them with the `labelKey` this browser kept.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: The list.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            X-Hush-Build:
+              $ref: '#/components/headers/HushBuild'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/me/requests/{id}:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    delete:
+      operationId: cancelMyRequest
+      tags: [dashboard]
+      summary: Cancel one of the user's requests
+      description: 404 unless the session user created it; 409 `conflict` when already cancelled.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/HushClient'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/UnavailableWrite'
+        '507':
+          $ref: '#/components/responses/StorageFull'
+
+  # ------------------------------------------------------------ auth
+  /auth/login:
+    get:
+      operationId: authLogin
+      tags: [auth]
+      summary: Start the OIDC sign-in
+      description: |
+        Redirects to the identity provider (authorization code flow with
+        PKCE and a nonce), with a short-lived signed login-flow cookie.
+        After the callback the browser lands on `next` (a same-origin
+        path; anything else becomes `/`), on `frontend_url` when the UI is
+        hosted separately. With `auth.mock` (development only) the
+        `/auth/*` endpoints and the fake IdP under `/mock-oidc/` answer
+        only direct loopback requests (403 plain text otherwise); the fake
+        IdP is not part of this document.
+      parameters:
+        - name: next
+          in: query
+          description: Where to go after signing in (a path on this origin).
+          schema:
+            type: string
+            examples: [/dashboard]
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '302':
+          description: To the identity provider's authorization endpoint.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+            Location:
+              $ref: '#/components/headers/Location'
+            Set-Cookie:
+              $ref: '#/components/headers/SetLoginCookie'
+        '429':
+          $ref: '#/components/responses/PlainRateLimited'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+        '502':
+          description: The identity provider is unavailable (discovery failed).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            text/plain:
+              schema:
+                type: string
+  /auth/callback:
+    get:
+      operationId: authCallback
+      tags: [auth]
+      summary: OIDC redirect target
+      description: |
+        The identity provider's redirect back. On success the session
+        cookie is set (any session this browser had is revoked) and the
+        browser goes to the `next` path of the sign-in. Failures are an
+        HTML page with a link home (the login-flow cookie is cleared):
+        400 the login-flow cookie is missing or expired, or `state` does
+        not match; 401 the IdP reported an error, the code exchange failed
+        or the ID token is invalid; 403 the account has no or an
+        unsupported email address, it is not verified
+        (`auth.require_verified_email`), or it is not allowed
+        (`auth.allowed_domains` / `allowed_emails`); 502 the IdP is
+        unavailable.
+      parameters:
+        - name: code
+          in: query
+          description: The authorization code.
+          schema:
+            type: string
+        - name: state
+          in: query
+          description: Must match the login-flow cookie.
+          schema:
+            type: string
+        - name: error
+          in: query
+          description: An error reported by the identity provider (never reflected).
+          schema:
+            type: string
+        - name: error_description
+          in: query
+          schema:
+            type: string
+        - name: __Host-hush_login
+          in: cookie
+          description: The login-flow cookie set by `/auth/login` (`hush_login` on plain HTTP).
+          schema:
+            type: string
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '303':
+          description: Signed in; to the `next` path (on `frontend_url` with a separately hosted UI).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+            Location:
+              $ref: '#/components/headers/Location'
+            Set-Cookie:
+              $ref: '#/components/headers/SetSessionCookie'
+        '400':
+          $ref: '#/components/responses/SignInFailed'
+        '401':
+          $ref: '#/components/responses/SignInFailed'
+        '403':
+          $ref: '#/components/responses/SignInFailed'
+        '429':
+          $ref: '#/components/responses/PlainRateLimited'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+        '502':
+          $ref: '#/components/responses/SignInFailed'
+  /auth/logout:
+    post:
+      operationId: authLogout
+      tags: [auth]
+      summary: Sign out
+      description: |
+        Revokes the session server-side (it stops working everywhere, not
+        only in this browser), clears the cookie and sends
+        `Clear-Site-Data: "cache", "cookies"` (never `"storage"`: local
+        storage holds request keys and receipts). Needs `X-Hush-Client` or
+        a same-origin (or listed UI) `Origin` (403 plain text otherwise).
+        A fetch with `X-Hush-Client` gets 200 JSON with the URL to
+        navigate to; a form post gets a 303 there. The target is the home
+        page, or the IdP's `end_session_endpoint` with
+        `auth.logout_redirect`. When the revocation could not be stored,
+        `revoked` is false and `X-Hush-Revocation: failed` is set: the
+        cookie is cleared here, but a copy of it stays valid until it
+        expires. Safe to repeat; no body is needed.
+      security:
+        - {}
+        - sessionCookie: []
+      parameters:
+        - name: X-Hush-Client
+          in: header
+          description: Present for fetch calls (any non-empty value); then the answer is JSON.
+          schema:
+            type: string
+            minLength: 1
+        - name: Origin
+          in: header
+          description: Without `X-Hush-Client`, must be this server's origin or a listed UI origin.
+          schema:
+            type: string
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: Signed out (fetch).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Set-Cookie:
+              $ref: '#/components/headers/ClearSessionCookie'
+            Clear-Site-Data:
+              $ref: '#/components/headers/ClearSiteData'
+            X-Hush-Revocation:
+              $ref: '#/components/headers/HushRevocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogoutResponse'
+        '303':
+          description: Signed out (form post); to the home page or the IdP's logout endpoint.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+            Location:
+              $ref: '#/components/headers/Location'
+            Set-Cookie:
+              $ref: '#/components/headers/ClearSessionCookie'
+            Clear-Site-Data:
+              $ref: '#/components/headers/ClearSiteData'
+            X-Hush-Revocation:
+              $ref: '#/components/headers/HushRevocation'
+        '403':
+          description: Neither `X-Hush-Client` nor a first-party `Origin`.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlAPI'
+          content:
+            text/plain:
+              schema:
+                type: string
+        '429':
+          $ref: '#/components/responses/PlainRateLimited'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+
+  # ----------------------------------------------------------- pages
+  /branding/{path}:
+    get:
+      operationId: getBrandingFile
+      tags: [pages]
+      summary: An operator branding file
+      description: |
+        Files from `theme.assets_dir` (logo, favicon, custom CSS), only
+        when it is set. `path` may contain slashes; dotfiles, directories
+        and anything resolving outside the directory are 404. URLs the
+        server emits carry `?v=<content hash>`: with the current hash the
+        response is immutable, otherwise `public, no-cache` (or
+        `max-age=theme.assets_max_age`). Sent with
+        `Content-Disposition: inline` and a sandboxing CSP, so an SVG
+        opened directly runs no script. Standard conditional and range
+        requests apply.
+      parameters:
+        - name: path
+          in: path
+          required: true
+          description: The file's path inside `theme.assets_dir` (may contain `/`).
+          schema:
+            type: string
+        - name: v
+          in: query
+          description: The content hash the server put in the URL.
+          schema:
+            type: string
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/StaticFile'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /:
+    get:
+      operationId: getCreatePage
+      tags: [pages]
+      summary: The web UI (create a secret)
+      description: |
+        The single-page app shell; every page below serves the same bytes.
+        ID-free pages may be stored by shared caches
+        (`http.html_cache_control`, `http.html_cdn_max_age`). With
+        `frontend_url` every page answers 302 to the same path and query
+        there (the `#fragment` of a share link is carried over by the
+        browser). 404 when the server has no embedded UI and no
+        `frontend_url`. Other methods than GET and HEAD are 405.
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/Page'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '302':
+          $ref: '#/components/responses/ToFrontend'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /{page}:
+    get:
+      operationId: getPage
+      tags: [pages]
+      summary: An ID-free page of the web UI
+      description: The SPA shell, like `/`. Unknown paths without a file extension also get the shell (as an ID page, see `/s/{id}`); unknown paths with one are 404.
+      parameters:
+        - name: page
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [index.html, receipt, request, dashboard, receipts, help]
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/Page'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '302':
+          $ref: '#/components/responses/ToFrontend'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /s/{id}:
+    get:
+      operationId: getSecretPage
+      tags: [pages]
+      summary: Open-a-secret page (the key travels in the fragment)
+      description: The SPA shell under the ID rule (`private, no-cache`, `CDN-Cache-Control` and `Surrogate-Control` `no-store`).
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/IdPage'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '302':
+          $ref: '#/components/responses/ToFrontend'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /r/{id}:
+    get:
+      operationId: getRespondPage
+      tags: [pages]
+      summary: Answer-a-request page
+      description: The SPA shell under the ID rule.
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/IdPage'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '302':
+          $ref: '#/components/responses/ToFrontend'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /inbox/{id}:
+    get:
+      operationId: getInboxPage
+      tags: [pages]
+      summary: Collect-a-reply page
+      description: The SPA shell under the ID rule.
+      parameters:
+        - $ref: '#/components/parameters/PageId'
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/IdPage'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '302':
+          $ref: '#/components/responses/ToFrontend'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /assets/{file}:
+    get:
+      operationId: getAsset
+      tags: [pages]
+      summary: A content-hashed UI bundle file
+      description: |
+        Immutable (the name is a content hash); gzip when accepted (an
+        ETag per encoding, `Vary: Accept-Encoding`). Served even with
+        `frontend_url`. A missing file is 404 `no-store` (mid-deploy an
+        old instance may lack a new file).
+      parameters:
+        - name: file
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/StaticFile'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /favicon.svg:
+    get:
+      operationId: getFavicon
+      tags: [pages]
+      summary: The default favicon
+      description: An embedded file outside `assets/` (`public, no-cache`, ETag).
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/StaticFile'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+  /config.json:
+    get:
+      operationId: getRuntimeConfig
+      tags: [pages]
+      summary: The UI's runtime configuration
+      description: |
+        `{"apiUrl": null}` for the embedded UI. A separately hosted copy of
+        the UI sets `apiUrl` to this server's origin. An embedded file
+        outside `assets/` (`public, no-cache`, ETag).
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          $ref: '#/components/responses/StaticFile'
+        '206':
+          $ref: '#/components/responses/StaticPartial'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '404':
+          $ref: '#/components/responses/StaticNotFound'
+        '412':
+          $ref: '#/components/responses/StaticPreconditionFailed'
+        '416':
+          $ref: '#/components/responses/StaticRangeNotSatisfiable'
+        '500':
+          $ref: '#/components/responses/PlainInternal'
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-hush_session
+      description: |
+        The session from the OIDC sign-in: HMAC-signed, HttpOnly, Path=/,
+        SameSite=Lax (None + Secure when a listed UI origin is cross-site),
+        valid `auth.session_ttl`, revocable server-side. Named
+        `hush_session` on plain HTTP (loopback only).
+    apiToken:
+      type: http
+      scheme: bearer
+      description: |
+        `Authorization: Bearer <secret>` with a secret from
+        `auth.api_tokens` (machine clients; never sent by browsers). See
+        "Identities and authorisation" for what a token may call.
+    uploadToken:
+      type: apiKey
+      in: header
+      name: X-Upload-Token
+      description: From the create (or reply) response of a file secret; uploads and deletes the secret.
+    downloadToken:
+      type: apiKey
+      in: header
+      name: X-Download-Token
+      description: From `open`; single-use for one-time files.
+    receiptToken:
+      type: apiKey
+      in: header
+      name: X-Receipt-Token
+      description: From the create response (`receiptToken`); reads the receipt and revokes the secret.
+    requestToken:
+      type: apiKey
+      in: header
+      name: X-Request-Token
+      description: The request's `manageToken`; reads the reply, cancels and replaces the key.
+    replyToken:
+      type: apiKey
+      in: header
+      name: X-Reply-Token
+      description: |
+        The responder's reply token: b64u of 32 bytes,
+        HKDF-SHA256(labelKey, salt "hush/v1", info
+        "hush/request/reply-token/v1"), derived from the label key in the
+        respond link's fragment (DESIGN §1.4). The server compares
+        SHA-256 of it with the request's `replyVerifier` in constant time.
+        Reads the request and replies to it; never sent in a URL.
+    emailCodeGrant:
+      type: apiKey
+      in: cookie
+      name: hush_grant_{id}
+      description: |
+        `hush_grant_<secret id>`, set by a verified email code
+        (`POST /api/secrets/{id}/code/verify`); Path `/api/secrets/<id>`,
+        15 minutes. Proves the recipient's address for that one secret.
+
+  parameters:
+    SecretId:
+      name: id
+      in: path
+      required: true
+      description: The secret's ID.
+      schema:
+        $ref: '#/components/schemas/PathId'
+    RequestId:
+      name: id
+      in: path
+      required: true
+      description: The request's ID.
+      schema:
+        $ref: '#/components/schemas/PathId'
+    PageId:
+      name: id
+      in: path
+      required: true
+      description: A secret or request ID (not checked by the page).
+      schema:
+        type: string
+    HushClient:
+      name: X-Hush-Client
+      in: header
+      required: true
+      description: CSRF defence on every non-GET `/api/*` call (any non-empty value).
+      schema:
+        type: string
+        minLength: 1
+        examples: ['1']
+    RequestIdHeader:
+      name: X-Request-ID
+      in: header
+      description: Echoed in the response only when the direct peer is a trusted proxy (`trusted_proxies`) and the value matches the pattern; otherwise the server makes up its own.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._:-]{1,64}$'
+    ContentLength:
+      name: Content-Length
+      in: header
+      required: true
+      description: Must equal the `fileSize` declared at create.
+      schema:
+        type: integer
+        format: int64
+        minimum: 16
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      description: An ETag from an earlier response (304 when it matches).
+      schema:
+        type: string
+    IfMatch:
+      name: If-Match
+      in: header
+      description: 412 when it does not match the current ETag.
+      schema:
+        type: string
+    Range:
+      name: Range
+      in: header
+      description: A byte range (206, or 416 when unsatisfiable); ignored for gzip responses.
+      schema:
+        type: string
+
+  headers:
+    RequestID:
+      required: true
+      description: The request's ID, as logged (`request_id`).
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._:-]{1,64}$'
+    HushBuild:
+      required: true
+      description: The build ID of the web UI this server embeds (also `build` in `/api/config`); on every `/api/*` response.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{12}$'
+    CacheControlAPI:
+      required: true
+      description: Never stored (no intermediary may transform or compress API JSON).
+      schema:
+        type: string
+        const: no-store, no-transform
+    CacheControlNoStore:
+      required: true
+      schema:
+        type: string
+        const: no-store
+    CacheControlAny:
+      required: true
+      description: '`no-store` (probes, any error without a policy of its own), `no-store, no-transform` (`/api`, `/auth`), or the static-file policy.'
+      schema:
+        type: string
+    RetryAfter:
+      required: true
+      description: Seconds to wait before retrying.
+      schema:
+        type: integer
+        minimum: 0
+    RetryAfterOptional:
+      description: Seconds to wait before retrying (with `upload_in_progress`).
+      schema:
+        type: integer
+        minimum: 0
+    Location:
+      required: true
+      schema:
+        type: string
+        format: uri-reference
+    ContentLength:
+      required: true
+      description: The size of the encrypted stream.
+      schema:
+        type: integer
+        minimum: 0
+    ETag:
+      required: true
+      schema:
+        type: string
+    SetLoginCookie:
+      required: true
+      description: The login-flow cookie `__Host-hush_login` (`hush_login` on plain HTTP); HttpOnly, SameSite=Lax, 10 minutes.
+      schema:
+        type: string
+    SetSessionCookie:
+      required: true
+      description: The session cookie `__Host-hush_session` (see the `sessionCookie` scheme), and the login-flow cookie cleared.
+      schema:
+        type: string
+    ClearSessionCookie:
+      required: true
+      description: Clears the session cookie (Max-Age=0).
+      schema:
+        type: string
+    ClearLoginCookie:
+      required: true
+      description: Clears the login-flow cookie (Max-Age=0).
+      schema:
+        type: string
+    SetGrantCookie:
+      required: true
+      description: '`hush_grant_<id>=...; Path=/api/secrets/<id>; Max-Age=900; HttpOnly; SameSite=Strict` (see `emailCodeGrant`).'
+      schema:
+        type: string
+        pattern: '^hush_grant_[A-Za-z0-9_-]{8,64}='
+    ClearSiteData:
+      required: true
+      schema:
+        type: string
+        const: '"cache", "cookies"'
+    HushRevocation:
+      description: '`failed` when the server-side revocation of the session could not be stored.'
+      schema:
+        type: string
+        const: failed
+    WWWAuthenticate:
+      description: '`Bearer realm="hush"` when a bearer token matched no API token.'
+      schema:
+        type: string
+    CDNNoStore:
+      required: true
+      description: The ID rule for edges that ignore `Cache-Control`.
+      schema:
+        type: string
+        const: no-store
+
+  responses:
+    NoContent:
+      description: Done.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+    BadRequest:
+      description: Malformed JSON or an invalid field (the message says which).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: bad_request
+    UnsupportedMediaType:
+      description: The body is not `application/json`.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: bad_request
+    Unauthorized:
+      description: |
+        A bearer token that matches no API token (with `WWW-Authenticate`),
+        a missing credential header or session, sign-in required by
+        `auth.require_for_create` / `require_for_all`, or an API token on a
+        restricted or `requireAuth` secret.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: unauthorized
+    UnauthorizedOpen:
+      description: '`unauthorized`: sign-in required (see `Unauthorized`); `recipient_required`: a restricted secret, and no session or email-code grant.'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                enum: [unauthorized, recipient_required]
+    Forbidden:
+      description: '`forbidden`: no `X-Hush-Client` header, or `Origin: null` (CSRF).'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: forbidden
+    ForbiddenWrite:
+      description: '`forbidden` (CSRF, see `Forbidden`); `read_only`: the instance is read-only (`read_only: true`).'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                enum: [forbidden, read_only]
+    ForbiddenOpen:
+      description: '`forbidden` (CSRF); `not_recipient`: signed in as someone other than the recipient (or another account with the pinned address).'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                enum: [forbidden, not_recipient]
+    ForbiddenCode:
+      description: '`forbidden` (CSRF); `invalid_code`: the code is invalid or has expired (every verification failure).'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                enum: [forbidden, invalid_code]
+    NotFound:
+      description: |
+        Missing, expired, burned or revoked; a wrong token; a malformed ID;
+        or the feature is disabled. Only a missing record is 404: storage
+        errors are 503.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: not_found
+    TooSlow:
+      description: The upload stalled for `http.transfer_idle_timeout`, or averaged less than `limits.min_transfer_bytes_per_sec` after 30 s. Retry on a better connection.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: too_slow
+    NotReady:
+      description: The secret's file is still being uploaded.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: not_ready
+    Conflict:
+      description: The state does not allow it (already answered, cancelled, revoked, viewed or expired).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: conflict
+    UploadConflict:
+      description: '`already_uploaded`: the file is stored (treat as success); `upload_in_progress` (with `Retry-After`): another attempt holds it, retry shortly with the same token.'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfterOptional'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                enum: [already_uploaded, upload_in_progress]
+    KeyChanged:
+      description: The requester replaced their key since the reply was encrypted; ask them for a new link.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: key_changed
+    TooLarge:
+      description: The body, the envelope or the declared file is over its limit (see the operation). A body declared too large is refused unread, and the connection is closed.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: too_large
+    RateLimited:
+      description: Over a rate limit (per client, per API token, or concurrent transfers).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: rate_limited
+    RateLimitedOrQuota:
+      description: '`rate_limited` (with `Retry-After`): over a rate limit; `quota_exceeded`: a byte quota per hour or the live-record cap per owner.'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfterOptional'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                enum: [rate_limited, quota_exceeded]
+    Internal:
+      description: A handler failed (logged with the request ID), or a stored record no longer decodes (it is then expired, so the next request gets 404).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAny'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: internal
+    Unavailable:
+      description: The record or file store is unavailable; retry after `Retry-After`.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: unavailable
+    UnavailableWrite:
+      description: '`unavailable`: the record or file store is unavailable; `outcome_unknown`: the store failed after the change was sent, so it may or may not have been applied (for `open`: the secret may have been burned). Retry after `Retry-After`.'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                enum: [unavailable, outcome_unknown]
+    StorageFull:
+      description: The record store or file store is full (Redis `maxmemory`, a full disk, `limits.max_total_bytes`, `files.min_free_bytes`); try again later.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        X-Hush-Build:
+          $ref: '#/components/headers/HushBuild'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: storage_full
+    ProbeOK:
+      description: Healthy.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        text/plain:
+          schema:
+            type: string
+            const: ok
+    PlainRateLimited:
+      description: Over the per-client request budget (`/auth/*`; probes only for clients that are neither loopback nor trusted proxies).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAny'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: rate_limited
+    PlainInternal:
+      description: A handler failed (JSON `internal` after a panic; plain text from the sign-in handlers).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAny'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties:
+              code:
+                const: internal
+        text/plain:
+          schema:
+            type: string
+    SignInFailed:
+      description: An HTML page explaining the failure, with a link home; the login-flow cookie is cleared.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAPI'
+        Set-Cookie:
+          $ref: '#/components/headers/ClearLoginCookie'
+      content:
+        text/html: {}
+    Page:
+      description: The SPA shell (`http.html_cache_control`, default `no-cache`).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAny'
+        ETag:
+          $ref: '#/components/headers/ETag'
+      content:
+        text/html: {}
+    IdPage:
+      description: The SPA shell under the ID rule (`private, no-cache`, or `no-store` when `http.html_cache_control` has it).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          required: true
+          schema:
+            type: string
+            enum: ['private, no-cache', no-store]
+        CDN-Cache-Control:
+          $ref: '#/components/headers/CDNNoStore'
+        Surrogate-Control:
+          $ref: '#/components/headers/CDNNoStore'
+        ETag:
+          $ref: '#/components/headers/ETag'
+      content:
+        text/html: {}
+    ToFrontend:
+      description: With `frontend_url`, to the same path and query there (`no-store`).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+        Location:
+          $ref: '#/components/headers/Location'
+    StaticFile:
+      description: The file (gzip-encoded when accepted and smaller), with its caching policy (see "Caching").
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAny'
+        ETag:
+          $ref: '#/components/headers/ETag'
+      content:
+        '*/*': {}
+    StaticPartial:
+      description: The requested byte range (identity encoding only).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlAny'
+      content:
+        '*/*': {}
+    NotModified:
+      description: The `If-None-Match` ETag (or `If-Modified-Since`) still matches.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+    StaticNotFound:
+      description: No such file (or no embedded UI); plain text, `no-store`.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        text/plain:
+          schema:
+            type: string
+    StaticPreconditionFailed:
+      description: '`If-Match` (or `If-Unmodified-Since`) does not match.'
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+    StaticRangeNotSatisfiable:
+      description: The `Range` does not overlap the file.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+      content:
+        text/plain:
+          schema:
+            type: string
+
+  schemas:
+    PathId:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{8,64}$'
+      description: A secret or request ID as accepted in paths (404 otherwise).
+    GeneratedId:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{22}$'
+      description: A server-generated ID (128 random bits, base64url).
+    Token:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{27}$'
+      description: A server-generated bearer token (160 random bits, base64url). Shown once; keep it secret.
+    Timestamp:
+      type: string
+      format: date-time
+    Seconds:
+      type: integer
+      format: int64
+      minimum: 1
+      description: |
+        A duration in seconds. For expiries: one of `limits.expiries`, or
+        with `limits.allowCustomExpiry` any value from `policy.minExpiry` to
+        `limits.maxExpiry`; with `policy.forceExpiry` exactly that (400
+        otherwise; see `GET /api/config`).
+    Base64Url:
+      type: string
+      pattern: '^[A-Za-z0-9_-]*$'
+      contentEncoding: base64url
+      description: Unpadded base64url (RFC 4648 §5), canonical (no padding, whitespace or stray trailing bits).
+    Envelope:
+      $ref: '#/components/schemas/Base64Url'
+      minLength: 40
+      contentMediaType: application/octet-stream
+      description: |
+        A client-encrypted envelope (DESIGN §1.2): version byte `0x01`, a
+        flags byte (bit 0: password-protected, which must match
+        `passwordProtected`), a 12-byte nonce (+ a 16-byte salt with a
+        password), then AES-256-GCM ciphertext and tag; at least 30 bytes.
+        Test vectors: `testdata/crypto-vectors.json`.
+    OptionalEnvelope:
+      $ref: '#/components/schemas/Base64Url'
+      contentMediaType: application/octet-stream
+      description: An envelope as in `Envelope`, or `""` for none.
+    RequestPublicKey:
+      $ref: '#/components/schemas/Base64Url'
+      minLength: 1667
+      maxLength: 1667
+      contentMediaType: application/octet-stream
+      description: |
+        A request's hybrid public key (DESIGN §1.4): 1250 bytes, version
+        `0x02`, an uncompressed P-256 point and an ML-KEM-768 encapsulation
+        key. Test vectors: `testdata/crypto-vectors.json` (`requests`).
+    ReplyKeyMaterial:
+      $ref: '#/components/schemas/Base64Url'
+      minLength: 1539
+      maxLength: 1539
+      contentMediaType: application/octet-stream
+      description: |
+        A reply's key material (DESIGN §1.4): 1154 bytes, version `0x02`,
+        the ephemeral P-256 point and the ML-KEM-768 ciphertext.
+    Email:
+      type: string
+      maxLength: 254
+      description: A plain ASCII address (dot-atom local part, LDH domain labels; IDNs as punycode), compared case-insensitively.
+    ErrorCode:
+      type: string
+      enum:
+        - bad_request
+        - unauthorized
+        - recipient_required
+        - forbidden
+        - read_only
+        - not_recipient
+        - invalid_code
+        - not_found
+        - too_slow
+        - not_ready
+        - conflict
+        - already_uploaded
+        - upload_in_progress
+        - key_changed
+        - too_large
+        - rate_limited
+        - quota_exceeded
+        - internal
+        - unavailable
+        - outcome_unknown
+        - storage_full
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error, code]
+      properties:
+        error:
+          type: string
+          description: A human-readable message (English; clients map `code` to their own text).
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+    User:
+      type: object
+      additionalProperties: false
+      required: [email, name, emailVerified]
+      properties:
+        email:
+          type: string
+        name:
+          type: string
+        emailVerified:
+          type: boolean
+          description: The identity provider vouched for the address at sign-in.
+    NullableUser:
+      anyOf:
+        - $ref: '#/components/schemas/User'
+        - type: 'null'
+    Me:
+      type: object
+      additionalProperties: false
+      required: [user]
+      properties:
+        user:
+          $ref: '#/components/schemas/NullableUser'
+    NullableString:
+      type: [string, 'null']
+    Config:
+      type: object
+      additionalProperties: false
+      required: [appName, logoUrl, theme, footer, auth, limits, features, user, linksUrl, apiUrl, policy, ui, timeouts, build]
+      properties:
+        appName:
+          type: string
+        logoUrl:
+          $ref: '#/components/schemas/NullableString'
+          description: A path (`/branding/...?v=<hash>`) or URL; absolute on `public_url` when UI origins are listed.
+        theme:
+          type: object
+          additionalProperties: false
+          required: [primary, accent, mode, customCss, faviconUrl]
+          properties:
+            primary:
+              type: string
+            accent:
+              type: string
+            mode:
+              type: string
+              enum: [system, light, dark]
+            customCss:
+              $ref: '#/components/schemas/NullableString'
+            faviconUrl:
+              $ref: '#/components/schemas/NullableString'
+        footer:
+          $ref: '#/components/schemas/NullableString'
+        auth:
+          type: object
+          additionalProperties: false
+          required: [enabled, loginUrl, logoutUrl, requireForCreate, requireForAll, logoutRedirect]
+          properties:
+            enabled:
+              type: boolean
+            loginUrl:
+              type: string
+            logoutUrl:
+              type: string
+            requireForCreate:
+              type: boolean
+            requireForAll:
+              type: boolean
+            logoutRedirect:
+              type: boolean
+        limits:
+          type: object
+          additionalProperties: false
+          required: [maxSecretBytes, maxSecretBytesSignedIn, maxFileBytes, expiries, defaultExpiry, maxExpiry, allowCustomExpiry]
+          properties:
+            maxSecretBytes:
+              type: integer
+              format: int64
+              description: The decoded envelope limit for this caller's secrets and replies.
+            maxSecretBytesSignedIn:
+              type: integer
+              format: int64
+              description: The limit when signed in (`limits.max_secret_bytes`).
+            maxFileBytes:
+              type: integer
+              format: int64
+              description: The encrypted stream limit.
+            expiries:
+              type: array
+              items:
+                type: integer
+                format: int64
+            defaultExpiry:
+              type: integer
+              format: int64
+            maxExpiry:
+              type: integer
+              format: int64
+            allowCustomExpiry:
+              type: boolean
+        features:
+          type: object
+          additionalProperties: false
+          required: [files, requests, receipts, readOnly, restrictedRecipients, emailCodes, notifications, maxNoteLength, maxLabelLength]
+          properties:
+            files:
+              type: boolean
+            requests:
+              type: boolean
+            receipts:
+              type: boolean
+            readOnly:
+              type: boolean
+            restrictedRecipients:
+              type: boolean
+            emailCodes:
+              type: boolean
+            notifications:
+              type: boolean
+            maxNoteLength:
+              type: integer
+              description: Characters; 0 = notes disabled.
+            maxLabelLength:
+              type: integer
+              description: Characters.
+        user:
+          $ref: '#/components/schemas/NullableUser'
+        linksUrl:
+          $ref: '#/components/schemas/NullableString'
+          description: The base of share links (`links_url` || `frontend_url` || `public_url`).
+        apiUrl:
+          $ref: '#/components/schemas/NullableString'
+          description: '`public_url`.'
+        policy:
+          type: object
+          additionalProperties: false
+          required: [minExpiry, forceExpiry, defaultOneTime, forceOneTime, forceGeneratedKey, defaultReadReceipt, disableOneClickLink, prefetchSecret]
+          properties:
+            minExpiry:
+              type: integer
+              format: int64
+            forceExpiry:
+              type: [integer, 'null']
+              format: int64
+            defaultOneTime:
+              type: boolean
+            forceOneTime:
+              type: boolean
+            forceGeneratedKey:
+              type: boolean
+            defaultReadReceipt:
+              type: boolean
+            disableOneClickLink:
+              type: boolean
+            prefetchSecret:
+              type: boolean
+              description: When false, `GET /api/secrets/{id}` is 404 for every ID.
+        ui:
+          type: object
+          additionalProperties: false
+          required: [helpPage, themeSwitcher, languageSwitcher, hideAppName, privacyNoticeUrl, imprintUrl]
+          properties:
+            helpPage:
+              type: boolean
+            themeSwitcher:
+              type: boolean
+            languageSwitcher:
+              type: boolean
+            hideAppName:
+              type: boolean
+            privacyNoticeUrl:
+              $ref: '#/components/schemas/NullableString'
+            imprintUrl:
+              $ref: '#/components/schemas/NullableString'
+        timeouts:
+          type: object
+          additionalProperties: false
+          required: [apiMs, transferIdleMs]
+          description: Clients derive their watchdogs from these (they must wait longer).
+          properties:
+            apiMs:
+              type: integer
+              format: int64
+            transferIdleMs:
+              type: integer
+              format: int64
+        build:
+          type: string
+          description: The embedded UI's build ID (= `X-Hush-Build`).
+    CreateSecretRequest:
+      type: object
+      additionalProperties: false
+      required: [ciphertext, expiresIn]
+      properties:
+        ciphertext:
+          $ref: '#/components/schemas/Envelope'
+        expiresIn:
+          $ref: '#/components/schemas/Seconds'
+        oneTime:
+          type: boolean
+          default: false
+          description: Burn after the first view (`policy.force_one_time` requires it).
+        passwordProtected:
+          type: boolean
+          default: false
+          description: Must match the envelope's password flag.
+        hasFile:
+          type: boolean
+          default: false
+        fileSize:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The encrypted stream's size (at least 16, at most `limits.maxFileBytes`) with `hasFile`; otherwise 0 or absent.
+        receipt:
+          type: [boolean, 'null']
+          description: Return a receipt token; absent or null = `policy.defaultReadReceipt`. Ignored when receipts are disabled.
+        requireAuth:
+          type: boolean
+          default: false
+          description: Opening needs a signed-in, allowed user (needs `auth.enabled`).
+        recipient:
+          $ref: '#/components/schemas/Email'
+          description: |
+            Restrict the secret to this recipient (`restricted_recipients`):
+            the caller must be signed in or use an API token (401
+            otherwise), and the address must be able to sign in unless
+            email codes are on.
+        notify:
+          type: boolean
+          default: false
+          description: Email the creator on the first view (needs SMTP, receipts and a session with a verified address).
+        notifyLabel:
+          type: string
+          maxLength: 100
+          description: A label for the mail only (no control characters; needs `notify`). Stored encrypted.
+    CreateSecretResponse:
+      type: object
+      additionalProperties: false
+      required: [id, expiresAt, receiptToken, uploadToken, restricted]
+      properties:
+        id:
+          $ref: '#/components/schemas/GeneratedId'
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+        receiptToken:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_-]{27}$'
+          description: For `/api/receipts` (the UI builds `/receipt#<token>`); null without a receipt.
+        uploadToken:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_-]{27}$'
+          description: For the file upload; set exactly when `hasFile`.
+        restricted:
+          type: boolean
+    SecretStatus:
+      type: object
+      additionalProperties: false
+      required: [id, oneTime, hasFile, fileSize, passwordProtected, expiresAt, ready, requireAuth, restricted]
+      properties:
+        id:
+          $ref: '#/components/schemas/PathId'
+        oneTime:
+          type: boolean
+        hasFile:
+          type: boolean
+        fileSize:
+          type: integer
+          format: int64
+        passwordProtected:
+          type: boolean
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+          description: The secret's expiry (also while its file is still being uploaded).
+        ready:
+          type: boolean
+          description: False while the file is not uploaded yet.
+        requireAuth:
+          type: boolean
+        restricted:
+          type: boolean
+          description: Restricted to a recipient (the address is never returned).
+    OpenSecretResponse:
+      type: object
+      additionalProperties: false
+      required: [ciphertext, oneTime, hasFile, fileSize, passwordProtected, downloadUrl, downloadToken]
+      properties:
+        ciphertext:
+          $ref: '#/components/schemas/Envelope'
+        oneTime:
+          type: boolean
+        hasFile:
+          type: boolean
+        fileSize:
+          type: integer
+          format: int64
+        passwordProtected:
+          type: boolean
+        downloadUrl:
+          type: [string, 'null']
+          description: '`/api/secrets/<id>/file` (a path on this API) for file secrets.'
+        downloadToken:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_-]{27}$'
+          description: The `X-Download-Token` for file secrets.
+    CodeRequest:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email:
+          $ref: '#/components/schemas/Email'
+    CodeVerifyRequest:
+      type: object
+      additionalProperties: false
+      required: [email, code]
+      properties:
+        email:
+          $ref: '#/components/schemas/Email'
+        code:
+          type: string
+          pattern: '^\s*[0-9]{6}\s*$'
+          description: The 6-digit code from the mail.
+    Accepted:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          const: accepted
+    ReceiptStatus:
+      type: string
+      enum: [pending, viewed, burned, expired, revoked]
+    Receipt:
+      type: object
+      additionalProperties: false
+      required: [secretId, createdAt, expiresAt, oneTime, hasFile, status, views, firstViewedAt, lastViewedAt, restricted, viewerEmail, accessMethod, codesExhausted]
+      properties:
+        id:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: The receipt's ID (dashboard lists only).
+        secretId:
+          $ref: '#/components/schemas/GeneratedId'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+          description: The secret's expiry.
+        oneTime:
+          type: boolean
+        hasFile:
+          type: boolean
+        status:
+          $ref: '#/components/schemas/ReceiptStatus'
+        views:
+          type: integer
+          minimum: 0
+        firstViewedAt:
+          type: [string, 'null']
+          format: date-time
+        lastViewedAt:
+          type: [string, 'null']
+          format: date-time
+        restricted:
+          type: boolean
+        viewerEmail:
+          type: [string, 'null']
+          description: The recipient who opened a restricted secret first.
+        accessMethod:
+          type: [string, 'null']
+          enum: [oidc, email_code, null]
+          description: How that recipient proved the address.
+        codesExhausted:
+          type: boolean
+          description: The secret's lifetime budget of email codes is used up.
+    ReceiptList:
+      type: object
+      additionalProperties: false
+      required: [items, truncated]
+      properties:
+        items:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/Receipt'
+            required: [id]
+        truncated:
+          type: boolean
+    RequestStatus:
+      type: string
+      enum: [open, fulfilling, fulfilled, cancelled, expired]
+    CreateRequestRequest:
+      type: object
+      additionalProperties: false
+      required: [publicKey, replyVerifier, expiresIn, responseExpiresIn]
+      properties:
+        publicKey:
+          $ref: '#/components/schemas/RequestPublicKey'
+        replyVerifier:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'
+          description: |
+            b64u(SHA-256(replyToken)), 32 bytes: what the server checks
+            `X-Reply-Token` against. Required; 400 otherwise.
+        label:
+          $ref: '#/components/schemas/OptionalEnvelope'
+          description: The label, sealed with the link's `labelKey` (an empty label is sealed too).
+        note:
+          $ref: '#/components/schemas/OptionalEnvelope'
+          description: A note for the responder, sealed with the `labelKey`.
+        expiresIn:
+          $ref: '#/components/schemas/Seconds'
+          description: How long the request accepts a reply.
+        responseExpiresIn:
+          $ref: '#/components/schemas/Seconds'
+          description: How long the reply secret lives.
+        notify:
+          type: boolean
+          default: false
+          description: Email the requester when answered (needs SMTP and a session with a verified address).
+    CreateRequestResponse:
+      type: object
+      additionalProperties: false
+      required: [id, expiresAt, manageToken]
+      properties:
+        id:
+          $ref: '#/components/schemas/GeneratedId'
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+        manageToken:
+          $ref: '#/components/schemas/Token'
+    SecretRequest:
+      type: object
+      additionalProperties: false
+      required: [id, label, note, publicKey, keyVersion, expiresAt, status, requestedBy]
+      properties:
+        id:
+          $ref: '#/components/schemas/PathId'
+        label:
+          $ref: '#/components/schemas/OptionalEnvelope'
+        note:
+          $ref: '#/components/schemas/OptionalEnvelope'
+        publicKey:
+          $ref: '#/components/schemas/RequestPublicKey'
+        keyVersion:
+          type: integer
+          minimum: 1
+          description: Starts at 1; incremented by every key replacement.
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+        status:
+          $ref: '#/components/schemas/RequestStatus'
+        requestedBy:
+          type: [string, 'null']
+          description: The requester's address (signed in) or API token identity; null when anonymous.
+    RespondRequest:
+      type: object
+      additionalProperties: false
+      required: [ciphertext, ephemeralPublicKey, keyVersion]
+      properties:
+        ciphertext:
+          $ref: '#/components/schemas/Envelope'
+        ephemeralPublicKey:
+          $ref: '#/components/schemas/ReplyKeyMaterial'
+        keyVersion:
+          type: integer
+          minimum: 1
+          description: The request key version the reply was encrypted to.
+        hasFile:
+          type: boolean
+          default: false
+        fileSize:
+          type: integer
+          format: int64
+          minimum: 0
+          description: As for `POST /api/secrets`.
+    RespondResponse:
+      type: object
+      additionalProperties: false
+      required: [secretId, uploadToken]
+      properties:
+        secretId:
+          $ref: '#/components/schemas/GeneratedId'
+        uploadToken:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_-]{27}$'
+    RequestResponseStatus:
+      type: object
+      additionalProperties: false
+      required: [status, secretId, ephemeralPublicKey, fulfilledAt]
+      properties:
+        status:
+          $ref: '#/components/schemas/RequestStatus'
+        secretId:
+          type: [string, 'null']
+          description: The reply secret, once fulfilled.
+        ephemeralPublicKey:
+          type: [string, 'null']
+          description: The reply's key material (base64url), once fulfilled.
+        fulfilledAt:
+          type: [string, 'null']
+          format: date-time
+    ReplaceKeyRequest:
+      type: object
+      additionalProperties: false
+      required: [publicKey]
+      properties:
+        publicKey:
+          $ref: '#/components/schemas/RequestPublicKey'
+    RequestListItem:
+      type: object
+      additionalProperties: false
+      required: [id, label, note, status, createdAt, expiresAt, fulfilledAt]
+      properties:
+        id:
+          $ref: '#/components/schemas/GeneratedId'
+        label:
+          $ref: '#/components/schemas/OptionalEnvelope'
+        note:
+          $ref: '#/components/schemas/OptionalEnvelope'
+        status:
+          $ref: '#/components/schemas/RequestStatus'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+        fulfilledAt:
+          type: [string, 'null']
+          format: date-time
+    RequestList:
+      type: object
+      additionalProperties: false
+      required: [items, truncated]
+      properties:
+        items:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/RequestListItem'
+        truncated:
+          type: boolean
+    Readiness:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          const: ok
+    Draining:
+      type: object
+      additionalProperties: false
+      required: [status, code, error]
+      properties:
+        status:
+          const: draining
+        code:
+          const: unavailable
+        error:
+          type: string
+    LogoutResponse:
+      type: object
+      additionalProperties: false
+      required: [redirect, revoked]
+      properties:
+        redirect:
+          type: string
+          format: uri-reference
+          description: Where to navigate (the home page, or the IdP's logout endpoint).
+        revoked:
+          type: boolean
+          description: False when the server-side revocation could not be stored (see `X-Hush-Revocation`).

@@ -81,6 +81,7 @@ func (l loader) resolveSecretFiles(c *Config) error {
 		*value = v
 	}
 	one("database.password", &c.Database.Password, c.Database.PasswordFile)
+	one("database.sentinel_password", &c.Database.SentinelPassword, c.Database.SentinelPasswordFile)
 	one("files.s3.secret_key", &c.Files.S3.SecretKey, c.Files.S3.SecretKeyFile)
 	one("auth.client_secret", &c.Auth.ClientSecret, c.Auth.ClientSecretFile)
 	one("auth.session_key", &c.Auth.SessionKey, c.Auth.SessionKeyFile)

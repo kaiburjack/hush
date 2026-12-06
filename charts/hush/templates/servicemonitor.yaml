@@ -1,5 +1,4 @@
 {{- if .Values.serviceMonitor.enabled }}
-{{- $metricsPort := include "hush.metricsPort" . }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -11,11 +10,15 @@ metadata:
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
+  # The ClusterIP metrics Service (service-metrics.yaml), not the main one.
   selector:
     matchLabels:
-      {{- include "hush.selectorLabels" . | nindent 6 }}
+      {{- include "hush.metricsServiceLabels" . | nindent 6 }}
   endpoints:
-    - port: {{ ternary "metrics" "http" (not (empty $metricsPort)) }}
+    # Hush's separate metrics listener (config.metrics.addr): always plain
+    # HTTP, also with config.tls.
+    - port: metrics
+      scheme: http
       path: /metrics
       interval: {{ .Values.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}

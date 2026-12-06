@@ -7,7 +7,8 @@
  *   12 bytes    AES-GCM IV
  *   rest        AES-GCM(metaKey, iv, json, aad = header before IV)
  */
-import { concatBytes, fromUtf8, randomBytes, utf8, type Bytes } from "./encoding";
+import { concatBytes, randomBytes, utf8, type Bytes } from "./encoding";
+import { parseStrictJSON } from "./strictjson";
 
 export const ENVELOPE_VERSION = 0x01;
 /** §1.3: file chunkSize MUST be 1..64 MiB; a sender must not be able to force a huge allocation. */
@@ -25,6 +26,8 @@ export interface TextPayload {
   v: 1;
   type: "text";
   text: string;
+  /** A request reply's MAC (b64u, DESIGN §1.4 "Reply authorisation"), always the last key. */
+  replyMac?: string;
 }
 
 export interface FilePayload {
@@ -39,6 +42,8 @@ export interface FilePayload {
   nonce: string;
   /** Optional note shown alongside the file. */
   text?: string;
+  /** A request reply's MAC (b64u, DESIGN §1.4 "Reply authorisation"), always the last key. */
+  replyMac?: string;
 }
 
 export type Payload = TextPayload | FilePayload;
@@ -122,6 +127,16 @@ export async function sealEnvelope(
   return { envelope: concatBytes(header, iv, new Uint8Array(ct)), keys };
 }
 
+/**
+ * Exact size of the envelope sealEnvelope produces for a text payload (§1.2): header (plus salt
+ * with a password), IV, the payload as UTF-8 JSON (quotes and escapes included) and the GCM tag.
+ * This is what the server compares with limits.maxSecretBytes.
+ */
+export function textEnvelopeBytes(text: string, passwordProtected: boolean): number {
+  const payload: TextPayload = { v: 1, type: "text", text }; // same key order as sealSecret
+  return 2 + (passwordProtected ? SALT_BYTES : 0) + IV_BYTES + utf8(JSON.stringify(payload)).length + TAG_BYTES;
+}
+
 interface ParsedEnvelope {
   header: Bytes;
   passwordProtected: boolean;
@@ -198,11 +213,19 @@ export async function openEnvelope(
   } catch {
     throw new DecryptError("wrong_key", "Decryption failed");
   }
+  return { payload: parsePayload(new Uint8Array(plain)), keys };
+}
+
+/**
+ * Reads decrypted payload JSON exactly as hush-cli does (hushcrypto.ParsePayload): strict JSON
+ * (§1.2; no duplicate or case-variant names, valid UTF-8), then the payload's shape.
+ */
+export function parsePayload(plain: Uint8Array): Payload {
   let json: unknown;
   try {
-    json = JSON.parse(fromUtf8(new Uint8Array(plain)));
+    json = parseStrictJSON(plain);
   } catch {
-    throw new DecryptError("malformed", "Payload is not valid JSON");
+    throw new DecryptError("malformed", "Payload is not strict JSON");
   }
-  return { payload: validatePayload(json), keys };
+  return validatePayload(json);
 }

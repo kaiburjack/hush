@@ -18,10 +18,16 @@ spec:
     metadata:
       annotations:
         # Valkey reads the ACL file at startup only: restart when its rules
-        # change (the password itself is stable, see hush.valkeyPassword).
+        # or the generated password change (a password in
+        # valkey.auth.existingSecret is invisible here: restart yourself).
         checksum/acl-rules: {{ include "hush.valkeyAcl" (dict "root" . "password" "") | sha256sum }}
+        {{- with include "hush.valkeyPasswordChecksum" . }}
+        checksum/password: {{ . }}
+        {{- end }}
+      # No chart or app version: an upgrade that leaves Valkey as it is must
+      # not restart it.
       labels:
-        {{- include "hush.labels" . | nindent 8 }}
+        {{- include "hush.stableLabels" . | nindent 8 }}
         app.kubernetes.io/component: valkey
     spec:
       serviceAccountName: {{ include "hush.serviceAccountName" . }}
@@ -50,8 +56,11 @@ spec:
           image: {{ include "hush.imageRef" (dict "image" $v.image "default" "latest") }}
           imagePullPolicy: {{ $v.image.pullPolicy }}
           # noeviction + maxmemory: never drop Hush's records silently; refuse
-          # writes instead when full. AOF: survive restarts. Auth via the ACL
-          # file (hashed password, least-privilege user); no password in argv.
+          # writes instead when full. AOF with appendfsync always: every
+          # acknowledged write (also a one-time secret's "opened") is on disk
+          # and survives a power loss, like SQLite's synchronous=FULL. Auth via
+          # the ACL file (hashed password, least-privilege user); no password
+          # in argv.
           args:
             - --port
             - "6379"
@@ -63,6 +72,8 @@ spec:
             - noeviction
             - --appendonly
             - "yes"
+            - --appendfsync
+            - always
             - --dir
             - /data
             # Protected mode refuses all non-local clients while `default` has

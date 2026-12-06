@@ -403,7 +403,8 @@ func TestClientIPAndSecureRequest(t *testing.T) {
 		want bool
 	}{
 		{req("10.1.1.1:5", "X-Forwarded-Proto", "https"), true},
-		{req("10.1.1.1:5", "X-Forwarded-Proto", "HTTPS, http"), true},
+		{req("10.1.1.1:5", "X-Forwarded-Proto", "http, HTTPS"), true},
+		{req("10.1.1.1:5", "X-Forwarded-Proto", "HTTPS, http"), false}, // rightmost (the proxy's) counts
 		{req("10.1.1.1:5", "X-Forwarded-Proto", "http"), false},
 		{req("203.0.113.1:5", "X-Forwarded-Proto", "https"), false}, // untrusted peer
 		{req("10.1.1.1:5"), false},
@@ -473,7 +474,7 @@ func TestStoreFailuresReturn503(t *testing.T) {
 	if r := e.do("POST", "/api/secrets", map[string]any{"ciphertext": envelope(false, 64), "expiresIn": 3600}); r.status != 503 || r.header.Get("Retry-After") == "" {
 		t.Fatalf("create with store down: %d", r.status)
 	}
-	if r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 3600, "responseExpiresIn": 3600}); r.status != 503 {
+	if r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 3600, "responseExpiresIn": 3600}); r.status != 503 {
 		t.Fatalf("request with store down: %d", r.status)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/HBTGmbH/hush/internal/hushcrypto"
@@ -71,16 +73,22 @@ func cmdSend(ctx context.Context, args []string, e env) error {
 	if o.url == "" && o.api == "" {
 		return usageErr("send: --url is required (or set HUSH_URL or url in the config file)")
 	}
+	if o.note != "" {
+		outln(e.stderr, "hush-cli: warning: --note on the command line is visible to other local users and in shell history; prefer --note-file PATH, or --note-file - with the note on stdin")
+	}
+	if (o.note != "" || *noteFileF != "") && o.file == "" {
+		return usageErr("send: --note only applies to --file (so does --note-file)")
+	}
 	if *noteFileF != "" {
-		if o.note != "" {
+		switch {
+		case o.note != "":
 			return usageErr("send: use either --note or --note-file")
+		case *noteFileF == "-" && *pwStdin:
+			return usageErr("send: --note-file - and --password-stdin both read stdin; use HUSH_PASSWORD for the password")
 		}
-		if o.note, err = readNoteFile(*noteFileF); err != nil {
+		if o.note, err = readNoteFile(*noteFileF, e.stdin); err != nil {
 			return err
 		}
-	}
-	if o.note != "" && o.file == "" {
-		return usageErr("send: --note only applies to --file")
 	}
 	if flagWasSet(fs, "receipt") {
 		o.receipt = receiptF
@@ -138,10 +146,8 @@ func cmdSend(ctx context.Context, args []string, e env) error {
 			o.url = *sc.LinksURL
 		}
 	}
-	if u, err := url.Parse(o.url); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return usageErr("send: --url %s must be an http(s) URL without credentials", redactURL(o.url))
-	} else if termSafe(o.url, false) != o.url {
-		return serverErr("send: the links URL %s contains control characters", redactURL(o.url))
+	if err := checkLinksURL("send", o.url); err != nil {
+		return err
 	}
 	if err := applyPolicy(&o, sc, expStr != "", oneTimeSet); err != nil {
 		return err
@@ -175,7 +181,11 @@ func applyPolicy(o *sendOpts, sc serverConfig, expExplicit bool, oneTime *bool) 
 		}
 	}
 	if o.expiresIn == 0 {
-		o.expiresIn = 3600
+		// Not given: the server's default, as the web form preselects.
+		o.expiresIn = sc.Limits.DefaultExpiry
+		if o.expiresIn <= 0 {
+			o.expiresIn = 3600 // a server that does not say
+		}
 	}
 	allowed := false
 	for _, x := range sc.Limits.Expiries {
@@ -337,8 +347,13 @@ func send(ctx context.Context, c *client, sc serverConfig, o sendOpts, e env) er
 			return serverErr("send: the server did not return an upload token")
 		}
 		if err := upload(ctx, c, res.ID, *res.UploadToken, file, meta, keys, encSize, e.stderr); err != nil {
-			revoke(ctx, c, res.ReceiptToken)
-			return err
+			// Never leave a pending secret behind (its key was never shown,
+			// but its reserved bytes count against the server's quota).
+			note := " The unfinished secret was deleted; nothing was shared."
+			if !discardPending(ctx, c, res.ID, *res.UploadToken) && !revoke(ctx, c, res.ReceiptToken) {
+				note = " The unfinished secret could not be deleted; it is unreadable (its key was never shown) and expires."
+			}
+			return withNote(err, note)
 		}
 	}
 
@@ -368,12 +383,15 @@ const maxUploadAttempts = 4
 // errors, 429/502/503/504 and 409 upload_in_progress (honouring
 // Retry-After). 409 already_uploaded after a retry means an earlier attempt
 // arrived: success. The file is re-encrypted for each attempt with the same
-// key and nonce, so it must not change in between.
+// key and nonce, so it must not change in between: every plaintext chunk is
+// hashed the first time it is read and checked before it is encrypted
+// again (a changed file is never re-encrypted under the same nonce).
 func upload(ctx context.Context, c *client, id, token string, f *os.File, meta hushcrypto.FilePayload, keys hushcrypto.Keys, encSize int64, log io.Writer) error {
 	st0, err := f.Stat()
 	if err != nil {
 		return usageErr("upload: %v", err)
 	}
+	guard := &chunkGuard{chunkSize: meta.ChunkSize}
 	for attempt := 1; ; attempt++ {
 		if attempt > 1 {
 			st, serr := f.Stat()
@@ -384,7 +402,11 @@ func upload(ctx context.Context, c *client, id, token string, f *os.File, meta h
 				return usageErr("upload: %v", serr)
 			}
 		}
-		err := uploadOnce(ctx, c, id, token, f, meta, keys, encSize)
+		guard.reset(f, meta.Size)
+		err := uploadOnce(ctx, c, id, token, guard, meta, keys, encSize)
+		if errors.Is(err, errFileChanged) {
+			return usageErr("upload: %s changed since the first attempt; it was not sent again", termSafe(meta.Name, false))
+		}
 		var ae *apiError
 		switch {
 		case err == nil:
@@ -405,11 +427,13 @@ func upload(ctx context.Context, c *client, id, token string, f *os.File, meta h
 	}
 }
 
-// retryableUpload: a failure worth repeating the upload for.
+// retryableUpload: a failure worth repeating the upload for. Unlike other
+// writes, outcome_unknown is too: a repeated upload cannot store the file
+// twice (409 already_uploaded if the first one did, which counts as success).
 func retryableUpload(err error) bool {
 	var ae *apiError
 	if errors.As(err, &ae) {
-		return ae.Code == "upload_in_progress" || retryableStatus(ae)
+		return ae.Code == "upload_in_progress" || ae.Code == "outcome_unknown" || retryableStatus(ae)
 	}
 	var ce *cliError
 	if errors.As(err, &ce) {
@@ -435,7 +459,7 @@ func uploadError(err error) error {
 // uploadOnce streams the file once. When the server answers early (for
 // example 507 storage_full) the encryptor fails writing to the closed pipe;
 // the server's answer is then what counts, not a "file changed" error.
-func uploadOnce(ctx context.Context, c *client, id, token string, f *os.File, meta hushcrypto.FilePayload, keys hushcrypto.Keys, encSize int64) error {
+func uploadOnce(ctx context.Context, c *client, id, token string, f io.Reader, meta hushcrypto.FilePayload, keys hushcrypto.Keys, encSize int64) error {
 	pr, pw := io.Pipe()
 	encErr := make(chan error, 1)
 	go func() {
@@ -446,7 +470,9 @@ func uploadOnce(ctx context.Context, c *client, id, token string, f *os.File, me
 	err := c.call(ctx, request{method: http.MethodPut, path: "/api/secrets/" + url.PathEscape(id) + "/file",
 		body: pr, length: encSize, headers: map[string]string{"X-Upload-Token": token}}, nil)
 	_ = pr.CloseWithError(errUploadEnded) // always nil for a pipe
-	if e := <-encErr; e != nil && !errors.Is(e, errUploadEnded) && !errors.Is(e, io.ErrClosedPipe) {
+	if e := <-encErr; errors.Is(e, errFileChanged) {
+		return errFileChanged
+	} else if e != nil && !errors.Is(e, errUploadEnded) && !errors.Is(e, io.ErrClosedPipe) {
 		// Reading the file failed (it shrank or grew): a local problem,
 		// whatever the server said about the cut-off body.
 		return usageErr("send: %s changed while it was being sent: %v", termSafe(meta.Name, false), e)
@@ -454,14 +480,108 @@ func uploadOnce(ctx context.Context, c *client, id, token string, f *os.File, me
 	return err
 }
 
+// errFileChanged: a chunk read for a retried upload differs from what an
+// earlier attempt encrypted under the same key and nonce.
+var errFileChanged = errors.New("the file changed since the first upload attempt")
+
+// chunkGuard feeds the encryptor one plaintext chunk at a time (the
+// encryptor reads whole chunks). It remembers the SHA-256 of every chunk
+// the first time it is read; on later attempts a chunk is checked against
+// it before any of its bytes are handed out, so a changed chunk is never
+// encrypted a second time with the same (key, nonce, chunk index).
+type chunkGuard struct {
+	chunkSize int
+	sums      [][sha256.Size]byte
+	src       io.Reader
+	remaining int64
+	idx       int
+	buf       []byte
+	pending   []byte
+}
+
+// reset starts a new pass over src (size bytes), keeping the hashes.
+func (g *chunkGuard) reset(src io.Reader, size int64) {
+	g.src, g.remaining, g.idx, g.pending = src, size, 0, nil
+}
+
+func (g *chunkGuard) Read(p []byte) (int, error) {
+	if len(g.pending) == 0 {
+		if g.remaining <= 0 {
+			return 0, io.EOF
+		}
+		want := int64(g.chunkSize)
+		if g.remaining < want {
+			want = g.remaining
+		}
+		if cap(g.buf) < int(want) {
+			g.buf = make([]byte, g.chunkSize)
+		}
+		chunk := g.buf[:want]
+		if _, err := io.ReadFull(g.src, chunk); err != nil {
+			return 0, err // short: the encryptor reports the file shrank
+		}
+		sum := sha256.Sum256(chunk)
+		switch {
+		case g.idx < len(g.sums) && g.sums[g.idx] != sum:
+			return 0, errFileChanged
+		case g.idx == len(g.sums):
+			g.sums = append(g.sums, sum)
+		}
+		g.idx++
+		g.remaining -= want
+		g.pending = chunk
+	}
+	n := copy(p, g.pending)
+	g.pending = g.pending[n:]
+	return n, nil
+}
+
+// cleanupTimeout bounds a clean-up call made after a failure or Ctrl-C.
+const cleanupTimeout = 15 * time.Second
+
+// cleanupCtx survives Ctrl-C (the clean-up is why the CLI is still running)
+// but not for long.
+func cleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+}
+
 // revoke deletes a just-created secret via its receipt token (best effort).
 func revoke(ctx context.Context, c *client, receiptToken *string) bool {
 	if receiptToken == nil || *receiptToken == "" {
 		return false
 	}
-	err := c.call(context.WithoutCancel(ctx), request{method: http.MethodDelete, path: "/api/receipts",
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
+	err := c.call(cctx, request{method: http.MethodDelete, path: "/api/receipts",
 		headers: map[string]string{"X-Receipt-Token": *receiptToken}}, nil)
 	return err == nil
+}
+
+// discardPending deletes a file secret whose upload failed, with its upload
+// token (DELETE /api/secrets/{id}; no receipt needed). A request reply's
+// request reopens. 404 means it is already gone. Best effort.
+func discardPending(ctx context.Context, c *client, id, uploadToken string) bool {
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
+	err := c.call(cctx, request{method: http.MethodDelete, path: "/api/secrets/" + url.PathEscape(id),
+		headers: map[string]string{"X-Upload-Token": uploadToken}}, nil)
+	var ae *apiError
+	return err == nil || errors.As(err, &ae) && ae.Status == http.StatusNotFound
+}
+
+// withNote appends a sentence to an error's message, keeping its exit code.
+func withNote(err error, note string) error {
+	var ce *cliError
+	if errors.As(err, &ce) {
+		return &cliError{ce.code, strings.TrimRight(ce.msg, ".") + "." + note}
+	}
+	if errors.Is(err, context.Canceled) {
+		return serverErr("interrupted during the upload.%s", note)
+	}
+	if errors.As(asCLI(err), &ce) {
+		return &cliError{ce.code, ce.msg + "." + note}
+	}
+	return serverErr("%v.%s", err, note)
 }
 
 func mimeType(path string) string {
@@ -488,15 +608,20 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-// readNoteFile reads a note from a file (keeping it out of ps and shell
-// history). One trailing newline, as editors add, is dropped.
-func readNoteFile(path string) (string, error) {
-	f, err := os.Open(path) //nolint:gosec // G304: the user names the note file; reading it is the point
-	if err != nil {
-		return "", usageErr("send: --note-file: %v", err)
+// readNoteFile reads a note from a file, or from stdin for "-" (keeping it
+// out of ps and shell history). One trailing newline, as editors add, is
+// dropped.
+func readNoteFile(path string, stdin io.Reader) (string, error) {
+	r := stdin
+	if path != "-" {
+		f, err := os.Open(path) //nolint:gosec // G304: the user names the note file; reading it is the point
+		if err != nil {
+			return "", usageErr("send: --note-file: %v", err)
+		}
+		defer func() { _ = f.Close() }() // read-only
+		r = f
 	}
-	defer func() { _ = f.Close() }() // read-only
-	b, err := io.ReadAll(io.LimitReader(f, maxNoteBytes+1))
+	b, err := io.ReadAll(io.LimitReader(r, maxNoteBytes+1))
 	if err != nil {
 		return "", usageErr("send: --note-file: %v", err)
 	}

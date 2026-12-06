@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,9 @@ type MockProvider struct {
 	mu    sync.Mutex
 	codes map[string]mockCode
 	mux   *http.ServeMux
+	// frontend is the separately hosted UI (frontend_url, no trailing
+	// slash; "" for none), registered like a client's URIs at a real IdP.
+	frontend string
 }
 
 type mockCode struct {
@@ -62,6 +66,49 @@ func NewMockProvider(issuer string) (*MockProvider, error) {
 
 func (m *MockProvider) callbackURL() string {
 	return strings.TrimSuffix(m.issuer, "/mock-oidc") + "/auth/callback"
+}
+
+// SetFrontend registers a separately hosted UI (frontend_url; "" for none),
+// as an operator registers the client's URIs at a real identity provider:
+// its home page becomes a registered post-logout URI, and its origin may end
+// the sign-in redirect chain (Hush's callback redirects there).
+func (m *MockProvider) SetFrontend(home string) {
+	m.mu.Lock()
+	m.frontend = strings.TrimRight(home, "/")
+	m.mu.Unlock()
+}
+
+// postLogoutURIs are the registered post_logout_redirect_uri values: the
+// embedded UI's home and, when set, the separate UI's.
+func (m *MockProvider) postLogoutURIs() []string {
+	uris := []string{strings.TrimSuffix(m.issuer, "/mock-oidc") + "/"}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.frontend != "" {
+		uris = append(uris, m.frontend+"/")
+	}
+	return uris
+}
+
+// formAction is the sign-in page's CSP form-action: browsers (Chrome) apply
+// it to the whole redirect chain after the POST, so it lists exactly the
+// origins of that chain: this page, Hush's callback and, when set, the
+// separate UI the callback redirects to.
+func (m *MockProvider) formAction() string {
+	srcs := []string{"'self'"}
+	add := func(u string) {
+		if o, _ := originOf(u); o != "" && !slices.Contains(srcs, o) {
+			srcs = append(srcs, o)
+		}
+	}
+	add(m.callbackURL())
+	m.mu.Lock()
+	home := m.frontend
+	m.mu.Unlock()
+	if home != "" {
+		add(home)
+	}
+	return strings.Join(srcs, " ")
 }
 
 func (m *MockProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) { m.mux.ServeHTTP(w, r) }
@@ -131,7 +178,7 @@ func (m *MockProvider) authorizeForm(w http.ResponseWriter, r *http.Request) {
 		hidden += `<input type="hidden" name="` + k + `" value="` + html.EscapeString(q.Get(k)) + `">`
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action "+m.formAction()+"; frame-ancestors 'none'")
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Mock identity provider</title>
 <style>body{font-family:system-ui,sans-serif;background:#f4f4f5;display:grid;place-items:center;min-height:100vh;margin:0}
@@ -228,13 +275,16 @@ func (m *MockProvider) token(w http.ResponseWriter, r *http.Request) {
 }
 
 // logout implements RP-initiated logout: it holds no sessions, so it only
-// validates the request and returns to the (pinned) post-logout URI.
+// validates the request and returns to the post-logout URI, which must match
+// a registered one exactly (as at a real IdP: no prefix or origin matching).
 func (m *MockProvider) logout(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	home := strings.TrimSuffix(m.issuer, "/mock-oidc") + "/"
-	if q.Get("client_id") != mockClientID || q.Get("post_logout_redirect_uri") != home {
+	uris := m.postLogoutURIs()
+	i := slices.Index(uris, q.Get("post_logout_redirect_uri"))
+	if q.Get("client_id") != mockClientID || i < 0 {
 		http.Error(w, "mock-oidc: invalid logout request", http.StatusBadRequest)
 		return
 	}
-	http.Redirect(w, r, home, http.StatusFound)
+	// Redirect to the registered value, not the request's.
+	http.Redirect(w, r, uris[i], http.StatusFound)
 }

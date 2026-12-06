@@ -532,11 +532,11 @@ func TestSecretRequests(t *testing.T) {
 	t.Parallel()
 
 	e := newEnv(t, nil)
-	if r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "label": "plaintext label", "expiresIn": 86400, "responseExpiresIn": 3600}); r.status != 400 {
+	if r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": "plaintext label", "expiresIn": 86400, "responseExpiresIn": 3600}); r.status != 400 {
 		t.Fatalf("plaintext label accepted: %d", r.status)
 	}
 	label := envelope(false, 40)
-	r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "label": label, "expiresIn": 86400, "responseExpiresIn": 3600})
+	r := e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": label, "expiresIn": 86400, "responseExpiresIn": 3600})
 	if r.status != 201 {
 		t.Fatalf("create: %d %s", r.status, r.body)
 	}
@@ -544,7 +544,7 @@ func TestSecretRequests(t *testing.T) {
 	r.json(&cr)
 
 	var pub map[string]any
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub["label"] != label || pub["status"] != "open" || pub["requestedBy"] != nil {
 		t.Fatalf("public view %+v", pub)
 	}
@@ -555,11 +555,11 @@ func TestSecretRequests(t *testing.T) {
 	}
 
 	eph := replyKeyMaterial()
-	r = e.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": eph, "keyVersion": 1})
+	r = e.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": eph, "keyVersion": 1}, replyAuth()...)
 	if r.status != 201 {
 		t.Fatalf("respond: %d %s", r.status, r.body)
 	}
-	if r := e.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": eph, "keyVersion": 1}); r.status != 409 {
+	if r := e.do("POST", "/api/requests/"+cr.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": eph, "keyVersion": 1}, replyAuth()...); r.status != 409 {
 		t.Fatalf("second response: %d", r.status)
 	}
 	if r := e.do("GET", "/api/requests/"+cr.ID+"/response", nil, "X-Request-Token", "nope"); r.status != 404 {
@@ -585,11 +585,11 @@ func TestSecretRequests(t *testing.T) {
 
 	// Cancel a fresh request; responses are then rejected.
 	var cr2 struct{ ID, ManageToken string }
-	e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "expiresIn": 86400, "responseExpiresIn": 3600}).json(&cr2)
+	e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "expiresIn": 86400, "responseExpiresIn": 3600}).json(&cr2)
 	if r := e.do("DELETE", "/api/requests/"+cr2.ID, nil, "X-Request-Token", cr2.ManageToken); r.status != 204 {
 		t.Fatalf("cancel: %d", r.status)
 	}
-	if r := e.do("POST", "/api/requests/"+cr2.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": eph, "keyVersion": 1}); r.status != 409 {
+	if r := e.do("POST", "/api/requests/"+cr2.ID+"/response", map[string]any{"ciphertext": envelope(false, 80), "ephemeralPublicKey": eph, "keyVersion": 1}, replyAuth()...); r.status != 409 {
 		t.Fatalf("respond to cancelled: %d", r.status)
 	}
 	if r := e.do("POST", "/api/requests", map[string]any{"publicKey": "AAAA", "expiresIn": 86400, "responseExpiresIn": 3600}); r.status != 400 {
@@ -702,14 +702,14 @@ func TestOIDCLoginAndDashboard(t *testing.T) {
 		t.Fatalf("dashboard revoke: %d %s", r.status, r.body)
 	}
 	var cr struct{ ID string }
-	e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "label": "", "expiresIn": 86400, "responseExpiresIn": 3600}).json(&cr)
+	e.do("POST", "/api/requests", map[string]any{"publicKey": requestKey(), "replyVerifier": replyVerifier(), "label": "", "expiresIn": 86400, "responseExpiresIn": 3600}).json(&cr)
 	var rl struct{ Items []map[string]any }
 	e.do("GET", "/api/me/requests", nil).json(&rl)
 	if len(rl.Items) != 1 || rl.Items[0]["id"] != cr.ID {
 		t.Fatalf("requests: %+v", rl)
 	}
 	var pub map[string]any
-	e.do("GET", "/api/requests/"+cr.ID, nil).json(&pub)
+	e.do("GET", "/api/requests/"+cr.ID, nil, replyAuth()...).json(&pub)
 	if pub["requestedBy"] != "alice@example.com" {
 		t.Fatalf("requestedBy: %+v", pub)
 	}

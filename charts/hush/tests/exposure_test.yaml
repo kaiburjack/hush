@@ -6,6 +6,7 @@ templates:
   - valkey-networkpolicy.yaml
   - servicemonitor.yaml
   - service.yaml
+  - service-metrics.yaml
   - deployment.yaml
 release:
   name: rel
@@ -88,14 +89,75 @@ tests:
         template: servicemonitor.yaml
       - equal: {path: metadata.labels.release, value: kube-prometheus-stack}
         template: servicemonitor.yaml
-      - contains: {path: spec.ports, content: {name: metrics, port: 9090, targetPort: metrics, protocol: TCP}}
-        template: service.yaml
+      - equal:
+          path: spec.selector.matchLabels
+          value: {app.kubernetes.io/name: hush, app.kubernetes.io/instance: rel, app.kubernetes.io/component: metrics}
+        template: servicemonitor.yaml
+      - equal: {path: spec.ports, value: [{name: metrics, port: 9090, targetPort: metrics, protocol: TCP}]}
+        template: service-metrics.yaml
+      - equal: {path: 'metadata.labels["app.kubernetes.io/component"]', value: metrics}
+        template: service-metrics.yaml
       - contains: {path: 'spec.template.spec.containers[0].ports', content: {name: metrics, containerPort: 9090, protocol: TCP}}
         template: deployment.yaml
-  - it: scrapes the main port when metrics share it
-    template: servicemonitor.yaml
+  - it: gives metrics their own port 9090 by default, never the main port
     set:
       config.metrics.enabled: true
       serviceMonitor.enabled: true
     asserts:
-      - equal: {path: 'spec.endpoints[0].port', value: http}
+      - equal: {path: 'spec.endpoints[0].port', value: metrics}
+        template: servicemonitor.yaml
+      - equal: {path: 'spec.endpoints[0].scheme', value: http}
+        template: servicemonitor.yaml
+      - contains: {path: spec.ports, content: {name: metrics, port: 9090, targetPort: metrics, protocol: TCP}}
+        template: service-metrics.yaml
+      - contains: {path: 'spec.template.spec.containers[0].ports', content: {name: metrics, containerPort: 9090, protocol: TCP}}
+        template: deployment.yaml
+  - it: scrapes plain HTTP with tls.cert too (the metrics listener has no TLS)
+    template: servicemonitor.yaml
+    set:
+      config.metrics.enabled: true
+      config.tls: {cert: /tls/tls.crt, key: /tls/tls.key}
+      serviceMonitor.enabled: true
+    asserts:
+      - equal: {path: 'spec.endpoints[0].scheme', value: http}
+  - it: has no metrics port or metrics Service without metrics
+    asserts:
+      - lengthEqual: {path: spec.ports, count: 1}
+        template: service.yaml
+      - hasDocuments: {count: 0}
+        template: service-metrics.yaml
+  - it: never puts the metrics port on the main Service (it may be a LoadBalancer)
+    set:
+      config.metrics.enabled: true
+      service.type: LoadBalancer
+    asserts:
+      - equal: {path: spec.ports, value: [{name: http, port: 80, targetPort: http, protocol: TCP}]}
+        template: service.yaml
+      - hasDocuments: {count: 1}
+        template: service-metrics.yaml
+      - equal: {path: metadata.name, value: rel-hush-metrics}
+        template: service-metrics.yaml
+      - equal: {path: spec.type, value: ClusterIP}
+        template: service-metrics.yaml
+      - equal:
+          path: spec.selector
+          value: {app.kubernetes.io/name: hush, app.kubernetes.io/instance: rel, app.kubernetes.io/component: server}
+        template: service-metrics.yaml
+  - it: follows a custom metrics port
+    template: service-metrics.yaml
+    set:
+      config.metrics.enabled: true
+      config.metrics.addr: "0.0.0.0:9100"
+    asserts:
+      - equal: {path: spec.ports, value: [{name: metrics, port: 9100, targetPort: metrics, protocol: TCP}]}
+  - it: never routes the metrics port through the Ingress or HTTPRoute
+    set:
+      config.metrics.enabled: true
+      ingress.enabled: true
+      httpRoute.enabled: true
+      httpRoute.parentRefs: [{name: gw}]
+    asserts:
+      - equal: {path: 'spec.rules[0].http.paths[0].backend.service.port.name', value: http}
+        template: ingress.yaml
+      - equal: {path: 'spec.rules[0].backendRefs[0].port', value: 80}
+        template: httproute.yaml

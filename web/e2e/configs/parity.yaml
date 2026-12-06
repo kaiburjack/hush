@@ -22,3 +22,7 @@ ui:
   imprint_url: "https://imprint.example.com/"
 audit: { enabled: true, output: "${E2E_RUN_DIR}/parity-audit.ndjson" }
 rate_limit: { enabled: false }
+
+# All Playwright workers connect from 127.0.0.1: lift the per-client connection
+# cap (default 64) so parallel workers are not reset.
+http: { max_connections_per_ip: 1024 }

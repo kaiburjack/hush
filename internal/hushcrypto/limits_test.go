@@ -82,11 +82,16 @@ func TestDecodeB64Strict(t *testing.T) {
 }
 
 func FuzzDecodeB64(f *testing.F) {
-	for _, s := range []string{"aGk", "aGk=", " aGk \n", "a\nGk", "a+b/", "AAAAA", "", "aGl"} {
+	for _, s := range []string{"aGk", "aGk=", " aGk \n", "a\nGk", "a+b/", "AAAAA", "", "aGl", "aGk\r", "aG\rk", "aGk+\n", "aG\x00k", "aGkx\n\n"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
 		b, err := DecodeB64Strict(s)
+		// Same verdict and message as the per-byte reference rule.
+		rb, rerr := decodeB64Reference(s)
+		if (err == nil) != (rerr == nil) || err != nil && err.Error() != rerr.Error() || !bytes.Equal(b, rb) {
+			t.Fatalf("%q: got %x, %v; reference %x, %v", s, b, err, rb, rerr)
+		}
 		if err != nil {
 			return
 		}
@@ -94,6 +99,22 @@ func FuzzDecodeB64(f *testing.F) {
 			t.Fatalf("accepted non-canonical %q", s)
 		}
 	})
+}
+
+// decodeB64Reference is the straightforward form of DecodeB64Strict's rule:
+// every byte checked against the alphabet, then a strict decode.
+func decodeB64Reference(s string) ([]byte, error) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !('A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '-' || c == '_') {
+			return nil, fmt.Errorf("invalid base64url character at offset %d", i)
+		}
+	}
+	b, err := b64Strict.DecodeString(s)
+	if err != nil {
+		return nil, errors.New("invalid base64url (wrong length or non-canonical)")
+	}
+	return b, nil
 }
 
 // isChunkSize reports whether p is a file payload with chunk size n.

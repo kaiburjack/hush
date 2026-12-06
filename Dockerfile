@@ -76,12 +76,17 @@ RUN mkdir -p /rootfs/etc/ssl/certs /rootfs/data \
 # ---- runtime ----
 FROM scratch
 COPY --from=server /rootfs/ /
-WORKDIR /data
-ENV HUSH_DATABASE_PATH=/data/hush.db
+# No path defaults in ENV (they would override the config file): the
+# defaults data/hush.db and data/files resolve against the working
+# directory, so they land on /data.
+WORKDIR /
 USER 65532:65532
 EXPOSE 1337
 STOPSIGNAL SIGTERM
-# The binary checks its own database and file store (no shell needed).
+# The binary checks its own database and file store (no shell needed). The
+# check is its own process: it finds the config through HUSH_CONFIG only, not
+# through the server's `-config` argument, so containers must pass the config
+# file as HUSH_CONFIG.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 CMD ["/hush", "-health-check"]
 # OCI labels. Release builds also set revision and created (the commit's
 # date) through docker/metadata-action (.github/workflows/release.yml).

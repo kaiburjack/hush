@@ -81,8 +81,15 @@ type Config struct {
 	// LinksURL is the base for generated share links (split deployments,
 	// Yopass --public-url). Default: public_url, else the browser origin.
 	LinksURL string `yaml:"links_url"`
-	TLS      TLS    `yaml:"tls"`
-	HTTP     HTTP   `yaml:"http"`
+	// FrontendURL is the origin of a web UI hosted separately from the API
+	// (a static host or CDN; docs/DESIGN.md "Cross-origin UI"; Yopass
+	// --frontend-url). Sign-in and sign-out return there, mails and share
+	// links point there, and the embedded UI redirects its pages there. Its
+	// origin may call the API with credentials (CORS). Requires public_url
+	// (the API's own origin).
+	FrontendURL string `yaml:"frontend_url"`
+	TLS         TLS    `yaml:"tls"`
+	HTTP        HTTP   `yaml:"http"`
 	// LogLevel: debug, info, warn or error (Yopass --log-level).
 	LogLevel string `yaml:"log_level"`
 	// LogFormat: text (logfmt-style key=value) or json (one object per
@@ -178,6 +185,27 @@ type HTTP struct {
 	HSTSPreload           bool `yaml:"hsts_preload"`
 	// CSPReportURI adds report-uri/report-to (Reporting-Endpoints) to every CSP.
 	CSPReportURI string `yaml:"csp_report_uri"`
+	// CORS lets web UIs on other origins call the API (see FrontendURL).
+	CORS CORS `yaml:"cors"`
+	// AssetsURL is a base URL (https://static.example.com/hush) where the
+	// UI's hashed /assets/ files are also hosted, so a page from one version
+	// still finds its files while instances of another version serve it
+	// (docs/DESIGN.md "Rolling updates and the asset origin"). index.html
+	// then loads them from <assets_url>/assets/; Hush keeps serving
+	// /assets/ itself as well.
+	AssetsURL string `yaml:"assets_url"`
+	// HTMLCacheControl is the Cache-Control of the HTML shell (index.html
+	// and every SPA route). Default "no-cache". Routes whose path carries an
+	// ID get it without shared-cache caching (public -> private, no s-maxage).
+	HTMLCacheControl string `yaml:"html_cache_control"`
+}
+
+// CORS lists the origins, besides frontend_url's, that may call the API
+// with credentials. Each is an exact origin (scheme://host[:port]); "*" is
+// refused, because session cookies are involved. Listed origins are
+// first-party for the CSRF and cookie checks; all others stay blocked.
+type CORS struct {
+	AllowedOrigins []string `yaml:"allowed_origins"`
 }
 
 // ClientIP configures where the client address comes from behind a trusted
@@ -297,12 +325,23 @@ func (s SMTP) EffectivePort() int {
 type Database struct {
 	Driver string `yaml:"driver"` // sqlite | redis | memory
 	Path   string `yaml:"path"`   // sqlite file path
-	URL    string `yaml:"url"`    // redis://host:6379/0 (credentials better in username/password)
+	// URL: redis://host:6379/0 (credentials better in username/password).
+	// With a master_name query parameter the URL names Sentinels instead
+	// (Yopass syntax): redis://[sentinel-user:sentinel-pass@]sentinel-1:26379/0
+	// ?master_name=mymaster&addr=sentinel-2:26379&username=..&password=..
+	URL    string `yaml:"url"`
 	Prefix string `yaml:"prefix"` // redis key prefix
-	// Username/Password are merged into url (they override userinfo in it).
+	// Username/Password authenticate against the Redis/Valkey server that
+	// stores the data: they override the URL's userinfo, or with Sentinel
+	// its username/password query parameters.
 	Username     string `yaml:"username"`
 	Password     string `yaml:"password"`
 	PasswordFile string `yaml:"password_file"`
+	// SentinelUsername/SentinelPassword authenticate against the Sentinels
+	// (Sentinel URLs only); they override the URL's userinfo.
+	SentinelUsername     string `yaml:"sentinel_username"`
+	SentinelPassword     string `yaml:"sentinel_password"`
+	SentinelPasswordFile string `yaml:"sentinel_password_file"`
 	// ConnMaxIdleTime closes pooled Redis connections idle this long; keep
 	// it below the server's idle timeout (Redis/Valkey "timeout").
 	ConnMaxIdleTime Duration `yaml:"conn_max_idle_time"`
@@ -315,7 +354,16 @@ type Files struct {
 	// MinFreeBytes: the disk driver refuses uploads (507) that would leave
 	// less free space than this.
 	MinFreeBytes int64 `yaml:"min_free_bytes"`
-	S3           S3    `yaml:"s3"`
+	// Sweep runs the periodic file sweep (every SweepInterval, and once at
+	// startup): it deletes files whose secret is gone (a delete that failed
+	// during an outage, a crash mid-upload) and migrates legacy file names.
+	// Turn it off when S3 lifecycle rules remove old objects instead (it
+	// needs one HEAD request per object). Files are still deleted when their
+	// secret is opened, revoked or expires; record expiry, quota release and
+	// the other sweeper work never stop.
+	Sweep         bool     `yaml:"sweep"`
+	SweepInterval Duration `yaml:"sweep_interval"`
+	S3            S3       `yaml:"s3"`
 }
 
 type S3 struct {
@@ -358,10 +406,18 @@ type Limits struct {
 	// client may store per hour (and the same per signed-in owner or API
 	// token); 0 = unlimited.
 	BytesPerIPPerHour int64 `yaml:"bytes_per_ip_per_hour"`
+	// BytesPerIPv6PrefixPerHour caps the same bytes for all clients in one
+	// IPv6 /48 together (a host can rotate through the /64s of its /48);
+	// 0 = unlimited.
+	BytesPerIPv6PrefixPerHour int64 `yaml:"bytes_per_ipv6_48_per_hour"`
 	// MaxLiveSecretsPerOwner / MaxLiveRequestsPerOwner cap unexpired
 	// secrets and open requests per signed-in owner or token; 0 = unlimited.
 	MaxLiveSecretsPerOwner  int `yaml:"max_live_secrets_per_owner"`
 	MaxLiveRequestsPerOwner int `yaml:"max_live_requests_per_owner"`
+	// UploadWindow: how long a file secret's file may take to arrive. Until
+	// then its declared size is reserved; after the window an un-uploaded
+	// secret is deleted (a request answered with a file reopens).
+	UploadWindow Duration `yaml:"upload_window"`
 }
 
 type Auth struct {
@@ -438,10 +494,6 @@ type Requests struct {
 	MaxNoteLength int `yaml:"max_note_length"`
 	// MaxLabelLength: Unicode code points of the label plaintext (1-1000).
 	MaxLabelLength int `yaml:"max_label_length"`
-	// ReplyUploadWindow: how long a file reply may take to upload. A
-	// request answered with a file is "fulfilling" until the file arrives;
-	// after this window the reply is deleted and the request reopens.
-	ReplyUploadWindow Duration `yaml:"reply_upload_window"`
 }
 
 type Webhook struct {
@@ -495,7 +547,7 @@ func Default() Config {
 		Addr:          ":1337",
 		ClientIP:      ClientIP{Header: DefaultClientIPHeader},
 		ProxyProtocol: ProxyProtocol{Required: true, HeaderTimeout: Duration(5 * time.Second)},
-		Database:      Database{Driver: "sqlite", Path: "hush.db", Prefix: "hush:", ConnMaxIdleTime: Duration(4 * time.Minute)},
+		Database:      Database{Driver: "sqlite", Path: "data/hush.db", Prefix: "hush:", ConnMaxIdleTime: Duration(4 * time.Minute)},
 		HTTP: HTTP{
 			IdleTimeout:           Duration(10 * time.Minute),
 			ReadHeaderTimeout:     Duration(10 * time.Second),
@@ -509,11 +561,13 @@ func Default() Config {
 			MaxConnectionsPerIP:   64,
 			MaxConcurrentStreams:  100,
 			HSTSIncludeSubdomains: true,
+			HTMLCacheControl:      "no-cache",
 		},
 		LogLevel:       "info",
 		LogFormat:      "text",
 		StartupTimeout: Duration(60 * time.Second),
-		Files:          Files{Enabled: true, Driver: "disk", Dir: "data/files", MinFreeBytes: 1 << 30},
+		Files: Files{Enabled: true, Driver: "disk", Dir: "data/files", MinFreeBytes: 1 << 30,
+			Sweep: true, SweepInterval: Duration(time.Hour)},
 		Limits: Limits{
 			MaxSecretBytes:          1 << 20,
 			MaxSecretBytesAnonymous: 64 << 10,
@@ -526,6 +580,8 @@ func Default() Config {
 			MaxConcurrentTransfersPerIP: 8,
 			MinTransferBytesPerSec:      1024,
 			BytesPerIPPerHour:           1 << 30,
+			BytesPerIPv6PrefixPerHour:   4 << 30,
+			UploadWindow:                Duration(time.Hour),
 			MaxLiveSecretsPerOwner:      1000,
 			MaxLiveRequestsPerOwner:     100,
 		},
@@ -538,7 +594,7 @@ func Default() Config {
 		Theme:    Theme{AppName: "Hush", PrimaryColor: "#3b5bdb", AccentColor: "#0ca678", Mode: "system"},
 		Audit:    Audit{Enabled: true, Output: "stdout", LogIP: true, MaxSizeMB: 100, MaxBackups: 5},
 		Receipts: Receipts{Enabled: true, Retention: Duration(7 * 24 * time.Hour)},
-		Requests: Requests{Enabled: true, MaxNoteLength: 1000, MaxLabelLength: 100, ReplyUploadWindow: Duration(time.Hour)},
+		Requests: Requests{Enabled: true, MaxNoteLength: 1000, MaxLabelLength: 100},
 		Policy:   Policy{MinExpiry: Duration(time.Minute), DefaultOneTime: true, DefaultReadReceipt: true, PrefetchSecret: true},
 		UI:       UI{HelpPage: true, ThemeSwitcher: true, LanguageSwitcher: true},
 		SMTP:     SMTP{TLS: "starttls", MaxPerMinute: 60},
@@ -626,6 +682,9 @@ func (l loader) load(path string) (Config, error) {
 	if err := l.resolveSecretFiles(&cfg); err != nil {
 		return cfg, err
 	}
+	if err := cfg.absPaths(); err != nil {
+		return cfg, err
+	}
 	// Validate normalises fields (e.g. public_url) in place: validate
 	// first, then return the normalised value (the order of evaluation
 	// within one return statement is unspecified).
@@ -646,6 +705,24 @@ func scrubYAMLError(err error) error {
 		return err
 	}
 	return errors.New(msg)
+}
+
+// absPaths resolves a relative database.path and files.dir against the
+// working directory, once at startup: logs and the process sandbox then
+// see the real directories. The defaults (data/hush.db, data/files) thus
+// land in ./data, and in /data in the container image (working directory /).
+func (c *Config) absPaths() error {
+	for _, p := range []*string{&c.Database.Path, &c.Files.Dir} {
+		if *p == "" || *p == ":memory:" || filepath.IsAbs(*p) {
+			continue
+		}
+		a, err := filepath.Abs(*p)
+		if err != nil {
+			return fmt.Errorf("resolve %s: %w", *p, err)
+		}
+		*p = a
+	}
+	return nil
 }
 
 func applyEnv(c *Config, lookup func(string) (string, bool)) error {
@@ -670,8 +747,9 @@ func applyEnv(c *Config, lookup func(string) (string, bool)) error {
 	dur("HUSH_HTTP_SHUTDOWN_DRAIN", &c.HTTP.ShutdownDrain)
 	dur("HUSH_DATABASE_CONN_MAX_IDLE_TIME", &c.Database.ConnMaxIdleTime)
 	dur("HUSH_STARTUP_TIMEOUT", &c.StartupTimeout)
-	dur("HUSH_REQUESTS_REPLY_UPLOAD_WINDOW", &c.Requests.ReplyUploadWindow)
+	dur("HUSH_LIMITS_UPLOAD_WINDOW", &c.Limits.UploadWindow)
 	dur("HUSH_PROXY_PROTOCOL_HEADER_TIMEOUT", &c.ProxyProtocol.HeaderTimeout)
+	dur("HUSH_FILES_SWEEP_INTERVAL", &c.Files.SweepInterval)
 	boolean := func(name string, dst *bool) {
 		if v, ok := lookup(name); ok {
 			b, err := strconv.ParseBool(v)
@@ -687,15 +765,20 @@ func applyEnv(c *Config, lookup func(string) (string, bool)) error {
 	boolean("HUSH_PROXY_PROTOCOL_REQUIRED", &c.ProxyProtocol.Required)
 	boolean("HUSH_SECURITY_LANDLOCK", &c.Security.Landlock)
 	boolean("HUSH_SECURITY_SECCOMP", &c.Security.Seccomp)
-	// A list as comma-separated addresses/CIDRs ("" clears it).
-	if v, ok := lookup("HUSH_PROXY_PROTOCOL_TRUSTED"); ok {
-		c.ProxyProtocol.Trusted = nil
-		for _, p := range strings.Split(v, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				c.ProxyProtocol.Trusted = append(c.ProxyProtocol.Trusted, p)
+	boolean("HUSH_FILES_SWEEP", &c.Files.Sweep)
+	// Lists as comma-separated values ("" clears them).
+	list := func(name string, dst *[]string) {
+		if v, ok := lookup(name); ok {
+			*dst = nil
+			for _, p := range strings.Split(v, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					*dst = append(*dst, p)
+				}
 			}
 		}
 	}
+	list("HUSH_PROXY_PROTOCOL_TRUSTED", &c.ProxyProtocol.Trusted)
+	list("HUSH_HTTP_CORS_ALLOWED_ORIGINS", &c.HTTP.CORS.AllowedOrigins)
 	applyStringEnv(c, lookup)
 	return errors.Join(errs...)
 }
@@ -708,6 +791,9 @@ func applyStringEnv(c *Config, lookup func(string) (string, bool)) {
 	}
 	set("HUSH_ADDR", &c.Addr)
 	set("HUSH_PUBLIC_URL", &c.PublicURL)
+	set("HUSH_FRONTEND_URL", &c.FrontendURL)
+	set("HUSH_HTTP_ASSETS_URL", &c.HTTP.AssetsURL)
+	set("HUSH_HTTP_HTML_CACHE_CONTROL", &c.HTTP.HTMLCacheControl)
 	set("HUSH_DATABASE_DRIVER", &c.Database.Driver)
 	set("HUSH_DATABASE_PATH", &c.Database.Path)
 	set("HUSH_DATABASE_URL", &c.Database.URL)
@@ -729,10 +815,7 @@ func (c *Config) Validate() error {
 	if c.Database.Driver == "redis" && c.Database.URL == "" {
 		errs = append(errs, errors.New("database.url is required for redis"))
 	} else if c.Database.Driver == "redis" {
-		// Never echo the URL: it may carry a password.
-		if u, err := url.Parse(c.Database.URL); err != nil || (u.Scheme != "redis" && u.Scheme != "rediss") || u.Host == "" {
-			errs = append(errs, errors.New("database.url must be a redis:// or rediss:// URL with a host (value not shown)"))
-		}
+		errs = append(errs, c.Database.validateRedisURL()...)
 	}
 	if d := c.Database.ConnMaxIdleTime.D(); d <= 0 || d > time.Hour {
 		errs = append(errs, errors.New("database.conn_max_idle_time must be in (0, 1h]"))
@@ -892,6 +975,11 @@ func (c *Config) Validate() error {
 		}
 	}
 	errs = append(errs, c.validateParity()...)
+	errs = append(errs, c.validateFrontend()...)
+	errs = append(errs, c.validateAssets()...)
+	if d := c.Files.SweepInterval.D(); c.Files.Sweep && (d < time.Minute || d > 24*time.Hour) {
+		errs = append(errs, errors.New("files.sweep_interval must be in [1m, 24h] (turn the sweep off with files.sweep: false)"))
+	}
 	return errors.Join(errs...)
 }
 
@@ -1133,8 +1221,8 @@ func (c *Config) validateParity() []error {
 	if !slices.Contains([]string{"starttls", "implicit", "none"}, m.TLS) {
 		add(errors.New("smtp.tls must be starttls, implicit or none"))
 	}
-	if d := c.Requests.ReplyUploadWindow.D(); d <= 0 || d > c.Limits.MaxExpiry.D() {
-		add(errors.New("requests.reply_upload_window must be in (0, limits.max_expiry]"))
+	if d := c.Limits.UploadWindow.D(); d <= 0 || d > c.Limits.MaxExpiry.D() {
+		add(errors.New("limits.upload_window must be in (0, limits.max_expiry]"))
 	}
 	if n := c.Requests.MaxLabelLength; n < 1 || n > 1000 {
 		add(errors.New("requests.max_label_length must be 1-1000"))
@@ -1148,8 +1236,8 @@ func (c *Config) validateParity() []error {
 	if c.Limits.MinTransferBytesPerSec < 0 {
 		add(errors.New("limits.min_transfer_bytes_per_sec must be >= 0 (0 = disabled)"))
 	}
-	if c.Limits.MaxTotalBytes < 0 || c.Limits.BytesPerIPPerHour < 0 || c.Limits.MaxLiveSecretsPerOwner < 0 || c.Limits.MaxLiveRequestsPerOwner < 0 {
-		add(errors.New("limits.max_total_bytes, bytes_per_ip_per_hour, max_live_secrets_per_owner and max_live_requests_per_owner must be >= 0 (0 = unlimited)"))
+	if c.Limits.MaxTotalBytes < 0 || c.Limits.BytesPerIPPerHour < 0 || c.Limits.BytesPerIPv6PrefixPerHour < 0 || c.Limits.MaxLiveSecretsPerOwner < 0 || c.Limits.MaxLiveRequestsPerOwner < 0 {
+		add(errors.New("limits.max_total_bytes, bytes_per_ip_per_hour, bytes_per_ipv6_48_per_hour, max_live_secrets_per_owner and max_live_requests_per_owner must be >= 0 (0 = unlimited)"))
 	}
 	if c.Files.MinFreeBytes < 0 {
 		add(errors.New("files.min_free_bytes must be >= 0"))

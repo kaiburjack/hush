@@ -91,6 +91,7 @@ export const request = {
   "request.replaced": "Die neuen Schlüssel sind aktiv. Senden Sie diesen neuen Link; der alte funktioniert nicht mehr.",
   "request.replaceStoreFailed": "Dieser Browser konnte die neuen Schlüssel nicht speichern (der Speicher ist voll oder deaktiviert), daher wurde nichts geändert. Die bisherigen Schlüssel und der Link funktionieren weiterhin.",
   "request.replaceServerFailed": "Der Server hat den neuen Schlüssel nicht angenommen, daher funktionieren die bisherigen Schlüssel und der Link weiterhin.",
+  "request.outcomeUnknown": "Der Server konnte nicht bestätigen, ob die Anfrage erstellt wurde. Ihr Schlüssel hat diese Seite nie verlassen, daher kann niemand sie nutzen: Erstellen Sie sie erneut.",
   "request.replaceUnconfirmed": "Der Server hat den neuen Schlüssel nicht bestätigt, daher behält dieser Browser die bisherigen Schlüssel. Falls der verschickte Link nicht mehr funktioniert, ersetzen Sie das Schlüsselpaar erneut.",
   "request.replaceRestoreFailed": "Dieser Browser konnte die bisherigen Schlüssel nicht wiederherstellen. Exportieren Sie die Anfrage jetzt: Der Export unten enthält die Schlüssel, die der Server noch verwendet.",
 

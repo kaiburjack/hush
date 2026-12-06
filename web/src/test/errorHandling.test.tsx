@@ -15,7 +15,7 @@ import { ConfigProvider } from "../config";
 import { b64uEncode } from "../crypto/encoding";
 import { generateLinkKey, type FilePayload } from "../crypto/envelope";
 import { encryptedSize, generateFileNonce } from "../crypto/file";
-import { encodeRespondFragment, generateRequestKeyPair, publicKeyFingerprint, sealLabel } from "../crypto/request";
+import { encodeRespondFragment, generateRequestKeyPair, publicKeyFingerprint, sealRequestTexts } from "../crypto/request";
 import { UiError, describeError, isTransient } from "../i18n/errors";
 import { cryptoSupport } from "../lib/cryptoSupport";
 import { listReceipts } from "../lib/receiptStore";
@@ -55,6 +55,9 @@ class PlannedXHR {
   }
   getResponseHeader(name: string) {
     return name === "Retry-After" ? this.retryAfter : null;
+  }
+  getAllResponseHeaders() {
+    return this.retryAfter === null ? "" : `retry-after: ${this.retryAfter}\r\n`;
   }
   abort() {
     this.onabort?.();
@@ -131,9 +134,9 @@ async function pickFile() {
 async function openRequest(over: Record<string, unknown> = {}) {
   const kp = await generateRequestKeyPair();
   const fp = await publicKeyFingerprint(kp.publicKey);
-  const sealed = await sealLabel("the file, please");
+  const sealed = await sealRequestTexts("the file, please", "");
   srv.on(`GET /api/requests/${RID}`, {
-    id: RID, label: sealed.ciphertext, publicKey: b64uEncode(kp.publicKey), expiresAt: future(86400), status: "open", requestedBy: "a@b.c", ...over,
+    id: RID, label: sealed.label, publicKey: b64uEncode(kp.publicKey), expiresAt: future(86400), status: "open", requestedBy: "a@b.c", ...over,
   });
   return `/r/${RID}#${encodeRespondFragment(fp, sealed.labelKey)}`;
 }
@@ -142,7 +145,7 @@ async function storedRequest(id: string): Promise<StoredRequest> {
   const kp = await generateRequestKeyPair();
   const rec: StoredRequest = {
     v: 2, id, privateKey: b64uEncode(kp.ecPrivateKeyPkcs8), pqSeed: b64uEncode(kp.pqSeed), publicKey: b64uEncode(kp.publicKey),
-    manageToken: "manage-token-0123456789", labelKey: null, label: "x", createdAt: new Date().toISOString(), expiresAt: future(86400),
+    manageToken: "manage-token-0123456789", labelKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", label: "x", createdAt: new Date().toISOString(), expiresAt: future(86400),
   };
   saveRequest(rec);
   return rec;
@@ -406,7 +409,8 @@ describe("M7: sign-out the server couldn't revoke everywhere", () => {
     const next = mountApp("/");
     expect(await screen.findByText("Signed out on this device only")).toBeTruthy();
     expect(screen.getByText(/couldn't end the session everywhere/)).toBeTruthy();
-    expect(sessionStorage.length).toBe(0);
+    // Cleared by an effect after the first render (shown once).
+    await waitFor(() => expect(sessionStorage.length).toBe(0));
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByText("Signed out on this device only")).toBeNull();
     next.unmount();

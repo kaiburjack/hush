@@ -7,6 +7,22 @@
 const PREFIX = "hush:receipt:";
 export const RECEIPTS_CHANGED = "hush:receipts-changed";
 
+const DAY_MS = 86_400_000;
+/**
+ * The server keeps a receipt until its secret's expiry plus `receipts.retention` (DESIGN §2.3,
+ * default 7 days) and answers 404 afterwards. Past that point the receipts page shows the entry
+ * as finished ("Removed") without asking the server. A server configured with a longer retention
+ * would still know it, but only to report a final status (expired, burned or revoked).
+ */
+export const RECEIPT_RETENTION_MS = 7 * DAY_MS;
+/** Stored tracking links are forgotten for good this long after their secret expired. */
+export const RECEIPT_PRUNE_AFTER_MS = 30 * DAY_MS;
+
+/** True when the server no longer has a record for this receipt (no need to ask it). */
+export function receiptLapsed(rec: Pick<StoredReceipt, "expiresAt">, now = Date.now()): boolean {
+  return Date.parse(rec.expiresAt) + RECEIPT_RETENTION_MS < now;
+}
+
 export interface StoredReceipt {
   v: 1;
   secretId: string;
@@ -74,6 +90,24 @@ export function forgetReceipt(secretId: string) {
     /* ignore */
   }
   notify();
+}
+
+/**
+ * Removes tracking links whose secret expired more than RECEIPT_PRUNE_AFTER_MS ago, so the list
+ * (and the work done for it) doesn't grow forever. Returns how many were removed.
+ */
+export function pruneReceipts(now = Date.now()): number {
+  const old = listReceipts().filter((r) => Date.parse(r.expiresAt) + RECEIPT_PRUNE_AFTER_MS < now);
+  if (old.length === 0) return 0;
+  for (const r of old) {
+    try {
+      localStorage.removeItem(PREFIX + r.secretId);
+    } catch {
+      /* ignore */
+    }
+  }
+  notify();
+  return old.length;
 }
 
 /** All receipts stored in this browser, newest first. Corrupt entries are skipped. */

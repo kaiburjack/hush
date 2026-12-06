@@ -17,6 +17,8 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
+	"syscall"
 )
 
 // Exit codes.
@@ -29,6 +31,8 @@ const (
 	exitClosed  = 4 // the request is expired, revoked, already answered, unknown, or its key changed
 	exitPending = 5 // no reply yet (fetch too early, status --wait timed out)
 	// exitInterrupted: stopped by Ctrl-C (SIGINT), as shells report it (128+2).
+	// SIGTERM and SIGHUP stop the CLI the same way; runMain then exits with
+	// 128+15 or 128+1.
 	exitInterrupted = 130
 )
 
@@ -63,6 +67,7 @@ type env struct {
 	clk      *clock    // time source for retries and waits (realClock)
 	timeouts *timeouts // defaults under --timeout/--idle-timeout and env
 	isTTY    func(io.Reader) bool
+	isTermW  func(io.Writer) bool // is stdout a terminal
 	prompt   func(r io.Reader, w io.Writer) (string, error)
 	files    *fileOps
 }
@@ -81,11 +86,20 @@ func (e env) stdinIsTTY() bool {
 	return stdinIsTTY(e.stdin)
 }
 
-func (e env) promptPassword() (string, error) {
+// stdoutIsTerminal: output goes to a terminal (not a pipe or file).
+func (e env) stdoutIsTerminal() bool {
+	if e.isTermW != nil {
+		return e.isTermW(e.stdout)
+	}
+	return isTerminal(e.stdout)
+}
+
+// promptPassword reads a password from the terminal; Ctrl-C (ctx) aborts it.
+func (e env) promptPassword(ctx context.Context) (string, error) {
 	if e.prompt != nil {
 		return e.prompt(e.stdin, e.stderr)
 	}
-	return promptPassword(e.stdin, e.stderr)
+	return promptPassword(ctx, e.stdin, e.stderr)
 }
 
 const usageText = `hush-cli: share secrets end-to-end encrypted with a Hush server.
@@ -104,16 +118,17 @@ Usage:
   hush-cli version
 
 Send flags:
-  --url URL            public Hush URL used in links (env HUSH_URL)
+  --url URL            public Hush URL used in links, without query or fragment (env HUSH_URL)
   --api URL            API base URL if different from --url (env HUSH_API)
   --api-token TOKEN    API token for servers that require sign-in (env HUSH_API_TOKEN);
                        a token from the env or config file is only sent to the
                        configured server (HUSH_API/HUSH_URL or the config file)
-  --expiration DUR     e.g. 1h, 1d, 1w, 90d, 1d12h (default 1h; env HUSH_EXPIRATION)
+  --expiration DUR     e.g. 1h, 1d, 1w, 90d, 1d12h (default: the server's default
+                       expiry; env HUSH_EXPIRATION)
   --one-time BOOL      delete after the first view (default true; env HUSH_ONE_TIME)
   --file PATH          send a file instead of stdin
-  --note TEXT          note shown with a file
-  --note-file PATH     read the note from a file
+  --note TEXT          note shown with a file (visible in ps; prefer --note-file)
+  --note-file PATH     read the note from a file ("-" = stdin)
   --password-stdin     read a password from the first line of stdin (env HUSH_PASSWORD)
   --separate-key       print the link and the key on separate lines
   --recipient EMAIL    only this signed-in recipient may open it (needs --api-token)
@@ -125,9 +140,15 @@ Send flags:
 
 Open flags:
   --key KEY            decryption key, if the link has none
-  --password-stdin     read the password from stdin (env HUSH_PASSWORD)
+  --password-stdin     read the password from stdin (env HUSH_PASSWORD); without
+                       either, a terminal asks for it, and asks again (up to 5
+                       tries) after a wrong one: the opened secret stays in memory
+                       meanwhile. A wrong --password-stdin password is not asked
+                       again (a one-time secret is then lost)
   --api URL            API base URL (default: the link's origin)
-  -o, --output PATH    write to PATH ("-" = stdout); files default to their original name
+  -o, --output PATH    write to PATH ("-" = stdout, not for a file on a terminal); files
+                       default to their original name in the working directory, or in
+                       a new private temp directory if it is not writable
   --require-password   fail before opening unless --password-stdin or HUSH_PASSWORD
                        is given (on servers that hide password protection, a
                        missing password is only noticed after opening)
@@ -167,14 +188,16 @@ Respond flags:
 
 Keeping secrets off the command line: arguments are visible to other local
 users (ps) and end up in shell history, so hush-cli warns about --api-token,
---key, --label and request links with their key. Prefer HUSH_API_TOKEN or the config file for tokens, "open -" (LINK on
-stdin; with --password-stdin the password is the second line), "respond -" or
-HUSH_LINK for links, --note-file for notes and --label-file for request labels.
+--key, --label, --note and links with their key. Prefer HUSH_API_TOKEN or the config file
+for tokens, "open -" (LINK on stdin; with --password-stdin the password is the second
+line), "respond -" or HUSH_LINK for links, --note-file (or --note-file - for stdin) for
+notes and --label-file for request labels.
 
 Exit codes: 0 ok, 1 usage, 2 server/network, 3 decryption or access refused,
 4 request closed (expired, revoked, already answered, unknown, or its key replaced),
 5 no reply yet (fetch before a reply, a reply still uploading, or status --wait
-timed out), 130 interrupted (Ctrl-C).
+timed out), 130 interrupted (Ctrl-C; 143 for SIGTERM, 129 for SIGHUP). Interrupted, hush-cli
+removes partial downloads and says whether a one-time secret is gone.
 `
 
 func main() {
@@ -184,10 +207,39 @@ func main() {
 // runMain runs the CLI with the real environment; split from main so the
 // signal handler is released before os.Exit.
 func runMain() int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 	e := env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, getenv: os.Getenv, homeDir: os.UserHomeDir}
-	return run(ctx, os.Args[1:], e)
+	return runWithSignals(os.Args[1:], e)
+}
+
+// stopSignals cancel a running command instead of killing the process:
+// Ctrl-C, kill's default SIGTERM and SIGHUP (the terminal was closed). The
+// command then cleans up, above all the temp file a download decrypts into,
+// and says what happened to a one-time secret. (Windows delivers SIGTERM for
+// console close, logoff and shutdown; SIGHUP never arrives there.)
+var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
+
+// runWithSignals runs a command that the stop signals cancel. Interrupted,
+// it exits as shells report a signal: 128 + its number.
+func runWithSignals(args []string, e env) int {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, stopSignals...)
+	defer signal.Stop(sigs)
+	var got atomic.Value // os.Signal
+	go func() {
+		select {
+		case s := <-sigs:
+			got.Store(s)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	code := run(ctx, args, e)
+	if s, ok := got.Load().(syscall.Signal); ok && code == exitInterrupted {
+		return 128 + int(s)
+	}
+	return code
 }
 
 func run(ctx context.Context, args []string, e env) int {

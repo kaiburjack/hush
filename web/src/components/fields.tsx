@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState, type DragEvent } from "react";
+import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent, type Ref } from "react";
 import { useConfig } from "../config";
 import { useI18n } from "../i18n/react";
 import { formatBytes, formatDuration, unitName } from "../lib/format";
+import { maxTextBytes, sealedTextBytes } from "../lib/limits";
 import { encryptedFileSize, type SecretContent } from "../lib/secrets";
 
 const CUSTOM_UNITS = [
@@ -9,6 +10,14 @@ const CUSTOM_UNITS = [
   { value: 3600, unit: "hour" },
   { value: 86400, unit: "day" },
 ] as const;
+
+/** Seconds as an amount of the largest custom unit that divides them (minutes, rounded, otherwise). */
+export function customParts(seconds: number): { amount: number; unit: number } {
+  for (const u of [...CUSTOM_UNITS].reverse()) {
+    if (seconds >= u.value && seconds % u.value === 0) return { amount: seconds / u.value, unit: u.value };
+  }
+  return { amount: Math.max(1, Math.round(seconds / 60)), unit: 60 };
+}
 
 /** Expiry picker: presets from the server plus an optional custom duration capped at maxExpiry. */
 export function ExpiryField({
@@ -44,10 +53,13 @@ export function ExpiryField({
       onChange(nearest);
     }
   }, [forced, isPreset, custom, value, options, onChange]);
-  const [amount, setAmount] = useState(() => (isPreset ? 2 : Math.max(1, Math.round(value / 3600))));
+  // A custom value starts as shown in the largest unit that divides it (1800 s = 30 minutes, not
+  // "1 hours"), so the amount and unit say exactly what is submitted. Presets start at 2 hours.
+  const [initial] = useState(() => (isPreset ? { amount: 2, unit: 3600 } : customParts(value)));
+  const [amount, setAmount] = useState(initial.amount);
   // Raw text of the amount box, so it can be cleared and retyped (the clamped number lives in `amount`).
-  const [amountText, setAmountText] = useState(() => String(amount));
-  const [unit, setUnit] = useState<number>(3600);
+  const [amountText, setAmountText] = useState(() => String(initial.amount));
+  const [unit, setUnit] = useState<number>(initial.unit);
   const max = limits.maxExpiry;
 
   const applyCustom = (a: number, u: number) => {
@@ -184,6 +196,7 @@ export function PasswordField({
   hint,
   autoFocus,
   autoComplete = "new-password",
+  inputRef,
 }: {
   label: string;
   value: string;
@@ -191,6 +204,7 @@ export function PasswordField({
   hint?: string;
   autoFocus?: boolean;
   autoComplete?: string;
+  inputRef?: Ref<HTMLInputElement>;
 }) {
   const id = useId();
   const { t } = useI18n();
@@ -203,6 +217,7 @@ export function PasswordField({
       <div className="input-with-action">
         <input
           id={id}
+          ref={inputRef}
           type={show ? "text" : "password"}
           value={value}
           autoComplete={autoComplete}
@@ -218,6 +233,9 @@ export function PasswordField({
     </div>
   );
 }
+
+type Mode = "text" | "file";
+const MODES: readonly Mode[] = ["text", "file"];
 
 /** Text / file input for a secret. Calls onChange with null while the input is empty or invalid. */
 export function SecretInput({
@@ -239,7 +257,7 @@ export function SecretInput({
 }) {
   const { limits } = useConfig();
   const { t } = useI18n();
-  const [mode, setMode] = useState<"text" | "file">(value?.kind ?? "text");
+  const [mode, setMode] = useState<Mode>(value?.kind ?? "text");
   const [text, setText] = useState(value?.kind === "text" ? value.text : "");
   const [file, setFile] = useState<File | null>(value?.kind === "file" ? value.file : null);
   const [note, setNote] = useState(value?.kind === "file" ? (value.note ?? "") : "");
@@ -249,15 +267,17 @@ export function SecretInput({
   const fileInput = useRef<HTMLInputElement>(null);
   const textId = useId();
   const noteId = useId();
+  const tabsId = useId();
+  const tabRefs = useRef<Partial<Record<Mode, HTMLButtonElement | null>>>({});
 
-  // Envelope overhead: header + salt + iv + tag + JSON wrapping (~80 bytes) – leave headroom.
-  const maxTextBytes = Math.max(0, maxEnvelopeBytes - 256);
-  const textBytes = new TextEncoder().encode(text).length;
-  const textTooLong = textBytes > maxTextBytes;
+  // Measured exactly as sealed (JSON escapes count), so the form and the server agree on the limit.
+  const maxBytes = maxTextBytes(maxEnvelopeBytes);
+  const textBytes = sealedTextBytes(text);
+  const textTooLong = textBytes > maxBytes;
 
   const emitText = (t: string) => {
     setText(t);
-    const tooLong = new TextEncoder().encode(t).length > maxTextBytes;
+    const tooLong = sealedTextBytes(t) > maxBytes;
     onChange(t.length > 0 && !tooLong ? { kind: "text", text: t } : null);
   };
 
@@ -278,10 +298,29 @@ export function SecretInput({
     onChange({ kind: "file", file: f, note: n || undefined });
   };
 
-  const switchMode = (m: "text" | "file") => {
+  const switchMode = (m: Mode) => {
     setMode(m);
     if (m === "text") emitText(text);
     else emitFile(file, note);
+  };
+
+  /** Arrow keys, Home and End move between the tabs and select them (automatic activation). */
+  const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const i = MODES.indexOf(mode);
+    const next =
+      e.key === "ArrowRight" || e.key === "ArrowDown"
+        ? MODES[(i + 1) % MODES.length]
+        : e.key === "ArrowLeft" || e.key === "ArrowUp"
+          ? MODES[(i + MODES.length - 1) % MODES.length]
+          : e.key === "Home"
+            ? MODES[0]
+            : e.key === "End"
+              ? MODES[MODES.length - 1]
+              : undefined;
+    if (!next || disabled) return;
+    e.preventDefault();
+    if (next !== mode) switchMode(next);
+    tabRefs.current[next]?.focus();
   };
 
   const onDrop = (e: DragEvent) => {
@@ -295,95 +334,113 @@ export function SecretInput({
   return (
     <div className="secret-input">
       {allowFiles && (
-        <div className="segmented" role="tablist" aria-label={t("fields.whatToShare")}>
-          <button type="button" role="tab" aria-selected={mode === "text"} onClick={() => switchMode("text")} disabled={disabled}>
-            {t("fields.tabText")}
-          </button>
-          <button type="button" role="tab" aria-selected={mode === "file"} onClick={() => switchMode("file")} disabled={disabled}>
-            {t("fields.tabFile")}
-          </button>
+        <div className="segmented" role="tablist" aria-label={t("fields.whatToShare")} onKeyDown={onTabKey}>
+          {MODES.map((m) => (
+            <button
+              key={m}
+              ref={(el) => {
+                tabRefs.current[m] = el;
+              }}
+              type="button"
+              role="tab"
+              id={`${tabsId}-${m}`}
+              aria-selected={mode === m}
+              aria-controls={`${tabsId}-panel`}
+              // Roving tabindex (WAI-ARIA tabs): Tab reaches the selected tab, arrows move between them.
+              tabIndex={mode === m ? 0 : -1}
+              onClick={() => switchMode(m)}
+              disabled={disabled}
+            >
+              {m === "text" ? t("fields.tabText") : t("fields.tabFile")}
+            </button>
+          ))}
         </div>
       )}
 
-      {mode === "text" ? (
-        <div className="field">
-          <label htmlFor={textId} className="visually-hidden">
-            {t("fields.secret")}
-          </label>
-          <textarea
-            id={textId}
-            className="secret-text"
-            rows={7}
-            placeholder={t("fields.secretPlaceholder")}
-            value={text}
-            disabled={disabled}
-            spellCheck={false}
-            autoComplete="off"
-            onChange={(e) => emitText(e.target.value)}
-            aria-invalid={textTooLong}
-          />
-          {textTooLong && (
-            <p className="field-error" role="alert">
-              {t("fields.textTooLong", { size: formatBytes(textBytes), max: formatBytes(maxTextBytes) })}
-              {signInMaxBytes != null && " " + t("fields.signInForMore", { max: formatBytes(Math.max(0, signInMaxBytes - 256)) })}
-            </p>
-          )}
-        </div>
-      ) : (
-        <>
-          <div
-            className={`dropzone${dragging ? " is-dragging" : ""}${file ? " has-file" : ""}`}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={onDrop}
-          >
-            <input
-              ref={fileInput}
-              type="file"
-              className="visually-hidden"
-              id={`${noteId}-file`}
+      <div
+        className="secret-input-panel"
+        {...(allowFiles ? { role: "tabpanel", id: `${tabsId}-panel`, "aria-labelledby": `${tabsId}-${mode}` } : {})}
+      >
+        {mode === "text" ? (
+          <div className="field">
+            <label htmlFor={textId} className="visually-hidden">
+              {t("fields.secret")}
+            </label>
+            <textarea
+              id={textId}
+              className="secret-text"
+              rows={7}
+              placeholder={t("fields.secretPlaceholder")}
+              value={text}
               disabled={disabled}
-              onChange={(e) => emitFile(e.target.files?.[0] ?? null, note)}
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(e) => emitText(e.target.value)}
+              aria-invalid={textTooLong}
             />
-            {file ? (
-              <div className="file-chosen">
-                <span className="file-name">{file.name}</span>
-                <span className="field-hint">{formatBytes(file.size)}</span>
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  disabled={disabled}
-                  onClick={() => {
-                    if (fileInput.current) fileInput.current.value = "";
-                    emitFile(null, note);
-                  }}
-                >
-                  {t("fields.remove")}
-                </button>
-              </div>
-            ) : (
-              <label htmlFor={`${noteId}-file`} className="dropzone-label">
-                <span className="dropzone-title">{t("fields.dropTitle")}</span>
-                <span className="field-hint">{t("fields.dropHint", { max: formatBytes(limits.maxFileBytes) })}</span>
-              </label>
+            {textTooLong && (
+              <p className="field-error" role="alert">
+                {t("fields.textTooLong", { size: formatBytes(textBytes), max: formatBytes(maxBytes) })}
+                {signInMaxBytes != null && " " + t("fields.signInForMore", { max: formatBytes(maxTextBytes(signInMaxBytes)) })}
+              </p>
             )}
           </div>
-          {fileError && (
-            <p className="field-error" role="alert">
-              {t("fields.fileTooLarge", { name: fileError.name, size: formatBytes(fileError.size), max: formatBytes(limits.maxFileBytes) })}
-            </p>
-          )}
-          <div className="field">
-            <label htmlFor={noteId} className="field-label">
-              {t("fields.note")} <span className="optional">{t("fields.noteOptional")}</span>
-            </label>
-            <input id={noteId} type="text" value={note} disabled={disabled} onChange={(e) => emitFile(file, e.target.value)} />
-          </div>
-        </>
-      )}
+        ) : (
+          <>
+            <div
+              className={`dropzone${dragging ? " is-dragging" : ""}${file ? " has-file" : ""}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={onDrop}
+            >
+              <input
+                ref={fileInput}
+                type="file"
+                className="visually-hidden"
+                id={`${noteId}-file`}
+                disabled={disabled}
+                onChange={(e) => emitFile(e.target.files?.[0] ?? null, note)}
+              />
+              {file ? (
+                <div className="file-chosen">
+                  <span className="file-name">{file.name}</span>
+                  <span className="field-hint">{formatBytes(file.size)}</span>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={disabled}
+                    onClick={() => {
+                      if (fileInput.current) fileInput.current.value = "";
+                      emitFile(null, note);
+                    }}
+                  >
+                    {t("fields.remove")}
+                  </button>
+                </div>
+              ) : (
+                <label htmlFor={`${noteId}-file`} className="dropzone-label">
+                  <span className="dropzone-title">{t("fields.dropTitle")}</span>
+                  <span className="field-hint">{t("fields.dropHint", { max: formatBytes(limits.maxFileBytes) })}</span>
+                </label>
+              )}
+            </div>
+            {fileError && (
+              <p className="field-error" role="alert">
+                {t("fields.fileTooLarge", { name: fileError.name, size: formatBytes(fileError.size), max: formatBytes(limits.maxFileBytes) })}
+              </p>
+            )}
+            <div className="field">
+              <label htmlFor={noteId} className="field-label">
+                {t("fields.note")} <span className="optional">{t("fields.noteOptional")}</span>
+              </label>
+              <input id={noteId} type="text" value={note} disabled={disabled} onChange={(e) => emitFile(file, e.target.value)} />
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }

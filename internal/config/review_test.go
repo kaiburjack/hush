@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -109,13 +110,13 @@ func TestWebhookURLCredentialsRejected(t *testing.T) {
 	}
 }
 
-func TestLogFormatAndReplyWindow(t *testing.T) {
+func TestLogFormatAndUploadWindow(t *testing.T) {
 	t.Parallel()
 
 	env := testEnv{}
 	c := Default()
-	if c.LogFormat != "text" || c.Requests.ReplyUploadWindow.D() != time.Hour {
-		t.Fatalf("defaults: %q %v", c.LogFormat, c.Requests.ReplyUploadWindow)
+	if c.LogFormat != "text" || c.Limits.UploadWindow.D() != time.Hour {
+		t.Fatalf("defaults: %q %v", c.LogFormat, c.Limits.UploadWindow)
 	}
 	c.LogFormat = "xml"
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "log_format") {
@@ -123,18 +124,48 @@ func TestLogFormatAndReplyWindow(t *testing.T) {
 	}
 	for _, d := range []time.Duration{0, -time.Second, 365 * 24 * time.Hour} {
 		c := Default()
-		c.Requests.ReplyUploadWindow = Duration(d)
-		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "requests.reply_upload_window") {
+		c.Limits.UploadWindow = Duration(d)
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "limits.upload_window") {
 			t.Fatalf("window %v: %v", d, err)
 		}
 	}
 	env.set("HUSH_LOG_FORMAT", "json")
-	env.set("HUSH_REQUESTS_REPLY_UPLOAD_WINDOW", "30m")
+	env.set("HUSH_LIMITS_UPLOAD_WINDOW", "30m")
 	got, err := env.load("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.LogFormat != "json" || got.Requests.ReplyUploadWindow.D() != 30*time.Minute {
-		t.Fatalf("env: %q %v", got.LogFormat, got.Requests.ReplyUploadWindow)
+	if got.LogFormat != "json" || got.Limits.UploadWindow.D() != 30*time.Minute {
+		t.Fatalf("env: %q %v", got.LogFormat, got.Limits.UploadWindow)
+	}
+}
+
+// The default paths (data/hush.db, data/files) resolve against the working
+// directory at load (in the image: /data), and paths in the config file
+// take effect: nothing in the image's environment overrides them.
+func TestDefaultPathsResolveAgainstWorkingDir(t *testing.T) {
+	t.Parallel()
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := testEnv{}
+	c, err := env.load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Database.Path != filepath.Join(wd, "data", "hush.db") || c.Files.Dir != filepath.Join(wd, "data", "files") {
+		t.Fatalf("defaults resolved to %q, %q", c.Database.Path, c.Files.Dir)
+	}
+	f := filepath.Join(t.TempDir(), "hush.yaml")
+	if err = os.WriteFile(f, []byte("database:\n  path: /srv/hush/hush.db\nfiles:\n  dir: rel/files\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err = env.load(f); err != nil {
+		t.Fatal(err)
+	}
+	if c.Database.Path != "/srv/hush/hush.db" || c.Files.Dir != filepath.Join(wd, "rel", "files") {
+		t.Fatalf("configured paths: %q, %q", c.Database.Path, c.Files.Dir)
 	}
 }

@@ -87,13 +87,34 @@ export function describeError(e: unknown, overrides: ErrorOverrides = {}, lang: 
 }
 
 /** A stalled upload says so, rather than the generic "didn't respond in time". */
-export const UPLOAD_OVERRIDES: ErrorOverrides = { timeout: "err.uploadStalled" };
+export const UPLOAD_OVERRIDES: ErrorOverrides = { timeout: "err.uploadStalled", outcome_unknown: "err.outcomeUnknownUpload" };
+
+/** Deleting, revoking or cancelling something: an unconfirmed outcome may mean it is gone already. */
+export const DELETE_OVERRIDES: ErrorOverrides = { outcome_unknown: "err.outcomeUnknownDelete" };
 
 /**
  * The upload failure whose message is longest in `lang`: the "upload didn't finish" state is
  * laid out with it while hidden, so the real failure arriving later moves nothing.
  */
 export function longestUploadError(lang: Lang = getLang()): UiError {
-  const candidates = [new UiError("err.tooSlow"), new UiError("err.uploadInProgress"), new UiError("err.uploadStalled"), new UiError("err.network")];
+  const candidates = [
+    new UiError("err.tooSlow"),
+    new UiError("err.uploadInProgress"),
+    new UiError("err.uploadStalled"),
+    new UiError("err.network"),
+    new UiError("err.outcomeUnknownUpload"),
+    // "Start over" (deleting the unfinished reply) can fail in the same place.
+    new UiError("err.outcomeUnknownDelete"),
+  ];
   return candidates.reduce((a, b) => (describeError(b, {}, lang).length > describeError(a, {}, lang).length ? b : a));
+}
+
+/**
+ * The longest message, in `lang`, among every API error and `extra` (a screen's own, already
+ * translated errors). An action's error slot is laid out with it from the click on, so the real
+ * error arriving late moves nothing (ErrorSlot).
+ */
+export function longestErrorMessage(lang: Lang = getLang(), extra: string[] = []): string {
+  const all = [...Object.values(CODE_MESSAGES).map((k) => describeError(new UiError(k as "err.network"), {}, lang)), ...extra];
+  return all.reduce((a, b) => (b.length > a.length ? b : a), "");
 }

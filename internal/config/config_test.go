@@ -105,6 +105,15 @@ func TestE2EConfigsValidate(t *testing.T) {
 	env.set("E2E_RUN_DIR", dir)
 	env.set("E2E_BRANDING_DIR", dir)
 	env.set("E2E_WEBHOOK_SECRET", strings.Repeat("w", 32))
+	// split-xsite.yaml names the certificate web/playwright.config.ts makes
+	// at e2e runtime: put a real pair where it expects one, so tls.cert /
+	// tls.key are validated (and loaded) like every other setting.
+	cert, key := writeKeyPair(t)
+	for src, dst := range map[string]string{cert: "tls-cert.pem", key: "tls-key.pem"} {
+		if err := os.Rename(src, filepath.Join(dir, dst)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	files, _ := filepath.Glob("../../web/e2e/configs/*.yaml")
 	if len(files) == 0 {
 		t.Skip("no e2e configs")

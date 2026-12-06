@@ -36,8 +36,13 @@ on:
 
 permissions: {}
 
+# One run at a time per event type, queued, never cancelled mid-release.
+# A queue holds one pending run, which a newer one replaces: pushes replace
+# pushes (the newest push still sees every merged release PR), but a manual
+# recovery run gets its own group so it cannot replace a pending push's
+# release.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: false
 
 defaults:
@@ -213,6 +218,7 @@ jobs:
         run: |
           if [ "$CREATED" = true ]; then v=$RELEASE_VERSION; else v="edge-${SHA::7}"; fi
           echo "version=$v" | tee -a "$GITHUB_OUTPUT"
+          echo "short-sha=${SHA::7}" | tee -a "$GITHUB_OUTPUT"
           # The commit time, not the build time, for reproducible images.
           epoch=$(git log -1 --format=%ct)
           echo "epoch=$epoch" | tee -a "$GITHUB_OUTPUT"
@@ -224,23 +230,29 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           flavor: latest=false
+          # The commit built is release-please's `sha`, not necessarily
+          # github.sha (the action's default for type=sha and the revision
+          # label): edge only moves when the build is the head of main.
           tags: |
-            type=raw,value=edge,enable=${{ github.event_name == 'push' }}
-            type=sha,prefix=sha-,format=short,enable=${{ github.event_name == 'push' }}
+            type=raw,value=edge,enable=${{ github.event_name == 'push' && needs.release-please.outputs.sha == github.sha }}
+            type=raw,value=sha-${{ steps.version.outputs.short-sha }},enable=${{ github.event_name == 'push' }}
             type=semver,pattern={{version}},value=${{ needs.release-please.outputs.tag_name }},enable=${{ needs.release-please.outputs.release_created == 'true' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.release-please.outputs.tag_name }},enable=${{ needs.release-please.outputs.release_created == 'true' }}
             type=semver,pattern={{major}},value=${{ needs.release-please.outputs.tag_name }},enable=${{ needs.release-please.outputs.release_created == 'true' && !startsWith(needs.release-please.outputs.tag_name, 'v0.') }}
             type=raw,value=latest,enable=${{ needs.release-please.outputs.release_created == 'true' }}
           # Override the action's defaults: created is the commit time (the
-          # default is the build time), version matches `hush -version`, and
+          # default is the build time), revision the commit built (the default
+          # is github.sha), version matches `hush -version`, and
           # description/licenses don't depend on the repository settings.
           labels: |
             org.opencontainers.image.created=${{ steps.version.outputs.created }}
+            org.opencontainers.image.revision=${{ needs.release-please.outputs.sha }}
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.description=End-to-end encrypted secret sharing
             org.opencontainers.image.licenses=MIT
           annotations: |
             org.opencontainers.image.created=${{ steps.version.outputs.created }}
+            org.opencontainers.image.revision=${{ needs.release-please.outputs.sha }}
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.description=End-to-end encrypted secret sharing
             org.opencontainers.image.licenses=MIT
@@ -333,7 +345,13 @@ jobs:
         run: |
           helm() { go tool -modfile=tools/go.mod helm "$@"; }
           printf '%s' "$REGISTRY_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          out=$(helm push "dist-chart/hush-$VERSION.tgz" "$CHART_REPO" 2>&1)
+          # errexit would end the step at a failed assignment without
+          # showing helm's error: print it first.
+          if ! out=$(helm push "dist-chart/hush-$VERSION.tgz" "$CHART_REPO" 2>&1); then
+            echo "$out"
+            echo "::error::helm push failed"
+            exit 1
+          fi
           echo "$out"
           helm registry logout ghcr.io
           digest=$(sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p' <<< "$out")

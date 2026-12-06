@@ -2,6 +2,9 @@
  * Edge cases for the crypto modules beyond the happy-path suite in crypto.test.ts:
  * exhaustive tamper checks, chunk boundaries, payload validation and request helpers.
  */
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   b64uDecode,
@@ -36,17 +39,22 @@ import {
   createResponseKey,
   createResponseKeyWith,
   decodeRespondFragment,
+  deriveReplyToken,
+  deriveReplyVerifier,
   encodeRespondFragment,
   fingerprintsMatch,
   generateRequestKeyPair,
-  openLabel,
+  RequestTextError,
+  openRequestLabel,
+  openRequestTexts,
   parseRequestPublicKey,
   privateKeysMatch,
   publicKeyFingerprint,
   publicKeyFromPrivate,
   recoverResponseKey,
   requestPublicKeyFromPrivate,
-  sealLabel,
+  sealRequestTexts,
+  verifyReplyMac,
 } from "./request";
 
 // ---- helpers ----
@@ -673,29 +681,102 @@ describe.concurrent("secret request helpers", () => {
   });
 
   it("labels: empty, unicode, wrong key and tampering", async () => {
-    expect(await sealLabel("")).toEqual({ ciphertext: "", labelKey: null });
-    expect(await openLabel("", randomBytes(32))).toBe("");
+    // An empty label is still sealed, with a key for the link.
+    const empty = await sealRequestTexts("", "");
+    expect(empty.label).not.toBe("");
+    expect(empty.labelKey.length).toBe(32);
+    expect(await openRequestTexts(empty.label, undefined, empty.labelKey)).toEqual({ label: "", note: "" });
 
     const label = "Bitte das Staging-Passwort 🙏 — danke";
-    const { ciphertext, labelKey } = await sealLabel(label);
-    expect(labelKey).not.toBeNull();
+    const { label: ciphertext, labelKey } = await sealRequestTexts(label, "");
     expect(ciphertext).not.toContain("Staging");
     // The server validates labels as password-less envelopes.
     const env = b64uDecode(ciphertext);
     expect(env[0]).toBe(ENVELOPE_VERSION);
     expect(env[1]).toBe(0);
-    expect(await openLabel(ciphertext, labelKey!)).toBe(label);
+    expect(await openRequestLabel(ciphertext, labelKey)).toBe(label);
 
-    await expect(openLabel(ciphertext, randomBytes(32))).rejects.toBeInstanceOf(DecryptError);
+    await expect(openRequestLabel(ciphertext, randomBytes(32))).rejects.toBeInstanceOf(RequestTextError);
     const bad = env.slice();
     bad[bad.length - 1]! ^= 1;
-    await expect(openLabel(b64uEncode(bad), labelKey!)).rejects.toBeInstanceOf(DecryptError);
-    await expect(openLabel("%%%", labelKey!)).rejects.toThrow();
+    await expect(openRequestLabel(b64uEncode(bad), labelKey)).rejects.toBeInstanceOf(RequestTextError);
+    await expect(openRequestLabel("%%%", labelKey)).rejects.toThrow();
+    // A request without a sealed label can't be trusted (a dropped note would go unnoticed).
+    await expect(openRequestTexts("", undefined, labelKey)).rejects.toBeInstanceOf(RequestTextError);
   });
 
-  it("openLabel refuses a file payload sealed with the label key", async () => {
+  it("request texts: each payload names its field, and the label says whether there is a note", async () => {
+    const s = await sealRequestTexts("the label", "the note");
+    const plain = async (ct: string, key = s.labelKey) => {
+      const env = b64uDecode(ct);
+      // Decrypt by hand to see the exact JSON (key order is shared with the CLI).
+      const { payload } = await openEnvelope(env, key);
+      return JSON.stringify(payload);
+    };
+    expect(await plain(s.label)).toBe('{"v":1,"type":"text","text":"the label","field":"label","hasNote":true}');
+    expect(await plain(s.note)).toBe('{"v":1,"type":"text","text":"the note","field":"note"}');
+    expect(await openRequestTexts(s.label, s.note, s.labelKey)).toEqual({ label: "the label", note: "the note" });
+    const noNote = await sealRequestTexts("only a label", "");
+    expect(noNote.note).toBe("");
+    expect(await plain(noNote.label, noNote.labelKey)).toContain('"hasNote":false');
+  });
+
+  it("request texts: a swapped, dropped or added note fails", async () => {
+    const s = await sealRequestTexts("the label", "the note");
+    // Swapped by the server: each text is sealed as its own field.
+    await expect(openRequestTexts(s.note, s.label, s.labelKey)).rejects.toBeInstanceOf(RequestTextError);
+    await expect(openRequestTexts(s.label, s.label, s.labelKey)).rejects.toBeInstanceOf(RequestTextError);
+    await expect(openRequestTexts(s.note, undefined, s.labelKey)).rejects.toBeInstanceOf(RequestTextError);
+    // Dropped: the label says there is a note.
+    await expect(openRequestTexts(s.label, undefined, s.labelKey)).rejects.toThrow(/note is missing/);
+    await expect(openRequestTexts(s.label, "", s.labelKey)).rejects.toThrow(/note is missing/);
+    // Added: a note (even one sealed with this key) where the label says there is none.
+    const bare = await sealRequestTexts("no note here", "", s.labelKey);
+    await expect(openRequestTexts(bare.label, s.note, s.labelKey)).rejects.toThrow(/unexpected note/);
+  });
+
+  it("request texts sealed by hush-cli open here, and only as sealed", async () => {
+    // Written by the CLI's own code (TestCLIRequestTextsFixture); the other direction is
+    // cmd/hush-cli/testdata/browser-request-v2.json, which the Go tests open.
+    const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+    const f = JSON.parse(readFileSync(resolve(root, "cmd/hush-cli/testdata/cli-request-texts.json"), "utf8")) as {
+      labelKey: string; label: string; note: string; labelText: string; noteText: string;
+    };
+    const key = b64uDecode(f.labelKey);
+    expect(await openRequestTexts(f.label, f.note, key)).toEqual({ label: f.labelText, note: f.noteText });
+    await expect(openRequestTexts(f.note, f.label, key)).rejects.toBeInstanceOf(RequestTextError);
+    await expect(openRequestTexts(f.label, undefined, key)).rejects.toBeInstanceOf(RequestTextError);
+  });
+
+  it("reply authorisation: hush-cli's token, verifier and sealed reply check out here (§1.4)", async () => {
+    // cli-request-texts.json: the CLI's token and verifier for its label key, and a reply the CLI's
+    // respond code sealed to the browser fixture's request (browser-request-v2.json), opened with
+    // that export's keys. The other direction is TestBrowserReplyAuthFixture.
+    const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+    const read = (f: string) => JSON.parse(readFileSync(resolve(root, "cmd/hush-cli/testdata", f), "utf8"));
+    type Reply = { ciphertext: string; responseKeyMaterial: string; text: string };
+    const cli = read("cli-request-texts.json") as { labelKey: string; replyToken: string; replyVerifier: string; reply: Reply };
+    const browser = read("browser-request-v2.json") as { export: string };
+    expect(await deriveReplyToken(b64uDecode(cli.labelKey))).toBe(cli.replyToken);
+    expect(await deriveReplyVerifier(b64uDecode(cli.labelKey))).toBe(cli.replyVerifier);
+    const rec = JSON.parse(browser.export) as { id: string; privateKey: string; pqSeed: string; labelKey: string };
+    const material = b64uDecode(cli.reply.responseKeyMaterial);
+    const k = await recoverResponseKey(rec.id, b64uDecode(rec.privateKey), b64uDecode(rec.pqSeed), material);
+    const { payload } = await openEnvelope(b64uDecode(cli.reply.ciphertext), k);
+    expect(payload).toMatchObject({ type: "text", text: cli.reply.text });
+    await verifyReplyMac(b64uDecode(rec.labelKey), rec.id, material, payload.replyMac);
+    await expect(verifyReplyMac(b64uDecode(cli.labelKey), rec.id, material, payload.replyMac)).rejects.toThrow();
+  });
+
+  it("request texts: unbound or foreign payloads under the label key are refused", async () => {
     const key = generateLinkKey();
-    const { envelope } = await sealEnvelope({ v: 1, type: "file", name: "a", mime: "b", size: 0, chunkSize: 1, nonce: generateFileNonce() }, key);
-    await expect(openLabel(b64uEncode(envelope), key)).rejects.toThrow(/unexpected shape/);
+    const seal = async (p: unknown) => b64uEncode((await sealEnvelope(p as Payload, key)).envelope);
+    // The pre-binding format (no field tag) and a label without hasNote.
+    await expect(openRequestTexts(await seal({ v: 1, type: "text", text: "old" }), undefined, key)).rejects.toBeInstanceOf(RequestTextError);
+    await expect(openRequestTexts(await seal({ v: 1, type: "text", text: "x", field: "label" }), undefined, key)).rejects.toBeInstanceOf(RequestTextError);
+    await expect(openRequestTexts(await seal({ v: 1, type: "text", text: "x", field: "label", hasNote: "no" }), undefined, key)).rejects.toBeInstanceOf(RequestTextError);
+    // A file payload sealed with the label key.
+    const file = await seal({ v: 1, type: "file", name: "a", mime: "b", size: 0, chunkSize: 1, nonce: generateFileNonce(), field: "label", hasNote: false });
+    await expect(openRequestLabel(file, key)).rejects.toThrow(/unexpected shape/);
   });
 });

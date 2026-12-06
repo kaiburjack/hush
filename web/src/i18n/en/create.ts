@@ -38,6 +38,7 @@ export const create = {
   "create.submitUploading": "Uploading…",
   "create.tooBig": "This secret is {size} once encrypted; the limit is {max}. Share it as a file instead.",
   "create.tooBigSignIn": "This secret is {size} once encrypted; the limit is {max}. Share it as a file instead, or sign in to share secrets up to {signedIn}.",
+  "create.outcomeUnknown": "The server couldn't confirm whether the link was created. No link was shown, so nothing can be opened with it: create it again.",
   "create.notRestricted": "The server didn't restrict this secret to the recipient, so it was deleted again. Nothing was shared.",
   "create.uploadUnfinished": "The upload didn't finish",
   "create.uploadUnfinishedBody": "Your file is encrypted and its link is reserved. Retry the upload to finish; nothing is encrypted twice.",

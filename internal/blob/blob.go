@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -47,11 +48,12 @@ type Store interface {
 	// Remove deletes a scanned file.
 	Remove(ctx context.Context, e Entry) error
 	// Migrate moves a legacy file to its keyed name with the given expiry
-	// (a no-op if it is already gone).
-	Migrate(ctx context.Context, e Entry, expires time.Time) error
-	// Match returns a lookup from a scanned file to the ID among ids that
-	// it belongs to ("" for none).
-	Match(ids []string) func(Entry) string
+	// (a no-op if it is already gone). Afterwards it calls gone (when not
+	// nil): if that reports the file's record certainly gone, the record
+	// was deleted during the move (its Delete may have run before the keyed
+	// copy existed), so the keyed copy is removed again rather than
+	// outliving the record.
+	Migrate(ctx context.Context, e Entry, expires time.Time, gone func(context.Context) bool) error
 	// Check verifies the store is usable (health checks): the directory is
 	// writable, or the bucket exists and is reachable.
 	Check(ctx context.Context) error
@@ -194,7 +196,7 @@ func (k *keyed) Remove(ctx context.Context, e Entry) error {
 	return scrub(k.b.remove(ctx, e.name), e.name)
 }
 
-func (k *keyed) Migrate(ctx context.Context, e Entry, expires time.Time) error {
+func (k *keyed) Migrate(ctx context.Context, e Entry, expires time.Time, gone func(context.Context) bool) error {
 	if e.LegacyID == "" || e.name != e.LegacyID {
 		return errors.New("blob: migrate of a file that is not legacy-named")
 	}
@@ -205,17 +207,15 @@ func (k *keyed) Migrate(ctx context.Context, e Entry, expires time.Time) error {
 	if expires.IsZero() {
 		return errors.New("blob: migrate without an expiry")
 	}
-	return scrub(k.b.adopt(ctx, e.LegacyID, name, expires, e.Size), name, e.LegacyID)
-}
-
-func (k *keyed) Match(ids []string) func(Entry) string {
-	byName := make(map[string]string, 2*len(ids))
-	for _, id := range ids {
-		if name, err := k.name(id); err == nil {
-			byName[name], byName[id] = id, id
-		}
+	if err := k.b.adopt(ctx, e.LegacyID, name, expires, e.Size); err != nil {
+		return scrub(err, name, e.LegacyID)
 	}
-	return func(e Entry) string { return byName[e.name] }
+	// S3 copies, so a Delete that ran during the copy removed the legacy
+	// object and a keyed one that did not exist yet.
+	if gone == nil || !gone(ctx) {
+		return nil
+	}
+	return scrub(errors.Join(k.b.remove(ctx, name), k.b.remove(ctx, e.LegacyID)), name, e.LegacyID)
 }
 
 func (k *keyed) Check(ctx context.Context) error { return k.b.check(ctx) }
@@ -268,13 +268,17 @@ type Disk struct {
 	dir string
 }
 
-type diskFS struct{ dir string }
+type diskFS struct {
+	dir string
+	// syncDir makes the renames in dir durable (syncDir; tests replace it).
+	syncDir func(dir string) error
+}
 
 func NewDisk(dir string, n *Namer) (*Disk, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Disk{keyed: keyed{b: &diskFS{dir: dir}, n: n}, dir: dir}, nil
+	return &Disk{keyed: keyed{b: &diskFS{dir: dir, syncDir: syncDir}, n: n}, dir: dir}, nil
 }
 
 // exactCopy errors if the stream is shorter or longer than declared.
@@ -320,7 +324,14 @@ func (d *diskFS) put(_ context.Context, name string, r io.Reader, size int64, ex
 	if err := os.Chtimes(tmp.Name(), time.Time{}, expires); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), d.path(name))
+	if err := os.Rename(tmp.Name(), d.path(name)); err != nil {
+		return err
+	}
+	// The rename is a change to the directory: synced before the upload
+	// is answered (and its secret becomes ready), so a power loss cannot
+	// lose the file of a ready secret, as SQLite's synchronous=FULL keeps
+	// its record. One more fsync per upload, after the file's own.
+	return d.syncDir(d.dir)
 }
 
 func (d *diskFS) get(_ context.Context, name string) (io.ReadCloser, int64, error) {
@@ -401,7 +412,10 @@ func (d *diskFS) adopt(_ context.Context, legacy, name string, expires time.Time
 	if errors.Is(err, os.ErrNotExist) { // deleted or migrated meanwhile
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return d.syncDir(d.dir)
 }
 
 // check verifies that the directory exists and is writable.
@@ -477,13 +491,127 @@ func expiresMeta(t time.Time) map[string]string {
 
 func noSuchKey(err error) bool { return minio.ToErrorResponse(err).Code == "NoSuchKey" }
 
+// put streams r to the object. r is read only during the call: minio-go
+// reads multipart parts itself, but hands a single-part body to the HTTP
+// transport, which may still be reading it when an early error answer has
+// made PutObject return (and would read on). The caller owns r again once
+// put returns (the upload handler then inspects the request body's state),
+// so the reader is closed first: a read still running is waited for, and
+// later ones fail.
 func (s *s3Objects) put(ctx context.Context, name string, r io.Reader, size int64, expires time.Time) error {
-	pr, pw := io.Pipe()
-	go func() { pw.CloseWithError(exactCopy(pw, r, size)) }()
-	_, err := s.c.PutObject(ctx, s.bucket, s.prefix+name, pr, size,
+	er := &exactReader{r: r, left: size}
+	g := &gatedReader{r: er}
+	_, err := s.c.PutObject(ctx, s.bucket, s.prefix+name, g, size,
 		minio.PutObjectOptions{ContentType: "application/octet-stream", PartSize: s3PartSize, UserMetadata: expiresMeta(expires)})
-	_ = pr.CloseWithError(err) // always returns nil; unblocks the copying goroutine
+	if err == nil {
+		// Stored: also make sure nothing followed the declared size (a
+		// consumer that stops reading at size never asked).
+		err = g.finish()
+		if err != nil {
+			_ = s.remove(context.WithoutCancel(ctx), name) // best effort: the sweep removes a leftover
+		}
+	}
+	g.close()
 	return err
+}
+
+// exactReader yields exactly left bytes of r. A stream that ends early
+// fails with an error; one that goes on beyond left fails before its last
+// byte is handed out (0 bytes and the error), so no consumer can complete
+// an object from it.
+type exactReader struct {
+	r      io.Reader
+	left   int64
+	size   int64 // bytes delivered so far
+	probed bool  // the end of r was checked
+	err    error
+}
+
+func (e *exactReader) Read(p []byte) (int, error) {
+	if e.err != nil {
+		return 0, e.err
+	}
+	if e.left == 0 {
+		if err := e.probe(); err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > e.left {
+		p = p[:e.left]
+	}
+	n, err := e.r.Read(p)
+	e.left -= int64(n)
+	e.size += int64(n)
+	if e.left == 0 {
+		if perr := e.probe(); perr != nil {
+			return 0, perr
+		}
+		return n, nil
+	}
+	if errors.Is(err, io.EOF) {
+		e.err = fmt.Errorf("short upload: got %d of %d bytes", e.size, e.size+e.left)
+		return n, e.err
+	}
+	if err != nil {
+		e.err = err
+	}
+	return n, err
+}
+
+// probe checks that r has nothing beyond the declared size.
+func (e *exactReader) probe() error {
+	if e.probed {
+		return e.err
+	}
+	e.probed = true
+	var one [1]byte
+	for {
+		m, err := e.r.Read(one[:])
+		if m > 0 {
+			e.err = errors.New("upload larger than declared size")
+			return e.err
+		}
+		if err != nil {
+			return nil //nolint:nilerr // EOF, or a failure after every declared byte arrived: nothing is missing (as exactCopy)
+		}
+	}
+}
+
+// errReaderClosed: a read after put returned.
+var errReaderClosed = errors.New("blob: read after the upload ended")
+
+// gatedReader serialises reads with close: after close, which waits for a
+// read in progress, every read fails.
+type gatedReader struct {
+	mu     sync.Mutex
+	r      *exactReader
+	closed bool
+}
+
+func (g *gatedReader) Read(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return 0, errReaderClosed
+	}
+	return g.r.Read(p)
+}
+
+// finish checks the end of the stream, unless the consumer already did.
+func (g *gatedReader) finish() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.r.left > 0 {
+		return fmt.Errorf("short upload: got %d of %d bytes", g.r.size, g.r.size+g.r.left)
+	}
+	return g.r.probe()
+}
+
+func (g *gatedReader) close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closed = true
 }
 
 func (s *s3Objects) get(ctx context.Context, name string) (io.ReadCloser, int64, error) {

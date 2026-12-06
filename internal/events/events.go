@@ -24,7 +24,7 @@ const (
 	RequestCancelled   Type = "request.cancelled"
 	RequestExpired     Type = "request.expired"
 	// RequestReopened: a file reply did not finish uploading within
-	// requests.reply_upload_window; the reply was deleted and the request
+	// limits.upload_window (or was deleted); the reply is gone and the request
 	// accepts responses again.
 	RequestReopened Type = "request.reopened"
 	AuthLogin       Type = "auth.login"
@@ -105,15 +105,39 @@ func Clip(s string, n int) string {
 
 // RedactPath replaces secret and request IDs in an API path with their
 // fingerprints, e.g. /api/secrets/<id>/open -> /api/secrets/~3f2a.../open.
+// Empty and "." segments are skipped when matching (so /api/secrets//<id>
+// is redacted too), and every ID-shaped segment (idLen base64url
+// characters, the shape of every secret and request ID) is redacted
+// wherever it appears, so no spelling of a path leaks a raw ID.
 func RedactPath(p string) string {
 	segs := strings.Split(p, "/")
-	for i := 0; i+1 < len(segs); i++ {
-		if (segs[i] == "secrets" || segs[i] == "requests") && i >= 1 &&
-			(segs[i-1] == "api" || (segs[i-1] == "me" && i >= 2 && segs[i-2] == "api")) && segs[i+1] != "" {
-			segs[i+1] = "~" + Fingerprint(segs[i+1])
+	var prev [2]string // the last two meaningful segments
+	for i, seg := range segs {
+		if seg == "" || seg == "." {
+			continue
+		}
+		afterCollection := (prev[1] == "secrets" || prev[1] == "requests") && (prev[0] == "api" || prev[0] == "me")
+		prev[0], prev[1] = prev[1], seg
+		if (afterCollection && seg != "..") || idShaped(seg) {
+			segs[i] = "~" + Fingerprint(seg)
 		}
 	}
 	return strings.Join(segs, "/")
+}
+
+// idLen is the length of a secret or request ID (128 bits, base64url).
+const idLen = 22
+
+func idShaped(s string) bool {
+	if len(s) != idLen {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // Sanitize returns e as it may leave the process: raw IDs replaced by

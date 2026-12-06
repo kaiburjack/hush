@@ -59,18 +59,34 @@ var b64Strict = base64.RawURLEncoding.Strict()
 // padding, no whitespace anywhere, and canonical (the spare bits of the
 // last character are zero, so every byte string has exactly one encoding).
 // Go's decoder alone would skip embedded CR/LF.
+//
+// Go's decoder rejects every other byte outside the alphabet (padding
+// included, as the encoding has none), so the only extra check is a
+// vectorised search for CR and LF: a per-byte alphabet test would cost more
+// than the decode itself on large envelopes (its branches mispredict on
+// random data). The per-byte scan runs only on failure, for the message.
 func DecodeB64Strict(s string) ([]byte, error) {
+	if strings.IndexByte(s, '\n') < 0 && strings.IndexByte(s, '\r') < 0 {
+		if b, err := b64Strict.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	if i := invalidB64Char(s); i >= 0 {
+		return nil, fmt.Errorf("invalid base64url character at offset %d", i)
+	}
+	return nil, errors.New("invalid base64url (wrong length or non-canonical)")
+}
+
+// invalidB64Char returns the offset of the first byte of s outside the
+// base64url alphabet, or -1.
+func invalidB64Char(s string) int {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if !('A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '-' || c == '_') {
-			return nil, fmt.Errorf("invalid base64url character at offset %d", i)
+			return i
 		}
 	}
-	b, err := b64Strict.DecodeString(s)
-	if err != nil {
-		return nil, errors.New("invalid base64url (wrong length or non-canonical)")
-	}
-	return b, nil
+	return -1
 }
 
 // DecodeB64 is DecodeB64Strict (kept for existing callers).

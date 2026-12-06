@@ -6,7 +6,18 @@ import { expect, test } from "@playwright/test";
 import { b64uDecode, b64uEncode } from "../src/crypto/encoding";
 import { generateLinkKey, openEnvelope, sealEnvelope, type FilePayload } from "../src/crypto/envelope";
 import { decryptFileStream, encryptFile, generateFileNonce } from "../src/crypto/file";
-import { createResponseKey, generateRequestKeyPair, openLabel, publicKeyFingerprint, recoverResponseKey, sealLabel } from "../src/crypto/request";
+import {
+  createResponseKey,
+  deriveReplyMac,
+  deriveReplyToken,
+  deriveReplyVerifier,
+  generateRequestKeyPair,
+  openRequestTexts,
+  publicKeyFingerprint,
+  recoverResponseKey,
+  sealRequestTexts,
+  verifyReplyMac,
+} from "../src/crypto/request";
 import { OPEN } from "./fixtures";
 
 const BASE = OPEN;
@@ -111,22 +122,26 @@ test.describe("API + crypto against a live server", () => {
   test("secret request: hybrid P-256 + ML-KEM-768 response collected by the requester", async () => {
     const kp = await generateRequestKeyPair();
     const fp = await publicKeyFingerprint(kp.publicKey);
-    const label = await sealLabel("API key please");
-    const cr = await call("POST", "/api/requests", { publicKey: b64uEncode(kp.publicKey), label: label.ciphertext, expiresIn: 86400, responseExpiresIn: 3600 });
+    const label = await sealRequestTexts("API key please", "");
+    const cr = await call("POST", "/api/requests", {
+      publicKey: b64uEncode(kp.publicKey), replyVerifier: await deriveReplyVerifier(label.labelKey), label: label.label, expiresIn: 86400, responseExpiresIn: 3600,
+    });
     expect(cr.status).toBe(201);
-    // Responder: pin the public key, read the label.
-    const pub = await call("GET", `/api/requests/${cr.json.id}`);
-    expect(pub.json.label).toBe(label.ciphertext);
+    // Responder: with the reply token from the link's label key, pin the public key, read the label.
+    const auth = { "X-Reply-Token": await deriveReplyToken(label.labelKey) };
+    const pub = await call("GET", `/api/requests/${cr.json.id}`, undefined, auth);
+    expect(pub.json.label).toBe(label.label);
     expect(pub.json.requestedBy).toBeNull();
     expect(b64uDecode(pub.json.publicKey).length).toBe(1250);
     expect(await publicKeyFingerprint(b64uDecode(pub.json.publicKey))).toBe(fp);
-    expect(await openLabel(pub.json.label, label.labelKey!)).toBe("API key please");
+    expect(await openRequestTexts(pub.json.label, pub.json.note, label.labelKey)).toEqual({ label: "API key please", note: "" });
     const { linkKey, responseKeyMaterial } = await createResponseKey(cr.json.id, b64uDecode(pub.json.publicKey));
-    const { envelope } = await sealEnvelope({ v: 1, type: "text", text: "sk-live-123" }, linkKey);
+    const replyMac = await deriveReplyMac(label.labelKey, cr.json.id, responseKeyMaterial);
+    const { envelope } = await sealEnvelope({ v: 1, type: "text", text: "sk-live-123", replyMac }, linkKey);
     const rr = await call("POST", `/api/requests/${cr.json.id}/response`, {
       ciphertext: b64uEncode(envelope), ephemeralPublicKey: b64uEncode(responseKeyMaterial), hasFile: false, fileSize: 0,
       keyVersion: pub.json.keyVersion, // from the same fetch that supplied the public key
-    });
+    }, auth);
     expect(rr.status).toBe(201);
     // Requester
     const resp = await call("GET", `/api/requests/${cr.json.id}/response`, undefined, { "X-Request-Token": cr.json.manageToken });
@@ -135,17 +150,54 @@ test.describe("API + crypto against a live server", () => {
     const k = await recoverResponseKey(cr.json.id, kp.ecPrivateKeyPkcs8, kp.pqSeed, b64uDecode(resp.json.ephemeralPublicKey));
     const o = await call("POST", `/api/secrets/${resp.json.secretId}/open`);
     const { payload } = await openEnvelope(b64uDecode(o.json.ciphertext), k);
-    expect(payload).toEqual({ v: 1, type: "text", text: "sk-live-123" });
+    expect(payload).toEqual({ v: 1, type: "text", text: "sk-live-123", replyMac });
+    await verifyReplyMac(label.labelKey, cr.json.id, b64uDecode(resp.json.ephemeralPublicKey), payload.replyMac);
+  });
+
+  test("secret request: without the reply token the request is unknown, and a reply is refused", async () => {
+    const kp = await generateRequestKeyPair();
+    const label = await sealRequestTexts("only for the link holder", "");
+    const cr = await call("POST", "/api/requests", {
+      publicKey: b64uEncode(kp.publicKey), replyVerifier: await deriveReplyVerifier(label.labelKey), label: label.label, expiresIn: 86400, responseExpiresIn: 3600,
+    });
+    expect(cr.status).toBe(201);
+    // Someone who learned only the ID (a log, a Referer): every answer is the unknown request's.
+    const unknown = await call("GET", "/api/requests/AAAAAAAAAAAAAAAAAAAAAA");
+    const otherToken = await deriveReplyToken(generateLinkKey());
+    for (const headers of [{}, { "X-Reply-Token": otherToken }, { "X-Reply-Token": "" }] as Record<string, string>[]) {
+      const g = await call("GET", `/api/requests/${cr.json.id}`, undefined, headers);
+      expect(g).toEqual({ status: 404, json: unknown.json });
+    }
+    // Nor does the token work in the URL.
+    const q = await call("GET", `/api/requests/${cr.json.id}?replyToken=${await deriveReplyToken(label.labelKey)}`);
+    expect(q.status).toBe(404);
+    // A forged reply (the public key from elsewhere) is refused the same way.
+    const { linkKey, responseKeyMaterial } = await createResponseKey(cr.json.id, kp.publicKey);
+    const { envelope } = await sealEnvelope({ v: 1, type: "text", text: "attacker-chosen" }, linkKey);
+    const body = { ciphertext: b64uEncode(envelope), ephemeralPublicKey: b64uEncode(responseKeyMaterial), hasFile: false, fileSize: 0, keyVersion: 1 };
+    for (const headers of [{}, { "X-Reply-Token": otherToken }] as Record<string, string>[]) {
+      const r = await call("POST", `/api/requests/${cr.json.id}/response`, body, headers);
+      expect(r.status).toBe(404);
+      expect(r.json.code).toBe("not_found");
+    }
+    // Nothing arrived; the real responder still can reply.
+    const st = await call("GET", `/api/requests/${cr.json.id}/response`, undefined, { "X-Request-Token": cr.json.manageToken });
+    expect(st.json.status).toBe("open");
+    const ok = await call("POST", `/api/requests/${cr.json.id}/response`, body, { "X-Reply-Token": await deriveReplyToken(label.labelKey) });
+    expect(ok.status).toBe(201);
   });
 
   test("secret request: a tampered ML-KEM ciphertext is stored but the reply can't be opened", async () => {
     const kp = await generateRequestKeyPair();
-    const cr = await call("POST", "/api/requests", { publicKey: b64uEncode(kp.publicKey), label: "", expiresIn: 86400, responseExpiresIn: 3600 });
+    const lk = generateLinkKey();
+    const cr = await call("POST", "/api/requests", { publicKey: b64uEncode(kp.publicKey), replyVerifier: await deriveReplyVerifier(lk), label: "", expiresIn: 86400, responseExpiresIn: 3600 });
     const { linkKey, responseKeyMaterial } = await createResponseKey(cr.json.id, kp.publicKey);
     const { envelope } = await sealEnvelope({ v: 1, type: "text", text: "never seen" }, linkKey);
     const tampered = responseKeyMaterial.slice();
     tampered[1000]! ^= 0x10; // inside the ML-KEM ciphertext: the server can't (and shouldn't) notice
-    const rr = await call("POST", `/api/requests/${cr.json.id}/response`, { ciphertext: b64uEncode(envelope), ephemeralPublicKey: b64uEncode(tampered), hasFile: false, fileSize: 0, keyVersion: 1 });
+    const rr = await call("POST", `/api/requests/${cr.json.id}/response`, { ciphertext: b64uEncode(envelope), ephemeralPublicKey: b64uEncode(tampered), hasFile: false, fileSize: 0, keyVersion: 1 }, {
+      "X-Reply-Token": await deriveReplyToken(lk),
+    });
     expect(rr.status).toBe(201);
     const resp = await call("GET", `/api/requests/${cr.json.id}/response`, undefined, { "X-Request-Token": cr.json.manageToken });
     const k = await recoverResponseKey(cr.json.id, kp.ecPrivateKeyPkcs8, kp.pqSeed, b64uDecode(resp.json.ephemeralPublicKey));
@@ -164,10 +216,13 @@ test.describe("API + crypto against a live server", () => {
       ["P-256 off curve", (() => { const b = pub.slice(); b[65]! ^= 1; return b; })()],
       ["ML-KEM modulus", (() => { const b = pub.slice(); b[66] = 0xff; b[67] = 0xff; return b; })()],
     ];
-    const cr = await call("POST", "/api/requests", { publicKey: b64uEncode(pub), label: "", expiresIn: 86400, responseExpiresIn: 3600 });
+    const lk = generateLinkKey();
+    const replyVerifier = await deriveReplyVerifier(lk);
+    const auth = { "X-Reply-Token": await deriveReplyToken(lk) };
+    const cr = await call("POST", "/api/requests", { publicKey: b64uEncode(pub), replyVerifier, label: "", expiresIn: 86400, responseExpiresIn: 3600 });
     expect(cr.status).toBe(201);
     for (const [name, bad] of badKeys) {
-      const c = await call("POST", "/api/requests", { publicKey: b64uEncode(bad), label: "", expiresIn: 86400, responseExpiresIn: 3600 });
+      const c = await call("POST", "/api/requests", { publicKey: b64uEncode(bad), replyVerifier, label: "", expiresIn: 86400, responseExpiresIn: 3600 });
       expect(c.status, `create ${name}`).toBe(400);
       const put = await call("PUT", `/api/requests/${cr.json.id}/key`, { publicKey: b64uEncode(bad) }, { "X-Request-Token": cr.json.manageToken });
       expect(put.status, `PUT key ${name}`).toBe(400);
@@ -179,7 +234,7 @@ test.describe("API + crypto against a live server", () => {
       ["version 1", Uint8Array.of(1, ...responseKeyMaterial.slice(1))],
       ["truncated", responseKeyMaterial.slice(0, -1)],
     ] as const) {
-      const r = await call("POST", `/api/requests/${cr.json.id}/response`, { ciphertext: b64uEncode(envelope), ephemeralPublicKey: b64uEncode(bad), hasFile: false, fileSize: 0, keyVersion: 1 });
+      const r = await call("POST", `/api/requests/${cr.json.id}/response`, { ciphertext: b64uEncode(envelope), ephemeralPublicKey: b64uEncode(bad), hasFile: false, fileSize: 0, keyVersion: 1 }, auth);
       expect(r.status, `respond ${name}`).toBe(400);
     }
     const st = await call("GET", `/api/requests/${cr.json.id}/response`, undefined, { "X-Request-Token": cr.json.manageToken });

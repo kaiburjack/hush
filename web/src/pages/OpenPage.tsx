@@ -4,7 +4,7 @@ import { SecretOpener } from "../components/SecretOpener";
 import { PageHeader, NeedsCrypto } from "../components/ui";
 import type { Bytes } from "../crypto/encoding";
 import { useI18n } from "../i18n/react";
-import { keyFromFragment, useSecretFragment } from "../lib/fragment";
+import { forgetFragment, keyFromFragment, useSecretFragment } from "../lib/fragment";
 
 const keyFromHash = (hash: string): Bytes | null => keyFromFragment(hash.replace(/^#/, ""));
 
@@ -26,6 +26,8 @@ function OpenPageBody() {
   const hash = useSecretFragment(validKey);
   const linkKey = useMemo(() => keyFromHash(hash), [hash]);
   const malformedHash = hash.length > 0 && !linkKey;
+  // This page's own path, captured while it is shown: an open can finish after the user left.
+  const path = window.location.pathname;
 
   return (
     <div className="page">
@@ -35,7 +37,9 @@ function OpenPageBody() {
           {t("openPage.badKey")}
         </p>
       )}
-      <SecretOpener key={id} secretId={id} linkKey={linkKey} />
+      {/* The stored copy of the key goes once it can't open anything any more (one-time secret
+          handed out, or gone); what this tab holds in memory is enough to come back to it. */}
+      <SecretOpener key={id} secretId={id} linkKey={linkKey} onKeySpent={() => forgetFragment(path)} />
     </div>
   );
 }

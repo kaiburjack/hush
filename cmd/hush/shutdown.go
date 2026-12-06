@@ -161,7 +161,7 @@ func (a *app) shutdown(o runOpts, errc <-chan error) int {
 	}()
 
 	// Phase 0: /readyz answers 503 (load balancers stop routing here);
-	// /healthz stays 200 so orchestrators don't restart us.
+	// /livez stays 200 so orchestrators don't restart us.
 	a.srv.SetNotReady()
 	a.log.Info("shutdown phase 0: not ready", "budget", h.ShutdownTimeout.D())
 
