@@ -130,7 +130,7 @@ func loadPublicFiles(static fs.FS) (map[string]*staticAsset, error) {
 			return err
 		case d.IsDir() && p == "assets":
 			return fs.SkipDir
-		case d.IsDir() || p == "index.html":
+		case d.IsDir() || p == "index.html" || p == prerenderFile: // the server's own input
 			return nil
 		}
 		b, err := fs.ReadFile(static, p)

@@ -7,7 +7,7 @@
 import type { Page } from "@playwright/test";
 import { OPEN, createSecret, expect, openFresh, test, testBytes } from "./fixtures";
 import { CLS_BUDGET, layoutShifts, recordLayoutShifts } from "./layout-shift";
-import { apiError, hang, patchConfig, shortTimeouts } from "./route-helpers";
+import { apiError, hang, patchConfig, plainShell, shortTimeouts } from "./route-helpers";
 import { checkScreen } from "./screen-checks";
 
 const touch = () => !!test.info().project.use.hasTouch;
@@ -45,6 +45,8 @@ test.beforeEach(async ({ page }) => {
 
 test.describe("automatic retries (idempotent GETs only)", () => {
   test("a 503 on /api/config is retried and the app loads", async ({ page }) => {
+    // Pages from Hush carry the config; a separately hosted UI loads it.
+    await plainShell(page);
     let n = 0;
     await page.route("**/api/config", async (route) => {
       if (++n === 1) return apiError(503, "unavailable", { "Retry-After": "1" })(route);

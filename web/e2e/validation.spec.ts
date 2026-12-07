@@ -4,6 +4,7 @@
  */
 import type { Page, Route } from "@playwright/test";
 import { OPEN, SSO, createSecret, expect, login, openFresh, test, testBytes, uniqueEmail } from "./fixtures";
+import { plainShell } from "./route-helpers";
 
 /** Rewrites the JSON answer of the real `open` call. */
 async function tamperOpen(page: Page, change: (body: Record<string, unknown>) => Record<string, unknown>) {
@@ -148,6 +149,8 @@ test.describe("unexpected server answers (W5 item 8)", () => {
   });
 
   test("a proxy's HTML page instead of the config shows an error with a retry", async ({ page }) => {
+    // Pages from Hush carry the config; a separately hosted UI loads it.
+    await plainShell(page);
     let broken = true;
     await page.route("**/api/config", (route) =>
       broken ? route.fulfill({ status: 200, contentType: "text/html", body: "<html>Sign in to the proxy</html>" }) : route.continue(),

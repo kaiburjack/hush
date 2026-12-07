@@ -729,7 +729,7 @@ everything that is safe to store and nothing else:
 | Path | Cache policy |
 |---|---|
 | `/assets/*` | `public, max-age=31536000, immutable` (file names are content hashes) |
-| `/`, `/index.html`, `/receipt`, `/request`, `/dashboard`, `/receipts`, `/help` (the ID-free pages) | `http.html_cache_control`, default `no-cache`: stored, revalidated by ETag (304). With `http.html_cdn_max_age: 5m` the edge may serve it for 5 minutes without asking (`CDN-Cache-Control`, `Surrogate-Control`); after a deploy, purge or wait that long. |
+| `/`, `/index.html`, `/receipt`, `/request`, `/dashboard`, `/receipts`, `/help` (the ID-free pages) | `http.html_cache_control`, default `no-cache`: stored, revalidated by ETag (304). With `http.html_cdn_max_age: 5m` the edge may serve it for 5 minutes without asking (`CDN-Cache-Control`, `Surrogate-Control`); after a deploy, purge or wait that long. With accounts (`auth.enabled`), `private, no-cache` instead (see below). |
 | `/s/…`, `/r/…`, `/inbox/…`, any other path (it may carry an ID) | `private, no-cache` (`no-store` if `html_cache_control` has it), plus `CDN-Cache-Control: no-store` and `Surrogate-Control: no-store`, always (see below) |
 | `/favicon.svg` | `public, no-cache` |
 | `/branding/*` | `immutable` for the `?v=<hash>` URLs Hush emits, else `public, no-cache` (or `theme.assets_max_age`) |
@@ -743,6 +743,17 @@ and errors, whatever `http.html_cache_control` and `http.html_cdn_max_age` say: 
 only to the ID-free pages above. The list is an allowlist: a path that isn't on it counts as
 carrying an ID. A cache entry is keyed by the URL, so an ID would otherwise end up in the
 edge's cache keys, purge APIs and logs.
+
+**A response that depends on the request is never shared-cacheable.** Only `Accept-Encoding`
+varies a cacheable response (`Vary: Accept-Encoding`). Every header the UI and the CLI add
+(`X-Hush-Client`, `X-Upload-Token`, `X-Download-Token`, `X-Receipt-Token`, `X-Request-Token`,
+`X-Reply-Token`, `X-Request-ID`, `Authorization`) goes to `/api/` only, which is `no-store`.
+With accounts, a page depends on the session cookie: the server prerenders the signed-in top
+bar and embeds the visitor's `/api/config` (see [Fast first paint](#fast-first-paint)). Those
+pages are therefore `private, no-cache` (`no-store` stays `no-store`), with `Vary: Cookie` for the browser's
+cache and `CDN-Cache-Control: no-store` and `Surrogate-Control: no-store` for edges, which
+often ignore `Vary`. `http.html_cdn_max_age` and a shared `http.html_cache_control` then don't
+apply to pages, and Hush warns at startup if they are set.
 
 `http.html_cache_control` takes the directives `public`, `private`, `no-cache`, `no-store`,
 `max-age=N`, `s-maxage=N`, `stale-while-revalidate=N`, `stale-if-error=N`,
@@ -854,8 +865,9 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Embedder-Policy`,
 `Origin-Agent-Cluster`, `X-Permitted-Cross-Domain-Policies: none`,
 `X-DNS-Prefetch-Control: off`, a `Permissions-Policy` denying everything but
-`clipboard-write`, a strict Content-Security-Policy (no inline script, Trusted Types; non-HTML
-responses get `default-src 'none'; sandbox`) and, on HTTPS, HSTS (`http.hsts_*`). Pages also
+`clipboard-write`, a strict Content-Security-Policy (no `'unsafe-inline'`: the one inline script and
+stylesheet of a page are allowed by their hashes; Trusted Types; non-HTML responses get
+`default-src 'none'; sandbox`) and, on HTTPS, HSTS (`http.hsts_*`). Pages also
 carry `Integrity-Policy: blocked-destinations=(script)`, and every bundle tag has Subresource
 Integrity (see [Zero-downtime updates and asset hosting](#zero-downtime-updates-and-asset-hosting)). Details in
 [DESIGN §2.9](docs/DESIGN.md). Errors net/http writes before Hush sees the request (400 for a
@@ -865,6 +877,19 @@ malformed request, 431 for oversized headers) can't carry them.
 ID. A violation report includes the page URL, and on `/s/<id>`, `/r/<id>`, `/inbox/<id>` or
 `/api/…/<id>` that ID is enough to open or answer something, so those pages (and unknown paths)
 never ask the browser to send reports.
+
+### Fast first paint
+
+Each page's first view (the top bar and the page heading) is in the HTML Hush serves, so it is
+on screen as soon as the HTML arrives, before the bundle has loaded. The UI build renders it
+with the app's own components for every route and language (`web/dist/prerender.json`). Hush
+completes it for its config at startup, and for a signed-in visitor per request. A small inline
+boot script applies the visitor's language and light/dark choice before the first paint. The
+page also carries the bundle's stylesheet inline and the visitor's `/api/config`, so the app
+renders as soon as its bundle runs, drawing the same view over the prerendered one, with
+nothing moving (CLS 0). On a throttled phone profile (Slow 4G, 4× CPU) the largest paint comes
+about 100 ms after the HTML. Signed-out pages are computed once at startup, and a separately
+hosted UI keeps its plain `index.html`.
 
 ### Hosting the UI separately
 

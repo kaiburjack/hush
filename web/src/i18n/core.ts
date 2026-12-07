@@ -5,13 +5,13 @@
  * nodes for rich messages, see react.tsx).
  */
 import { de } from "./de";
+import { detectLang, LANG_KEY, type Lang } from "./detect";
 import { en } from "./en";
 
-export type Lang = "en" | "de";
+export { browserLang, detectLang, isLang, LANG_KEY, storedLang, type Lang } from "./detect";
 export const LANGS: readonly Lang[] = ["en", "de"];
 /** Each language's own name, shown in the switcher. */
 export const LANG_NAMES: Record<Lang, string> = { en: "English", de: "Deutsch" };
-export const LANG_KEY = "hush:lang";
 
 export type PluralMsg = { readonly one: string; readonly other: string };
 export type Msg = string | PluralMsg;
@@ -26,44 +26,6 @@ export type Vars<K extends MsgKey> = { [P in Placeholders<Catalog[K]>]: string |
 export type TArgs<K extends MsgKey> = [Placeholders<Catalog[K]>] extends [never] ? [] : [vars: Vars<K>];
 
 const catalogs: Record<Lang, Record<string, Msg>> = { en, de };
-
-export function isLang(v: unknown): v is Lang {
-  return v === "en" || v === "de";
-}
-
-export function storedLang(): Lang | null {
-  try {
-    const v = localStorage.getItem(LANG_KEY);
-    return isLang(v) ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-/** First supported language in the browser's preference list. */
-export function browserLang(languages?: readonly string[]): Lang | null {
-  let list = languages;
-  if (!list) {
-    try {
-      list = navigator.languages?.length ? navigator.languages : [navigator.language];
-    } catch {
-      list = [];
-    }
-  }
-  for (const l of list) {
-    const primary = (l ?? "").toLowerCase().split(/[-_]/)[0];
-    if (isLang(primary)) return primary;
-  }
-  return null;
-}
-
-/**
- * The language to use: the visitor's saved switcher choice (when the switcher is allowed), then
- * navigator.languages, then English.
- */
-export function detectLang(useSaved = true): Lang {
-  return (useSaved ? storedLang() : null) ?? browserLang() ?? "en";
-}
 
 let current: Lang = detectLang();
 const listeners = new Set<() => void>();

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { Plugin } from "vite";
+import { build as viteBuild, createServer, type Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 import { distBuildId, withBuildMeta } from "./src/lib/buildId.ts";
 import { WORDLIST_PATH, servedWordlist } from "./src/lib/wordlistSource.ts";
@@ -121,11 +121,110 @@ const preactAliases = [
   { find: /^react\/jsx-dev-runtime$/, replacement: "preact/jsx-dev-runtime" },
 ];
 
+/** dist/prerender.json: what the server needs to serve prerendered pages (src/prerender/render.tsx). */
+const PRERENDER_FILE = "prerender.json";
+
+/**
+ * The prerendered first views and their boot script (src/prerender/render.tsx,
+ * src/boot/inline.ts), written to dist/prerender.json for the server, which builds each route's
+ * page from them at startup. Not part of what a separately hosted UI serves (its index.html stays
+ * a plain shell); the server never serves the file itself.
+ */
+function prerender(): Plugin {
+  let root = "";
+  let outDir = "";
+  return {
+    name: "hush-prerender",
+    apply: "build",
+    enforce: "post",
+    configResolved(c) {
+      root = c.root;
+      outDir = resolve(c.root, c.build.outDir);
+    },
+    closeBundle: {
+      order: "post",
+      sequential: true,
+      async handler() {
+        const script = await bootScript(root);
+        const views = await renderViews(root);
+        writeFileSync(resolve(outDir, PRERENDER_FILE), JSON.stringify({ ...views, script }) + "\n");
+      },
+    },
+  };
+}
+
+/** src/boot/inline.ts as one self-contained, minified classic script. */
+async function bootScript(root: string): Promise<string> {
+  const out = await viteBuild({
+    configFile: false,
+    root,
+    logLevel: "warn",
+    build: {
+      write: false,
+      minify: true,
+      emptyOutDir: false,
+      lib: { entry: resolve(root, "src/boot/inline.ts"), formats: ["iife"], name: "hushBoot" },
+    },
+  });
+  const chunks = (Array.isArray(out) ? out : [out]).flatMap((o) => ("output" in o ? o.output : [])).filter((o) => o.type === "chunk");
+  if (chunks.length !== 1) throw new Error(`boot script: expected one chunk, got ${chunks.length}`);
+  return chunks[0]!.code.trim();
+}
+
+/** Runs src/prerender/render.tsx through Vite (TSX, the Preact aliases) in a jsdom window. */
+async function renderViews(root: string): Promise<Record<string, unknown>> {
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", { url: "https://hush.invalid/", pretendToBeVisual: true });
+  const restore = installGlobals(dom.window as unknown as Record<string, unknown>);
+  const server = await createServer({
+    configFile: false,
+    root,
+    logLevel: "warn",
+    appType: "custom",
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true, include: [] },
+    resolve: { alias: preactAliases },
+    oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
+    plugins: [wordlistAsset()],
+  });
+  try {
+    const mod = (await server.ssrLoadModule("/src/prerender/render.tsx")) as { prerenderAll: () => Record<string, unknown> };
+    return mod.prerenderAll();
+  } finally {
+    await server.close();
+    restore();
+    dom.window.close();
+  }
+}
+
+/** The window's globals on globalThis (like Vitest's jsdom environment); returns the undo. */
+function installGlobals(win: Record<string, unknown>): () => void {
+  const g = globalThis as Record<string, unknown>;
+  const keys = new Set(Object.getOwnPropertyNames(win).filter((k) => !k.startsWith("_") && !(k in g)));
+  for (const k of ["window", "self", "document", "navigator", "location", "history", "localStorage", "sessionStorage"]) keys.add(k);
+  const saved: [string, PropertyDescriptor | undefined][] = [];
+  for (const k of keys) {
+    const v = win[k];
+    saved.push([k, Object.getOwnPropertyDescriptor(g, k)]);
+    Object.defineProperty(g, k, {
+      value: typeof v === "function" && !/^[A-Z]/.test(k) ? (v as (...a: unknown[]) => unknown).bind(win) : v,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return () => {
+    for (const [k, d] of saved.reverse()) {
+      if (d) Object.defineProperty(g, k, d);
+      else delete g[k];
+    }
+  };
+}
+
 const backend = process.env.HUSH_BACKEND ?? "http://localhost:1337";
 const proxied = ["/api", "/auth", "/branding", "/mock-oidc", "/healthz"];
 
 export default defineConfig({
-  plugins: [wordlistAsset(), subresourceIntegrity(), buildIdMeta()],
+  plugins: [wordlistAsset(), subresourceIntegrity(), buildIdMeta(), prerender()],
   resolve: { alias: preactAliases },
   oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
   build: {

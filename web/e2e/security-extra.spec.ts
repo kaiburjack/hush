@@ -1,6 +1,7 @@
 /**
  * Security properties checked across whole user sessions rather than single requests.
  */
+import { createHash } from "node:crypto";
 import type { Page, Request } from "@playwright/test";
 import { OPEN, SSO, createSecret, expect, login, openFresh, test, testBytes, uniqueEmail } from "./fixtures";
 
@@ -169,10 +170,16 @@ test.describe("response headers", () => {
     }
   });
 
-  test("the SPA shell contains no inline scripts (CSP-compatible)", async ({ request }) => {
-    const html = await (await request.get(OPEN + "/")).text();
-    const inline = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>/g)];
-    expect(inline).toEqual([]);
+  test("the SPA shell's one inline script is the boot script, allowed by its hash", async ({ request }) => {
+    const res = await request.get(OPEN + "/");
+    const html = await res.text();
+    // The embedded config is a data block (type="application/json"): never run.
+    const inline = [...html.matchAll(/<script(?![^>]*\bsrc=)([^>]*)>([\s\S]*?)<\/script>/g)].filter(
+      ([, attrs]) => !/\btype="application\/json"/.test(attrs!),
+    );
+    expect(inline).toHaveLength(1);
+    const hash = createHash("sha256").update(inline[0]![2]!).digest("base64");
+    expect(res.headers()["content-security-policy"]).toContain(`script-src 'self' 'sha256-${hash}';`);
   });
 
   test("unknown API routes are JSON 404s, not the SPA", async ({ request }) => {

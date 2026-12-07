@@ -8,6 +8,7 @@
 import { OPEN, createSecret, expect, test } from "./fixtures";
 import { NEW_BUILD, distBuild, expectNotice, markDocument, reloadedFor, requestAndWait, sameDocument, serveNewBuild } from "./build-skew";
 import { recordLayoutShifts } from "./layout-shift";
+import { plainShell } from "./route-helpers";
 
 const EN = {
   label: "What do you need?",
@@ -67,6 +68,9 @@ for (const [lang, s] of [["en", EN], ["de", DE]] as const) {
 }
 
 test("Reload reloads once per build; the reloaded page only offers it, and Dismiss hides it", async ({ page }) => {
+  // The plain shell loads /api/config: one more sighting, so the reloaded page knows of the
+  // update a minute later (with the config in the page, after two).
+  await plainShell(page);
   await serveNewBuild(page, OPEN);
   await requestAndWait(page, OPEN, OPEN, EN);
   const notice = page.getByRole("region", { name: EN.title });
@@ -95,6 +99,9 @@ test("Reload reloads once per build; the reloaded page only offers it, and Dismi
 
 test("no reload while a revealed secret is on screen", async ({ page }) => {
   const { link } = await createSecret(page, OPEN, { text: "never reloaded away" });
+  // Opening a secret takes two API calls (status, open); the plain shell's config load is the
+  // third sighting that makes the update known while the secret is on screen.
+  await plainShell(page);
   await serveNewBuild(page, OPEN);
   await page.goto(link);
   const reveal = page.getByRole("button", { name: "Reveal secret" });

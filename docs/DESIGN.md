@@ -789,7 +789,7 @@ startup, add it here and to `sandbox.FromConfig`.**
 | Response | `Cache-Control` | Validators |
 |---|---|---|
 | `/assets/*` (content-hashed) | `public, max-age=31536000, immutable` | ETag per encoding, `Vary: Accept-Encoding` (also on 304) |
-| ID-free SPA pages (`idFreePages`: `/`, `/index.html`, `/receipt`, `/request`, `/dashboard`, `/receipts`, `/help`) | `http.html_cache_control`, default `no-cache` (+ `CDN-Cache-Control`/`Surrogate-Control: max-age=N` with `http.html_cdn_max_age`) | ETag |
+| ID-free SPA pages (`idFreePages`: `/`, `/index.html`, `/receipt`, `/request`, `/dashboard`, `/receipts`, `/help`) | `http.html_cache_control`, default `no-cache` (+ `CDN-Cache-Control`/`Surrogate-Control: max-age=N` with `http.html_cdn_max_age`). With accounts the prerendered page depends on the session (top bar, embedded `/api/config`): `private, no-cache` (`no-store` kept), `Vary: Cookie`, both CDN headers `no-store` | ETag (signed-out pages) |
 | Every other path: `/s/<id>`, `/r/<id>`, `/inbox/<id>`, unknown pages, API, redirects, errors | `private, no-cache` unless already `no-store`; always `CDN-Cache-Control: no-store`, `Surrogate-Control: no-store` | ETag (pages) |
 | Other embedded files (`/favicon.svg`, `/config.json`) | `public, no-cache` | ETag |
 | `/branding/*?v=<current hash>` | `public, max-age=31536000, immutable` | ETag |
@@ -827,8 +827,9 @@ Every response: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `http.hsts_include_subdomains: false`, `preload` with `http.hsts_preload`) is sent only for an
 https `public_url` on requests that arrived over TLS or from a trusted proxy reporting https.
 
-CSP: the SPA shell gets `default-src 'self'; script-src 'self'; style-src 'self'` (+ hashes of any
-inline `<style>`; never `'unsafe-inline'`; + `http.assets_url`'s origin in `script-src`,
+CSP: the SPA shell gets `default-src 'self'; script-src 'self'; style-src 'self'` (+ the hash of
+a prerendered page's boot script in `script-src` and of any inline `<style>`, such as its inlined
+bundle stylesheet, in `style-src` (internal/server/prerender.go); never `'unsafe-inline'`; + `http.assets_url`'s origin in `script-src`,
 `style-src` and `connect-src` only, §2.12), `img-src 'self' data: blob:` (+ external logo/favicon
 hosts), `connect-src 'self'`, `font-src 'self'`, `object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
 `form-action 'self'` (+ the OIDC issuer's origin), `require-trusted-types-for 'script';

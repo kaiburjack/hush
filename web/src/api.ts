@@ -639,11 +639,35 @@ async function readRuntimeConfigOnce(): Promise<void> {
 }
 
 /**
+ * The config a prerendered page carries (internal/server/prerender.go): the server that rendered
+ * the page is the API, so it also settles the runtime config (same origin). Taken once: "Try
+ * again" and later loads ask the server.
+ */
+function takeEmbeddedConfig(): unknown {
+  if (typeof document === "undefined") return undefined;
+  const el = document.getElementById("hush-config");
+  if (!(el instanceof HTMLScriptElement) || el.type !== "application/json") return undefined;
+  el.remove();
+  try {
+    return JSON.parse(el.text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * /api/config, after the runtime config. Until /config.json has been read, the same-origin
  * request starts alongside it, so the default (embedded) UI pays no extra round trip; it is
- * dropped when the file names another API origin.
+ * dropped when the file names another API origin. A prerendered page has it already.
  */
 async function loadConfig(): Promise<AppConfig> {
+  const embedded = takeEmbeddedConfig();
+  if (embedded !== undefined && !runtimeReady && !apiBase()) {
+    const cfg = validateConfig<AppConfig>(embedded);
+    runtimeLoad = Promise.resolve();
+    runtimeReady = true;
+    return cfg;
+  }
   let early: Promise<unknown> | null = null;
   const ac = new AbortController();
   if (!runtimeReady && !apiBase()) {

@@ -16,27 +16,34 @@ function HelpOrNotFound() {
   return useConfig().ui.helpPage ? <HelpPage /> : <NotFoundPage />;
 }
 
+/** The pages, below a router (BrowserRouter in the app, MemoryRouter in the build's prerender). */
+export function AppRoutes() {
+  return (
+    <Routes>
+      <Route element={<Layout />}>
+        <Route index element={<CreatePage />} />
+        <Route path="s/:id" element={<OpenPage />} />
+        <Route path="receipt" element={<ReceiptPage />} />
+        <Route path="request" element={<RequestCreatePage />} />
+        <Route path="r/:id" element={<RespondPage />} />
+        <Route path="inbox/:id" element={<InboxPage />} />
+        <Route path="dashboard" element={<DashboardPage />} />
+        <Route path="receipts" element={<ReceiptsPage />} />
+        <Route path="help" element={<HelpOrNotFound />} />
+        <Route path="*" element={<NotFoundPage />} />
+      </Route>
+    </Routes>
+  );
+}
+
 export function App() {
   return (
     <ErrorBoundary>
-    <ConfigProvider>
-      <BrowserRouter>
-        <Routes>
-          <Route element={<Layout />}>
-            <Route index element={<CreatePage />} />
-            <Route path="s/:id" element={<OpenPage />} />
-            <Route path="receipt" element={<ReceiptPage />} />
-            <Route path="request" element={<RequestCreatePage />} />
-            <Route path="r/:id" element={<RespondPage />} />
-            <Route path="inbox/:id" element={<InboxPage />} />
-            <Route path="dashboard" element={<DashboardPage />} />
-            <Route path="receipts" element={<ReceiptsPage />} />
-            <Route path="help" element={<HelpOrNotFound />} />
-            <Route path="*" element={<NotFoundPage />} />
-          </Route>
-        </Routes>
-      </BrowserRouter>
-    </ConfigProvider>
+      <ConfigProvider>
+        <BrowserRouter>
+          <AppRoutes />
+        </BrowserRouter>
+      </ConfigProvider>
     </ErrorBoundary>
   );
 }

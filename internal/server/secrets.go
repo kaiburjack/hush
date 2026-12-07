@@ -60,19 +60,27 @@ func strPtr(s string) *string {
 func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 	caller := s.auth.Caller(r)
 	if caller == nil {
-		s.anonConfigOnce.Do(func() {
-			var b bytes.Buffer
-			if err := json.NewEncoder(&b).Encode(s.configDoc(nil, nil)); err != nil {
-				panic(err) // only maps, strings and numbers: cannot fail
-			}
-			s.anonConfig = b.Bytes()
-		})
 		w.Header()["Content-Type"] = ctJSONVal
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(s.anonConfig) // a failed write means the client is gone
+		_, _ = w.Write(s.anonConfigJSON()) // a failed write means the client is gone
 		return
 	}
 	writeJSON(w, http.StatusOK, s.configDoc(caller, s.auth.User(r)))
+}
+
+// anonConfigJSON is /api/config for signed-out callers, encoded once (with
+// json's HTML escaping: prerendered pages embed it in a <script> element).
+func (s *Server) anonConfigJSON() []byte {
+	s.anonConfigOnce.Do(func() { s.anonConfig = configJSON(s.configDoc(nil, nil)) })
+	return s.anonConfig
+}
+
+func configJSON(doc configResp) []byte {
+	var b bytes.Buffer
+	if err := json.NewEncoder(&b).Encode(doc); err != nil {
+		panic(err) // only maps, strings and numbers: cannot fail
+	}
+	return b.Bytes()
 }
 
 // maxSecretBytes is the envelope limit for a new secret or a request reply

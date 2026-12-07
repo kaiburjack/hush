@@ -54,6 +54,19 @@ const STRICT_HEADERS: Record<string, string> = {
 };
 
 /**
+ * STRICT_CSP with the hashes the server's own policy lists for a page's inline boot script and
+ * stylesheet (prerendered pages, internal/server/prerender.go): a hash is no 'unsafe-inline'.
+ */
+export function strictCSPFor(serverCSP: string | undefined): string {
+  const hashes = (directive: string) =>
+    (new RegExp(`(?:^|;)\\s*${directive}\\s([^;]*)`).exec(serverCSP ?? "")?.[1] ?? "").split(/\s+/).filter((s) => /^'sha(256|384|512)-/.test(s));
+  return STRICT_CSP.replace(/script-src 'self'/, ["script-src 'self'", ...hashes("script-src")].join(" ")).replace(
+    /style-src 'self'/,
+    ["style-src 'self'", ...hashes("style-src")].join(" "),
+  );
+}
+
+/**
  * Rewrites the headers of every document and asset the context loads from `origin` (API calls
  * pass through untouched, so uploads and streamed downloads behave exactly as in production).
  */
@@ -63,8 +76,9 @@ async function serveStrict(context: BrowserContext, origin: string) {
     async (route) => {
       const res = await route.fetch();
       const headers = { ...res.headers() };
+      const csp = strictCSPFor(headers["content-security-policy"]);
       for (const k of Object.keys(headers)) if (k.toLowerCase() in STRICT_HEADERS) delete headers[k];
-      await route.fulfill({ response: res, headers: { ...headers, ...STRICT_HEADERS } });
+      await route.fulfill({ response: res, headers: { ...headers, ...STRICT_HEADERS, "content-security-policy": csp } });
     },
   );
 }
@@ -79,7 +93,9 @@ test.describe("strict CSP, Trusted Types, COEP and Permissions-Policy", () => {
     const page = await strictPage(context);
     const res = await page.goto(OPEN + "/");
     const h = res!.headers();
-    expect(h["content-security-policy"]).toBe(STRICT_CSP);
+    const own = (await context.request.get(OPEN + "/")).headers()["content-security-policy"];
+    expect(h["content-security-policy"]).toBe(strictCSPFor(own));
+    expect(h["content-security-policy"], "only hashes beyond the strict policy").toMatch(/^default-src 'self'; script-src 'self' 'sha256-[\w+/=]+'; style-src 'self' 'sha256-[\w+/=]+';/);
     expect(h["cross-origin-embedder-policy"]).toBe("require-corp");
     expect(h["permissions-policy"]).toBe(STRICT_PERMISSIONS);
     await expect(page.getByRole("button", { name: "Encrypt and create link" })).toBeVisible();

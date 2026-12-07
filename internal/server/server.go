@@ -46,6 +46,8 @@ type Server struct {
 	static  fs.FS
 	index   []byte
 	indexA  *staticAsset
+	// prerender: the prerendered first views (prerender.go); nil: the plain shell.
+	prerender *prerendered
 	assets  map[string]*staticAsset
 	// buildID identifies the embedded UI bundle (X-Hush-Build, /api/config).
 	buildID string
@@ -172,6 +174,10 @@ func New(o Options) (*Server, error) {
 		}
 		s.indexA = newStaticAsset("index.html", s.index)
 		s.indexA.ctype = "text/html; charset=utf-8"
+		if s.prerender, err = s.loadPrerender(s.static, s.index); err != nil {
+			return nil, err
+		}
+		s.prerenderCacheWarning()
 		if s.public, err = loadPublicFiles(s.static); err != nil {
 			return nil, err
 		}
@@ -790,6 +796,12 @@ func (s *Server) csp() string {
 	// The asset origin serves the bundle (scripts, styles) and the passphrase
 	// word list, which the app fetch()es as data (connect-src).
 	script, connect := "'self'", "'self'"
+	if s.prerender != nil { // prerendered pages: the boot script and the inlined stylesheet
+		script += " " + s.prerender.scriptCSP
+		for _, h := range s.prerender.styleCSP {
+			style += " " + h
+		}
+	}
 	if o := s.assetsOrigin(); o != "" {
 		script += " " + o
 		style += " " + o
@@ -1263,14 +1275,21 @@ func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
 	if s.toFrontend(w, r) {
 		return
 	}
-	// The shell is identical for every user (no per-user content): on
-	// ID-free pages shared caches may store it (http.html_cache_control,
-	// html_cdn_max_age); on every other page, never.
-	if s.idFreePath(r.URL.Path) {
-		w.Header().Set("Cache-Control", s.htmlCC)
+	// For signed-out visitors the page is the same for everyone: on ID-free
+	// pages shared caches may store it (http.html_cache_control,
+	// html_cdn_max_age); on every other page, never. A signed-in visitor's
+	// prerendered page names them: private (servePrerendered).
+	idFree := s.idFreePath(r.URL.Path)
+	cc := s.idCC
+	if idFree {
+		cc = s.htmlCC
+	}
+	if s.servePrerendered(w, r, cc, idFree) {
+		return
+	}
+	w.Header().Set("Cache-Control", cc)
+	if idFree {
 		s.htmlCDNHeaders(w.Header())
-	} else {
-		w.Header().Set("Cache-Control", s.idCC)
 	}
 	s.indexA.serve(w, r, "index.html")
 }

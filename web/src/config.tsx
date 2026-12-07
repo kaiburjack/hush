@@ -3,25 +3,9 @@ import { DEFAULT_POLICY, DEFAULT_UI, api, setTimeouts, type AppConfig } from "./
 import { detectLang, getLang, setLang } from "./i18n/core";
 import { UiError, describeError } from "./i18n/errors";
 import { useI18n } from "./i18n/react";
+import { applyColors, applyThemeChoice, isColor, THEME_KEY, themeChoice, type ThemeChoice } from "./lib/theme";
 
-export type ThemeChoice = "system" | "light" | "dark";
-const THEME_KEY = "hush:theme";
-
-export function storedTheme(): ThemeChoice | null {
-  try {
-    const v = localStorage.getItem(THEME_KEY);
-    return v === "light" || v === "dark" || v === "system" ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Applies a light/dark/system choice to <html data-theme>. */
-export function applyThemeChoice(choice: ThemeChoice) {
-  const root = document.documentElement;
-  if (choice === "light" || choice === "dark") root.dataset.theme = choice;
-  else delete root.dataset.theme;
-}
+export { applyThemeChoice, storedTheme, type ThemeChoice } from "./lib/theme";
 
 export function saveThemeChoice(choice: ThemeChoice) {
   try {
@@ -49,43 +33,23 @@ export function normalizeConfig(c: AppConfig): AppConfig {
 
 const ConfigContext = createContext<AppConfig | null>(null);
 
+/** A fixed config, without loading one (the build's prerender, src/prerender/render.tsx). */
+export function StaticConfig({ config, children }: { config: AppConfig; children: ReactNode }) {
+  return <ConfigContext.Provider value={config}>{children}</ConfigContext.Provider>;
+}
+
 export function useConfig(): AppConfig {
   const c = useContext(ConfigContext);
   if (!c) throw new Error("useConfig outside ConfigProvider");
   return c;
 }
 
-function isColor(v: string | undefined | null): v is string {
-  return !!v && typeof CSS !== "undefined" && CSS.supports("color", v);
-}
-
-/** Picks black or white text for a background color using relative luminance. */
-function readableOn(color: string): string {
-  const probe = document.createElement("span");
-  probe.style.color = color;
-  document.body.appendChild(probe);
-  const rgb = getComputedStyle(probe).color.match(/[\d.]+/g)?.map(Number) ?? [0, 0, 0];
-  probe.remove();
-  const [r, g, b] = rgb.slice(0, 3).map((c) => {
-    const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-  }) as [number, number, number];
-  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return lum > 0.4 ? "#10181f" : "#ffffff";
-}
-
 /** Applies the operator's theme; resolves once a stylesheet it adds has loaded (or failed). */
 function applyTheme(cfg: AppConfig): Promise<void> {
-  const root = document.documentElement;
   const { primary, accent, mode, customCss } = cfg.theme ?? {};
-  if (isColor(primary)) {
-    root.style.setProperty("--primary", primary);
-    root.style.setProperty("--on-primary", readableOn(primary));
-  }
-  if (isColor(accent)) root.style.setProperty("--accent", accent);
+  applyColors(primary, accent);
   // A visitor's own choice wins when the switcher is enabled.
-  const own = cfg.ui.themeSwitcher ? storedTheme() : null;
-  applyThemeChoice(own ?? (mode === "light" || mode === "dark" ? mode : "system"));
+  applyThemeChoice(themeChoice(cfg.ui.themeSwitcher, mode));
 
   document.title = cfg.appName;
 
@@ -168,29 +132,49 @@ const isUiError = (e: unknown, key: string) => e instanceof UiError && e.key ===
 
 type LoadState = { status: "loading" } | { status: "error"; error: unknown } | { status: "ready"; config: AppConfig };
 
+/** Loads /api/config and applies its theme; `live()` false: stop before changing anything. */
+async function loadConfig(live: () => boolean): Promise<LoadState | null> {
+  try {
+    const config = normalizeConfig(await api.config());
+    if (!live()) return null;
+    setTimeouts(config.timeouts);
+    await applyTheme(config);
+    return { status: "ready", config };
+  } catch (error) {
+    return { status: "error", error };
+  }
+}
+
+let preloaded: LoadState | null = null;
+
+/**
+ * Loads the config before the app's first render (main.tsx, over a prerendered page): the first
+ * render then draws the finished view, without a loading state in between.
+ */
+export async function preloadConfig(): Promise<void> {
+  preloaded = await loadConfig(() => true);
+}
+
 export function ConfigProvider({ children }: { children: ReactNode }) {
   const { t } = useI18n();
-  const [state, setState] = useState<LoadState>({ status: "loading" });
+  const [state, setState] = useState<LoadState>(() => {
+    const p = preloaded;
+    preloaded = null;
+    return p ?? { status: "loading" };
+  });
   const [attempt, setAttempt] = useState(0);
+  const [preloadedFirst] = useState(() => state.status !== "loading");
 
   useEffect(() => {
+    if (attempt === 0 && preloadedFirst) return;
     let cancelled = false;
-    api.config().then(
-      async (raw) => {
-        if (cancelled) return;
-        const config = normalizeConfig(raw);
-        setTimeouts(config.timeouts);
-        await applyTheme(config);
-        if (!cancelled) setState({ status: "ready", config });
-      },
-      (e: unknown) => {
-        if (!cancelled) setState({ status: "error", error: e });
-      },
-    );
+    void loadConfig(() => !cancelled).then((s) => {
+      if (s && !cancelled) setState(s);
+    });
     return () => {
       cancelled = true;
     };
-  }, [attempt]);
+  }, [attempt, preloadedFirst]);
 
   if (state.status === "loading") {
     return (

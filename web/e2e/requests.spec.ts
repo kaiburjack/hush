@@ -92,7 +92,7 @@ test.describe("secret requests", () => {
     const nav = page.waitForResponse((r) => r.url() === OPEN + "/request" && r.request().resourceType() === "document");
     const { respondLink } = await createRequest(page, OPEN, "csp check");
     const csp = (await nav).headers()["content-security-policy"] ?? "";
-    expect(csp).toContain("script-src 'self';");
+    expect(csp).toMatch(/script-src 'self' 'sha256-[\w+/]+=*';/); // and the boot script's hash only
     expect(csp).not.toContain("wasm-unsafe-eval");
     expect(csp).not.toContain("unsafe-eval");
 

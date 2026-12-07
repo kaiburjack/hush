@@ -401,6 +401,26 @@ func (a *Auth) resolved(r *http.Request) resolved {
 // callers are never returned here.
 func (a *Auth) User(r *http.Request) *User { return a.resolved(r).user }
 
+// PageUser is the signed-in user a page is rendered for (the server's
+// prerendered first view). A top-level navigation counts even when another
+// site started it, such as a link in webmail: that page can't read the
+// response, and the page itself reads /api/config same-origin as the user
+// right after, so this reveals nothing the app doesn't show anyway. For any
+// other request it is User.
+func (a *Auth) PageUser(r *http.Request) *User {
+	if !a.cfg.Enabled {
+		return nil
+	}
+	if u := a.User(r); u != nil {
+		return u
+	}
+	h := r.Header
+	if r.Method != http.MethodGet || h.Get("Sec-Fetch-Mode") != "navigate" || h.Get("Sec-Fetch-Dest") != "document" || h.Get("Authorization") != "" {
+		return nil
+	}
+	return a.resolve(r).user
+}
+
 // Caller returns the session user or, failing that, the API-token service
 // identity. Only endpoints that API tokens may use should call it.
 func (a *Auth) Caller(r *http.Request) *User {
