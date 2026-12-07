@@ -48,7 +48,7 @@ type Server struct {
 	indexA  *staticAsset
 	// prerender: the prerendered first views (prerender.go); nil: the plain shell.
 	prerender *prerendered
-	assets  map[string]*staticAsset
+	assets    map[string]*staticAsset
 	// buildID identifies the embedded UI bundle (X-Hush-Build, /api/config).
 	buildID string
 	// htmlCC: the shell's Cache-Control on ID-free pages; idCC on every

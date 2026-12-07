@@ -49,9 +49,9 @@ func TestEncodeURIComponent(t *testing.T) {
 	t.Parallel()
 
 	for in, want := range map[string]string{
-		"/s/abc":     "%2Fs%2Fabc",
-		"a b!~*'()":  "a%20b!~*'()",
-		"ä?&=#%2F+":  "%C3%A4%3F%26%3D%23%252F%2B",
+		"/s/abc":    "%2Fs%2Fabc",
+		"a b!~*'()": "a%20b!~*'()",
+		"ä?&=#%2F+": "%C3%A4%3F%26%3D%23%252F%2B",
 		"AZaz09-_.": "AZaz09-_.",
 	} {
 		if got := encodeURIComponent(in); got != want {
@@ -171,9 +171,11 @@ func TestPrerenderBadFile(t *testing.T) {
 	t.Parallel()
 
 	for name, mut := range map[string]func(fstest.MapFS){
-		"not JSON":       func(f fstest.MapFS) { f[prerenderFile] = &fstest.MapFile{Data: []byte("{")} },
-		"unknown flag":   func(f fstest.MapFS) { replaceIn(f, prerenderFile, `"readOnly"`, `"nope"`) },
-		"bad marker":     func(f fstest.MapFS) { replaceIn(f, prerenderFile, `\u003c!--hush:end--\u003e\u003c/header\u003e`, `\u003c/header\u003e`) },
+		"not JSON":     func(f fstest.MapFS) { f[prerenderFile] = &fstest.MapFile{Data: []byte("{")} },
+		"unknown flag": func(f fstest.MapFS) { replaceIn(f, prerenderFile, `"readOnly"`, `"nope"`) },
+		"bad marker": func(f fstest.MapFS) {
+			replaceIn(f, prerenderFile, `\u003c!--hush:end--\u003e\u003c/header\u003e`, `\u003c/header\u003e`)
+		},
 		"no root":        func(f fstest.MapFS) { replaceIn(f, "index.html", `<div id="root"></div>`, `<div id="app"></div>`) },
 		"version":        func(f fstest.MapFS) { replaceIn(f, prerenderFile, `"v":1`, `"v":2`) },
 		"no catch-all":   func(f fstest.MapFS) { replaceIn(f, prerenderFile, `"pattern":"*"`, `"pattern":"/x"`) },
