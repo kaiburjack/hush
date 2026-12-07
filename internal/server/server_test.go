@@ -107,7 +107,7 @@ func newEnv(t *testing.T, mutate func(*config.Config)) *env {
 	ts.Config.Handler = srv
 	ts.Start()
 	jar, _ := cookiejar.New(nil)
-	return &env{t: t, ts: ts, srv: srv, st: st, blobs: bl, audit: buf, client: &http.Client{Jar: jar}}
+	return &env{t: t, ts: ts, srv: srv, st: st, blobs: bl, audit: buf, client: &http.Client{Transport: testTransport, Jar: jar}}
 }
 
 type resp struct {
@@ -771,7 +771,7 @@ func meWithCookie(t *testing.T, e *env, c *http.Cookie, hdr ...string) *string {
 		req.Header.Set(hdr[i], hdr[i+1])
 	}
 	var me struct{ User *struct{ Email string } }
-	fetch(t, http.DefaultClient, req).json(&me)
+	fetch(t, testClient, req).json(&me)
 	if me.User == nil {
 		return nil
 	}
@@ -879,7 +879,7 @@ func TestMockRejectsForeignRedirect(t *testing.T) {
 	form := url.Values{"email": {"a@example.com"}, "redirect_uri": {"https://evil.test/auth/callback"}, "state": {"s"}}
 	req := newRequest(t, "POST", e.ts.URL+"/mock-oidc/authorize", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if r := fetch(t, http.DefaultClient, req); r.status != 400 {
+	if r := fetch(t, testClient, req); r.status != 400 {
 		t.Fatalf("foreign redirect_uri: %d", r.status)
 	}
 }

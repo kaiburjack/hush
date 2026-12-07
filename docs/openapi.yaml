@@ -2877,7 +2877,7 @@ components:
         ui:
           type: object
           additionalProperties: false
-          required: [helpPage, themeSwitcher, languageSwitcher, hideAppName, privacyNoticeUrl, imprintUrl]
+          required: [helpPage, themeSwitcher, languageSwitcher, hideAppName, passwordGenerator, privacyNoticeUrl, imprintUrl]
           properties:
             helpPage:
               type: boolean
@@ -2887,6 +2887,11 @@ components:
               type: boolean
             hideAppName:
               type: boolean
+            passwordGenerator:
+              type: boolean
+              description: >-
+                `ui.password_generator`: the create page offers "Generate password" for the secret
+                text and the link password (generated in the browser; the server never sees it).
             privacyNoticeUrl:
               $ref: '#/components/schemas/NullableString'
             imprintUrl:

@@ -1,0 +1,651 @@
+{
+  "description": "Password generator fixtures shared by internal/passgen (Go, hush-cli) and web/src/lib/passgen.ts (vitest). Both must derive the same alphabet and entropy for every option set, refuse the same invalid ones with the same code, and turn each fixed sequence of uniform 32-bit random values into the same password, consuming exactly that sequence (Go reads each value as 4 big-endian bytes). docs/DESIGN.md §4.13.",
+  "wordlist": {
+    "path": "internal/passgen/eff_large_wordlist.txt",
+    "source": "https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt",
+    "license": "CC BY 3.0 US, Electronic Frontier Foundation",
+    "fileSha256": "addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e",
+    "wordsSha256": "abae49761b88f3f1ba31ef944bea1f61b795a3cd7e1cfb7d276ed45bf77967ba",
+    "wordsSha256Of": "the words joined by \"\\n\" (no trailing newline)",
+    "count": 7776,
+    "first": "abacus",
+    "last": "zoom"
+  },
+  "classes": {
+    "upper": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "lower": "abcdefghijklmnopqrstuvwxyz",
+    "digits": "0123456789",
+    "symbols": "!#$%&()*+,-./:;<=>?@[]^_{|}~",
+    "lookalikes": "Il1|O0o"
+  },
+  "defaults": {
+    "kind": "chars",
+    "length": 20,
+    "upper": true,
+    "lower": true,
+    "digits": true,
+    "symbols": true,
+    "avoidLookalikes": false,
+    "words": 6,
+    "separator": "-",
+    "capitalize": false,
+    "addDigit": false
+  },
+  "limits": {
+    "minLength": 8,
+    "maxLength": 128,
+    "minWords": 3,
+    "maxWords": 20,
+    "separators": [
+      "-",
+      " ",
+      ".",
+      "_",
+      ""
+    ]
+  },
+  "options": [
+    {
+      "name": "defaults",
+      "options": {
+        "kind": "chars",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&()*+,-./:;<=>?@[]^_{|}~",
+      "entropyBits": 129.68905033853216,
+      "displayBits": 129
+    },
+    {
+      "name": "8 chars, all classes, no look-alikes",
+      "options": {
+        "kind": "chars",
+        "length": 8,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": true,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!#$%&()*+,-./:;<=>?@[]^_{}~",
+      "entropyBits": 49.80630886799494,
+      "displayBits": 49
+    },
+    {
+      "name": "128 chars, all classes",
+      "options": {
+        "kind": "chars",
+        "length": 128,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&()*+,-./:;<=>?@[]^_{|}~",
+      "entropyBits": 830.9571959212658,
+      "displayBits": 830
+    },
+    {
+      "name": "16 letters",
+      "options": {
+        "kind": "chars",
+        "length": 16,
+        "upper": true,
+        "lower": true,
+        "digits": false,
+        "symbols": false,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+      "entropyBits": 91.20699146202702,
+      "displayBits": 91
+    },
+    {
+      "name": "12 digits",
+      "options": {
+        "kind": "chars",
+        "length": 12,
+        "upper": false,
+        "lower": false,
+        "digits": true,
+        "symbols": false,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "0123456789",
+      "entropyBits": 39.86313713864835,
+      "displayBits": 39
+    },
+    {
+      "name": "32 lower and digits, no look-alikes",
+      "options": {
+        "kind": "chars",
+        "length": 32,
+        "upper": false,
+        "lower": true,
+        "digits": true,
+        "symbols": false,
+        "avoidLookalikes": true,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "abcdefghijkmnpqrstuvwxyz23456789",
+      "entropyBits": 159.9998550705042,
+      "displayBits": 159
+    },
+    {
+      "name": "10 symbols",
+      "options": {
+        "kind": "chars",
+        "length": 10,
+        "upper": false,
+        "lower": false,
+        "digits": false,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "!#$%&()*+,-./:;<=>?@[]^_{|}~",
+      "entropyBits": 48.07354922057604,
+      "displayBits": 48
+    },
+    {
+      "name": "24 upper, digits, symbols, no look-alikes",
+      "options": {
+        "kind": "chars",
+        "length": 24,
+        "upper": true,
+        "lower": false,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": true,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "ABCDEFGHJKLMNPQRSTUVWXYZ23456789!#$%&()*+,-./:;<=>?@[]^_{}~",
+      "entropyBits": 141.1390590416167,
+      "displayBits": 141
+    },
+    {
+      "name": "passphrase defaults",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "",
+      "entropyBits": 77.54887502163469,
+      "displayBits": 77
+    },
+    {
+      "name": "3 words, space, capitalised",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 3,
+        "separator": " ",
+        "capitalize": true,
+        "addDigit": false
+      },
+      "alphabet": "",
+      "entropyBits": 38.77443751081734,
+      "displayBits": 38
+    },
+    {
+      "name": "20 words, no separator, digit",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 20,
+        "separator": "",
+        "capitalize": false,
+        "addDigit": true
+      },
+      "alphabet": "",
+      "entropyBits": 266.1401062618903,
+      "displayBits": 266
+    },
+    {
+      "name": "8 words, period, capitalised, digit",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 8,
+        "separator": ".",
+        "capitalize": true,
+        "addDigit": true
+      },
+      "alphabet": "",
+      "entropyBits": 109.7204281237336,
+      "displayBits": 109
+    },
+    {
+      "name": "5 words, underscore",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 5,
+        "separator": "_",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "alphabet": "",
+      "entropyBits": 64.62406251802891,
+      "displayBits": 64
+    }
+  ],
+  "invalid": [
+    {
+      "name": "no character class",
+      "options": {
+        "kind": "chars",
+        "length": 20,
+        "upper": false,
+        "lower": false,
+        "digits": false,
+        "symbols": false,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "error": "no_classes"
+    },
+    {
+      "name": "shorter than the number of classes",
+      "options": {
+        "kind": "chars",
+        "length": 3,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "error": "too_short"
+    },
+    {
+      "name": "too short",
+      "options": {
+        "kind": "chars",
+        "length": 7,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "error": "length"
+    },
+    {
+      "name": "too long",
+      "options": {
+        "kind": "chars",
+        "length": 129,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "error": "length"
+    },
+    {
+      "name": "too few words",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 2,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "error": "words"
+    },
+    {
+      "name": "too many words",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 21,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "error": "words"
+    },
+    {
+      "name": "unknown separator",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": ",",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "error": "separator"
+    },
+    {
+      "name": "unknown kind",
+      "options": {
+        "kind": "pin",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "error": "kind"
+    }
+  ],
+  "sequences": [
+    {
+      "name": "defaults: rejected values, then the largest accepted one",
+      "options": {
+        "kind": "chars",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "random": [
+        4294967295,
+        4294967220,
+        4294967219,
+        3255900505,
+        2190120038,
+        3104213948,
+        564739064,
+        803235623,
+        3404735682,
+        495343841,
+        434028136,
+        3652523755,
+        1118016677,
+        1248805394,
+        100967610,
+        4050322960,
+        2194406936,
+        3171343662,
+        1548058692,
+        3562409750,
+        439021040,
+        905782589,
+        1749155256,
+        941705244,
+        2884187225,
+        918154946,
+        2512312908,
+        1614167719,
+        3336324418,
+        3846999254,
+        1388245653,
+        2932148773,
+        2277242972,
+        3048687659,
+        121017423,
+        260352904,
+        347772877,
+        1483192520,
+        2660321672,
+        3717131083,
+        2499415097,
+        2019346660
+      ],
+      "password": "k2%4=>cO#.!dDEH?!r<K"
+    },
+    {
+      "name": "8 chars, all classes, no look-alikes (redraws)",
+      "options": {
+        "kind": "chars",
+        "length": 8,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": true,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "random": [
+        4294967280,
+        4155952863,
+        3005536811,
+        3604174731,
+        2288531822,
+        4268809539,
+        3481666545,
+        2758523439,
+        2491128304,
+        1629061242,
+        644182704,
+        1158391314,
+        3737989166,
+        3070863986,
+        3912506399,
+        3508311486,
+        915862710,
+        1390735934,
+        2329615443,
+        2535703414,
+        2411460998,
+        1503806976,
+        1447281411,
+        3888542635,
+        2666134511
+      ],
+      "password": "6^x{enYx"
+    },
+    {
+      "name": "12 digits",
+      "options": {
+        "kind": "chars",
+        "length": 12,
+        "upper": false,
+        "lower": false,
+        "digits": true,
+        "symbols": false,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "random": [
+        4294967295,
+        4294967290,
+        4294967289,
+        2324961447,
+        3623563348,
+        1527384799,
+        4186730600,
+        1878706826,
+        2928027225,
+        1136694683,
+        1758471200,
+        2118077030,
+        3429906352,
+        3236376481
+      ],
+      "password": "978906530021"
+    },
+    {
+      "name": "passphrase defaults",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 6,
+        "separator": "-",
+        "capitalize": false,
+        "addDigit": false
+      },
+      "random": [
+        4294967295,
+        2910714016,
+        3515356954,
+        281266796,
+        1133572634,
+        4207050128,
+        3753798184
+      ],
+      "password": "density-spoils-client-glorify-carded-nurture"
+    },
+    {
+      "name": "8 words, period, capitalised, digit",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 8,
+        "separator": ".",
+        "capitalize": true,
+        "addDigit": true
+      },
+      "random": [
+        3134215107,
+        970138041,
+        2195361910,
+        303192369,
+        2749607673,
+        293041910,
+        2636206291,
+        631437542,
+        3849824854,
+        1073035161
+      ],
+      "password": "Putdown.Outbound.Fraying.Snowless.Starfish.Illusion.Erasable1.Grimacing"
+    },
+    {
+      "name": "3 words, space, capitalised",
+      "options": {
+        "kind": "passphrase",
+        "length": 20,
+        "upper": true,
+        "lower": true,
+        "digits": true,
+        "symbols": true,
+        "avoidLookalikes": false,
+        "words": 3,
+        "separator": " ",
+        "capitalize": true,
+        "addDigit": false
+      },
+      "random": [
+        824830924,
+        3260023511,
+        152719314
+      ],
+      "password": "Unselect Rocket Stucco"
+    }
+  ]
+}

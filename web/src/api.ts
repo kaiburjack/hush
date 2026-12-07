@@ -43,6 +43,8 @@ export interface UIFlags {
   themeSwitcher: boolean;
   languageSwitcher: boolean;
   hideAppName: boolean;
+  /** `ui.password_generator`: "Generate password" on the create page (absent from older servers: on). */
+  passwordGenerator: boolean;
   privacyNoticeUrl: string | null;
   imprintUrl: string | null;
 }
@@ -63,6 +65,7 @@ export const DEFAULT_UI: UIFlags = {
   themeSwitcher: true,
   languageSwitcher: true,
   hideAppName: false,
+  passwordGenerator: true,
   privacyNoticeUrl: null,
   imprintUrl: null,
 };

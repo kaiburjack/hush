@@ -87,7 +87,7 @@ func TestServeTLS(t *testing.T) {
 		_ = res.Body.Close()
 		t.Fatal("TLS 1.1 accepted")
 	}
-	if res, err := httpGet(http.DefaultClient, "http://"+addr+"/"); err == nil {
+	if res, err := httpGet(testClient, "http://"+addr+"/"); err == nil {
 		b, _ := io.ReadAll(res.Body)
 		_ = res.Body.Close()
 		if string(b) == "plain" {
@@ -100,7 +100,7 @@ func TestServePlain(t *testing.T) {
 	t.Parallel()
 
 	addr := startServe(t, config.TLS{})
-	res, err := httpGet(http.DefaultClient, "http://"+addr+"/")
+	res, err := httpGet(testClient, "http://"+addr+"/")
 	if err != nil {
 		t.Fatal(err)
 	}

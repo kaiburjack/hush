@@ -1,0 +1,11 @@
+# E2E instance "assets": the UI's files come from an asset origin (http.assets_url,
+# examples/asset-origin), here e2e/static-ui.mjs on 127.0.0.1:18419 serving dist/assets
+# under /hush/assets/ with CORS for this origin. Pages load the bundle from there and
+# fetch the passphrase word list from there (connect-src, Access-Control-Allow-Origin).
+addr: "127.0.0.1:18418"
+public_url: "http://localhost:18418"
+database: { driver: sqlite, path: "${E2E_RUN_DIR}/assets.db" }
+files: { enabled: false }
+rate_limit: { enabled: false }
+audit: { enabled: false }
+http: { max_connections_per_ip: 1024, assets_url: "http://127.0.0.1:18419/hush" }

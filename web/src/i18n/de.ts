@@ -3,6 +3,7 @@ import { common } from "./de/common";
 import { errors } from "./de/errors";
 import { create } from "./de/create";
 import { fields } from "./de/fields";
+import { generator } from "./de/generator";
 import { open } from "./de/open";
 import { respond } from "./de/respond";
 import { request } from "./de/request";
@@ -17,6 +18,7 @@ export const de = {
   ...errors,
   ...create,
   ...fields,
+  ...generator,
   ...open,
   ...respond,
   ...request,

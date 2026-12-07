@@ -56,6 +56,8 @@ archives:
           mode: 0644
       - src: README.md
         info: *docinfo
+      - src: NOTICE # the EFF wordlist embedded in hush-cli (CC BY 3.0 US)
+        info: *docinfo
   - <<: *archive
     id: hush-cli
     ids: [hush-cli]

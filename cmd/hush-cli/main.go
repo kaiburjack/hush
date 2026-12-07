@@ -107,6 +107,7 @@ const usageText = `hush-cli: share secrets end-to-end encrypted with a Hush serv
 Usage:
   hush-cli send [flags] < secret           encrypt stdin and print a share link
   hush-cli send --file PATH [flags]        encrypt and upload a file
+  hush-cli send --generate [flags]         make a new password, share it, and show it once on stderr
   hush-cli open LINK [flags]               decrypt a share link to stdout (or a file)
   hush-cli open - [flags]                  same, reading LINK from the first line of stdin
   hush-cli request create --key-out FILE [flags]   ask someone for a secret; prints the link for them
@@ -133,6 +134,20 @@ Send flags:
   --separate-key       print the link and the key on separate lines
   --recipient EMAIL    only this signed-in recipient may open it (needs --api-token)
   --receipt BOOL       create a read receipt (default: server policy)
+  --generate           the secret is a new random password (stdin is ignored, not even
+                       read; not with --file); it is printed once on stderr with its
+                       strength, also when stderr is not a terminal, and the link goes
+                       to stdout
+  --length N           (--generate) characters, 8-128 (default 20)
+  --upper BOOL, --lower BOOL, --digits BOOL, --symbols BOOL
+                       (--generate) character classes, each at least once (default all
+                       true; symbols: !#$%&()*+,-./:;<=>?@[]^_{|}~)
+  --avoid-lookalikes   (--generate) leave out I l 1 | O 0 o
+  --passphrase         (--generate) words from the EFF large wordlist instead
+  --words N            (--passphrase) number of words, 3-20 (default 6)
+  --separator SEP      (--passphrase) "-" (default), ".", "_", space or none
+  --capitalize         (--passphrase) capitalise each word
+  --add-digit          (--passphrase) add one random digit after a random word
   --config PATH        config file (default ~/.config/hush/config.yaml)
   --timeout DUR        limit for each API call (default 2m; env HUSH_TIMEOUT)
   --idle-timeout DUR   abort an upload, download or wait for a response after

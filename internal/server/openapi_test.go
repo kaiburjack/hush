@@ -666,7 +666,7 @@ func (c *contractRun) newEnv(t *testing.T, o cenvOpts) *cenv {
 	ts.Start()
 	t.Cleanup(ts.Close)
 	jar, _ := cookiejar.New(nil)
-	e := &env{t: t, ts: ts, srv: srv, st: out, blobs: bl, audit: &syncBuf{}, client: &http.Client{Jar: jar, CheckRedirect: noFollow}}
+	e := &env{t: t, ts: ts, srv: srv, st: out, blobs: bl, audit: &syncBuf{}, client: &http.Client{Transport: testTransport, Jar: jar, CheckRedirect: noFollow}}
 	return &cenv{env: e, h: h, out: out, sink: sink}
 }
 
@@ -674,7 +674,7 @@ func (c *contractRun) newEnv(t *testing.T, o cenvOpts) *cenv {
 func (x *cenv) browser() *env {
 	jar, _ := cookiejar.New(nil)
 	c := *x.env
-	c.client = &http.Client{Jar: jar, CheckRedirect: noFollow}
+	c.client = &http.Client{Transport: testTransport, Jar: jar, CheckRedirect: noFollow}
 	return &c
 }
 

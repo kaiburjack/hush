@@ -157,7 +157,7 @@ http: {shutdown_delay: 0s, shutdown_drain: 0s}
 		t.Fatalf("branding %d %q", code, got)
 	}
 	mreq, _ := http.NewRequestWithContext(t.Context(), "GET", "http://"+metricsAddr+"/metrics", nil)
-	mres, err := http.DefaultClient.Do(mreq)
+	mres, err := testClient.Do(mreq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ http: {shutdown_delay: 0s, shutdown_drain: 0s}
 			req, _ := http.NewRequestWithContext(t.Context(), "POST", "http://"+h.addr+"/api/secrets", bytes.NewReader(body))
 			req.Header.Set("X-Hush-Client", "1")
 			req.Header.Set("Content-Type", "application/json")
-			res, err := http.DefaultClient.Do(req)
+			res, err := testClient.Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -231,7 +231,7 @@ http: {shutdown_delay: 0s, shutdown_drain: 0s}
 				t.Fatalf("create %d", res.StatusCode)
 			}
 			mreq, _ := http.NewRequestWithContext(t.Context(), "GET", "http://"+h.addr+"/metrics", nil)
-			if mres, merr := http.DefaultClient.Do(mreq); merr != nil || mres.StatusCode != 200 {
+			if mres, merr := testClient.Do(mreq); merr != nil || mres.StatusCode != 200 {
 				t.Fatalf("metrics %v", merr)
 			} else {
 				_ = mres.Body.Close()

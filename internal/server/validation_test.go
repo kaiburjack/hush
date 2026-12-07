@@ -261,7 +261,7 @@ func TestMockRefusesProxiedRequests(t *testing.T) {
 	t.Parallel()
 
 	e := newEnv(t, func(c *config.Config) { c.Auth.Enabled, c.Auth.Mock, c.Addr = true, true, "127.0.0.1:0" })
-	cl := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	cl := &http.Client{Transport: testTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	do := func(p string, hdr map[string]string, host string) int {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, e.ts.URL+p, nil)
 		if host != "" {

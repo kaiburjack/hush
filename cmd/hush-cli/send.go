@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/HBTGmbH/hush/internal/hushcrypto"
+	"github.com/HBTGmbH/hush/internal/passgen"
 )
 
 type sendOpts struct {
@@ -28,6 +29,7 @@ type sendOpts struct {
 	separateKey     bool
 	recipient       string
 	receipt         *bool
+	generate        *passgen.Options // --generate: the secret is a new password
 }
 
 func cmdSend(ctx context.Context, args []string, e env) error {
@@ -45,6 +47,7 @@ func cmdSend(ctx context.Context, args []string, e env) error {
 	recipF := fs.String("recipient", "", "")
 	receiptF := fs.Bool("receipt", true, "")
 	cfgF := fs.String("config", "", "")
+	genF := addGenerateFlags(fs)
 	toF := addTimeoutFlags(fs)
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -52,6 +55,18 @@ func cmdSend(ctx context.Context, args []string, e env) error {
 	}
 	if len(pos) > 0 {
 		return usageErr("send: unexpected argument %q (use --file to send a file)", pos[0])
+	}
+	gen, err := genF.options(fs)
+	if err != nil {
+		return err
+	}
+	if gen != nil {
+		switch {
+		case *fileF != "":
+			return usageErr("send: --generate makes a text secret; it cannot be combined with --file")
+		case *pwStdin:
+			return usageErr("send: --generate does not read stdin, so --password-stdin can't be used; use HUSH_PASSWORD for a link password")
+		}
 	}
 	to, err := toF.resolve(e)
 	if err != nil {
@@ -69,6 +84,7 @@ func cmdSend(ctx context.Context, args []string, e env) error {
 		note:        *noteF,
 		separateKey: *sepF,
 		recipient:   strings.TrimSpace(*recipF),
+		generate:    gen,
 	}
 	if o.url == "" && o.api == "" {
 		return usageErr("send: --url is required (or set HUSH_URL or url in the config file)")
@@ -248,14 +264,27 @@ func send(ctx context.Context, c *client, sc serverConfig, o sendOpts, e env) er
 		err     error
 	)
 	maxEnv := sc.Limits.MaxSecretBytes
+	var gen *generated
 	if o.file == "" {
 		max := maxEnv
 		if max <= 0 {
 			max = 1 << 20
 		}
-		text, rerr := io.ReadAll(io.LimitReader(e.stdin, max+1))
-		if rerr != nil {
-			return usageErr("reading stdin: %v", rerr)
+		var text []byte
+		if o.generate != nil {
+			// stdin is never touched (not even checked): it may be shared, as
+			// in `while read -r u; do hush-cli send --generate; done < users`,
+			// and any probe would either consume a byte, block, or guess.
+			if gen, err = newGenerated(*o.generate); err != nil {
+				return err
+			}
+			text = []byte(gen.value)
+		} else {
+			var rerr error
+			text, rerr = io.ReadAll(io.LimitReader(e.stdin, max+1))
+			if rerr != nil {
+				return usageErr("reading stdin: %v", rerr)
+			}
 		}
 		if len(text) == 0 {
 			return usageErr("send: nothing to send on stdin")
@@ -364,6 +393,9 @@ func send(ctx context.Context, c *client, sc serverConfig, o sendOpts, e env) er
 		outf(e.stdout, "%s\n%s\n", link, key)
 	} else {
 		outf(e.stdout, "%s#%s\n", link, key)
+	}
+	if gen != nil {
+		gen.show(e.stderr)
 	}
 	if res.ReceiptToken != nil && *res.ReceiptToken != "" {
 		outf(e.stderr, "Tracking link (keep private): %s/receipt#%s\n", base, termSafe(*res.ReceiptToken, false))

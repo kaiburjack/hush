@@ -225,3 +225,50 @@ describe.each(["nginx.conf", "nginx-dir.conf"])("examples/asset-origin/%s: immut
     expect(cc("/hush/assets/index-CwfdxI3u.js", "500")).toBe("no-store");
   });
 });
+
+// ---- The passphrase word list: data fetched with integrity (DESIGN §2.12, §4.13) ----
+
+/** A word list file name as the build writes it (web/vite.config.ts wordlistAsset: base64url hash). */
+const WORDLIST_FILE = "wordlist-1Y7dAb4f-K.txt";
+
+describe("the word list on a static host (examples/static-ui)", () => {
+  it("is a same-origin fetch there: connect-src 'self' covers it", () => {
+    for (const conf of [caddy, nginx]) expect(/Content-Security-Policy "[^"]*connect-src 'self'[ ;]/.test(conf)).toBe(true);
+  });
+  it.each([
+    ["nginx.conf", nginxHeaders],
+    ["Caddyfile", caddyHeaders],
+  ])("%s caches it like every hashed asset", (_, headers) => {
+    expect(headers(`/assets/${WORDLIST_FILE}`).cc).toBe(IMMUTABLE);
+  });
+});
+
+describe.each(["nginx.conf", "nginx-dir.conf"])("the word list on an asset origin (examples/asset-origin/%s)", (file) => {
+  const conf = read(`examples/asset-origin/${file}`);
+  it("is a flat asset name: served, cached immutably, with CORS for the Hush origin", () => {
+    expect(nginxVar(conf, "asset_cache_control", { request_uri: `/hush/assets/${WORDLIST_FILE}`, status: "200" })).toBe(IMMUTABLE);
+    const location = /location (~ "[^"]+"|\/hush\/assets\/) \{([\s\S]*?)\n {4}\}/.exec(conf)!;
+    if (location[1]!.startsWith("~")) expect(new RegExp(location[1]!.slice(3, -1)).test(`/hush/assets/${WORDLIST_FILE}`)).toBe(true);
+    expect(location[2]).toMatch(/add_header Access-Control-Allow-Origin \$cors_origin;/);
+    expect(nginxVar(conf, "cors_origin", { http_origin: "https://secrets.example.com" })).toBe("https://secrets.example.com");
+    expect(nginxVar(conf, "cors_origin", { http_origin: "https://evil.example" })).toBe("");
+  });
+});
+
+describe("the word list's type on an asset origin", () => {
+  it("nginx-dir.conf serves .txt as UTF-8 text/plain (with its .gz sibling via gzip_static)", () => {
+    const conf = read("examples/asset-origin/nginx-dir.conf");
+    expect(conf).toMatch(/types \{[^}]*text\/plain\s+txt;/);
+    expect(conf).toMatch(/charset_types[^;]*text\/plain/);
+    expect(conf).toMatch(/gzip_static on;/);
+  });
+  it("sync.sh uploads .txt as UTF-8 text/plain", () => {
+    const sync = read("examples/asset-origin/sync.sh");
+    expect(sync).toMatch(/sync --include '\*\.txt' --content-type 'text\/plain; charset=utf-8'/);
+    expect(sync).toMatch(/--exclude '\*\.txt'/);
+  });
+  it("e2e/static-ui.mjs, the e2e suite's asset origin, answers like the examples", () => {
+    expect(staticUi).toMatch(/"\.txt": "text\/plain; charset=utf-8"/);
+    expect(staticUi).toMatch(/"Access-Control-Allow-Origin": allowed/);
+  });
+});

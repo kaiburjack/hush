@@ -189,7 +189,7 @@ func TestParityDefaults(t *testing.T) {
 
 	c := Default()
 	if !c.Policy.DefaultOneTime || !c.Policy.DefaultReadReceipt || c.Policy.MinExpiry.D() != time.Minute ||
-		!c.UI.HelpPage || !c.UI.ThemeSwitcher || !c.UI.LanguageSwitcher || c.SMTP.TLS != "starttls" ||
+		!c.UI.HelpPage || !c.UI.ThemeSwitcher || !c.UI.LanguageSwitcher || !c.UI.PasswordGenerator || c.SMTP.TLS != "starttls" ||
 		c.Requests.MaxNoteLength != 1000 || c.RestrictedRecipients.Enabled || c.SMTP.Enabled() {
 		t.Fatalf("defaults: %+v %+v %+v", c.Policy, c.UI, c.SMTP)
 	}

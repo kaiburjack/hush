@@ -44,7 +44,7 @@ func cacheFetch(t *testing.T, base, method, path, cookie string, hdr ...string) 
 	for i := 0; i+1 < len(hdr); i += 2 {
 		req.Header.Set(hdr[i], hdr[i+1])
 	}
-	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c := &http.Client{Transport: testTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	r := fetch(t, c, req)
 	return cacheResp{r.status, r.header, string(r.body)}
 }

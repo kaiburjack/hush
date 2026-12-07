@@ -136,7 +136,7 @@ func corsMockEnv(t *testing.T, extra ...string) *env {
 // the callback sent the browser (not followed: the UI is not running).
 func loginVia(t *testing.T, e *env, email, next string) *url.URL {
 	t.Helper()
-	c := &http.Client{Jar: e.client.Jar, CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+	c := &http.Client{Transport: testTransport, Jar: e.client.Jar, CheckRedirect: func(req *http.Request, _ []*http.Request) error {
 		if req.URL.Host != e.ts.Listener.Addr().String() {
 			return http.ErrUseLastResponse
 		}
@@ -195,7 +195,7 @@ func TestOIDCRedirectsToFrontend(t *testing.T) {
 	if r.status != http.StatusForbidden {
 		t.Fatalf("foreign logout: %d", r.status)
 	}
-	nc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	nc := &http.Client{Transport: testTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req := newRequest(t, "POST", e.ts.URL+"/auth/logout", nil)
 	req.Header.Set("Origin", mockUI)
 	if r := fetch(t, nc, req); r.status != http.StatusSeeOther || r.header.Get("Location") != mockUI+"/" {
@@ -324,7 +324,7 @@ func TestEmbeddedUIRedirectsToFrontend(t *testing.T) {
 	t.Parallel()
 
 	e := corsEnv(t, uiSameSite)
-	nc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	nc := &http.Client{Transport: testTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for path, want := range map[string]string{
 		"/":                 uiSameSite + "/",
 		"/s/abcdefgh":       uiSameSite + "/s/abcdefgh",

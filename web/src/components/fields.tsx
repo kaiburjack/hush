@@ -4,6 +4,7 @@ import { useI18n } from "../i18n/react";
 import { formatBytes, formatDuration, unitName } from "../lib/format";
 import { maxTextBytes, sealedTextBytes } from "../lib/limits";
 import { encryptedFileSize, type SecretContent } from "../lib/secrets";
+import { GeneratorControls, type GeneratorState } from "./generator";
 
 const CUSTOM_UNITS = [
   { value: 60, unit: "minute" },
@@ -197,6 +198,7 @@ export function PasswordField({
   autoFocus,
   autoComplete = "new-password",
   inputRef,
+  generator,
 }: {
   label: string;
   value: string;
@@ -205,6 +207,8 @@ export function PasswordField({
   autoFocus?: boolean;
   autoComplete?: string;
   inputRef?: Ref<HTMLInputElement>;
+  /** Offers "Generate" (the link password): a generated value is shown, since it must be passed on. */
+  generator?: GeneratorState;
 }) {
   const id = useId();
   const { t } = useI18n();
@@ -229,6 +233,17 @@ export function PasswordField({
           {show ? t("fields.hide") : t("fields.show")}
         </button>
       </div>
+      {generator && (
+        <GeneratorControls
+          state={generator}
+          target="linkPassword"
+          value={value}
+          onFill={(v) => {
+            onChange(v);
+            setShow(true);
+          }}
+        />
+      )}
       {hint && <p className="field-hint">{hint}</p>}
     </div>
   );
@@ -245,11 +260,14 @@ export function SecretInput({
   disabled,
   maxEnvelopeBytes,
   signInMaxBytes,
+  generator,
 }: {
   value: SecretContent | null;
   onChange: (c: SecretContent | null) => void;
   allowFiles: boolean;
   disabled?: boolean;
+  /** Offers "Generate password" for the text (the create page, with ui.passwordGenerator). */
+  generator?: GeneratorState;
   /** The encrypted-envelope limit that applies (it differs for new secrets and request replies). */
   maxEnvelopeBytes: number;
   /** The larger envelope limit signing in would unlock (null: signing in wouldn't help). */
@@ -384,6 +402,7 @@ export function SecretInput({
                 {signInMaxBytes != null && " " + t("fields.signInForMore", { max: formatBytes(maxTextBytes(signInMaxBytes)) })}
               </p>
             )}
+            {generator && <GeneratorControls state={generator} target="secret" value={text} onFill={emitText} disabled={disabled} />}
           </div>
         ) : (
           <>

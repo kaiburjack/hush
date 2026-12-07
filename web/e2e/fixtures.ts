@@ -21,6 +21,8 @@ export const XSITE_API = "https://localhost:18414"; // "split-xsite": https, fro
 export const XSITE_UI = "http://127.0.0.1:18415"; // config.json → XSITE_API; another site than localhost
 export const BAD_CONFIG_UI = "http://localhost:18416"; // config.json names a plain-http remote API
 export const NO_CONFIG_UI = "http://localhost:18417"; // no config.json: same-origin mode on a static host
+export const ASSETS = "http://localhost:18418"; // "assets": http.assets_url = ASSET_ORIGIN + "/hush"
+export const ASSET_ORIGIN = "http://127.0.0.1:18419"; // e2e/static-ui.mjs as an asset origin (CORS for ASSETS)
 
 // Expected noise: the browser logs every 4xx response the UI handles deliberately.
 const IGNORED = [

@@ -438,7 +438,7 @@ func TestFailedUploadDeletesPendingSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := http.DefaultClient.Do(get)
+	res, err := testClient.Do(get)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +545,7 @@ func craftText(t *testing.T, h *harness, payload string) string {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Hush-Client", "cli")
-	res, err := http.DefaultClient.Do(req)
+	res, err := testClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

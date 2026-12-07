@@ -18,6 +18,7 @@ ciphertext with an expiry, and one-time secrets are deleted on first open.
 | | |
 |---|---|
 | **Core** | Text and file secrets, one-time or multi-view links, expiry (presets plus custom), optional password (PBKDF2, 600k iterations, mixed with the link key), "share key separately" mode, and an explicit *Reveal* step so link-preview bots don't burn links |
+| **Password generator** | "Generate password" fills the secret with a random password or an EFF-wordlist passphrase, and "Generate" fills the link password; `hush-cli send --generate` does the same. Browser and CLI share one generator definition (cryptographic randomness, no modulo bias, every chosen character class guaranteed) and show its strength in bits. `ui.password_generator: false` hides it |
 | **OIDC single sign-on** | Any OpenID Connect provider (Entra ID, Google, Okta, Keycloak, …) with PKCE, email-domain and email allow-lists, and verified-email checks. Only creators sign in; recipients never need an account |
 | **Branding** | App name, logo, favicon, primary/accent colours, light/dark/system mode, custom CSS and footer text |
 | **Audit log** | Structured NDJSON for creates, views, burns, revokes, expiries, logins, denied logins and denied access. Never contains ciphertext |
@@ -792,7 +793,9 @@ or fragment. Hush then:
 
 - rewrites `index.html` at startup so that every script, stylesheet and modulepreload tag
   loads `<assets_url>/assets/<file>` with `crossorigin="anonymous"`;
-- adds the asset origin to `script-src` and `style-src` in its CSP, and nowhere else;
+- adds the asset origin to `script-src`, `style-src` and `connect-src` in its CSP, and nowhere
+  else (`connect-src`: the app fetches the passphrase word list, `assets/wordlist-<hash>.txt`,
+  from there as data, a CORS request with integrity);
 - keeps serving `/assets/` itself, so pages from instances without `assets_url` (the release
   before you set it, say) still work.
 
@@ -1177,6 +1180,8 @@ hush-cli open 'https://hush.example.com/s/<id>#<key>'                      # tex
 hush-cli open 'https://hush.example.com/s/<id>' --key <key> -o out.bin
 pbpaste | hush-cli open -                                                   # link from stdin: keeps the key out of ps/history
 hush-cli send --file report.pdf --note-file note.txt                       # or --note-file - (note on stdin)
+hush-cli send --generate                                                   # share a new random password (shown once on stderr)
+hush-cli send --generate --passphrase --words 7 --separator space          # or a passphrase
 hush-cli request create --label-file label.txt --key-out req.json          # ask someone for a secret (see below)
 ```
 
@@ -1253,6 +1258,21 @@ hush-cli request create --label-file label.txt --key-out req.json          # ask
 - **Interrupts:** Ctrl-C, SIGTERM and SIGHUP stop the CLI cleanly: a partial download (a
   temporary `.hush-*.part` file with decrypted data) is removed, a pending upload is deleted,
   and the message says whether a one-time secret is now gone.
+- **Generated secrets:** `send --generate` makes a new password and shares it: 20
+  characters from upper and lower case, digits and symbols by default (`--length 8-128`,
+  `--upper/--lower/--digits/--symbols=false`, `--avoid-lookalikes`), or a passphrase
+  (`--passphrase`, `--words 3-20`, default 6, `--separator` `-`/`.`/`_`/`space`/`none`,
+  `--capitalize`, `--add-digit`). The generator, its defaults and its strength figure are
+  the web app's (see [DESIGN §4.13](docs/DESIGN.md)). The link goes to stdout as usual;
+  the password is printed **once, on stderr**, after the link and only if the secret was
+  stored, with its strength (`Generated password (about 129 bits; shown only now, keep it
+  private): …`). It goes to stderr also when stderr is not a terminal, so redirect or
+  capture stderr with care (`2>/dev/null` discards the only copy outside the secret).
+  `--generate` never reads stdin, not even to check it, so it works inside
+  `while read -r u; do …; done < users` (piped text is ignored, not sent: drop `--generate`
+  to send it). It refuses `--file` and `--password-stdin` (use `HUSH_PASSWORD` for a link
+  password); generator flags without `--generate`, character
+  flags with `--passphrase` and passphrase flags without it are usage errors (exit 1).
 - **Crypto:** the CLI uses the same encryption as the browser. Test vectors are checked in
   both directions (`testdata/`).
 
@@ -1343,6 +1363,7 @@ JSON cases in `strict-json.json`), or use [`hush-cli`](#command-line-client)
 cmd/hush           server entrypoint
 cmd/hush-cli       command-line client
 internal/hushcrypto  Go implementation of the browser crypto (used by the CLI)
+internal/passgen   password/passphrase generator (CLI) and the EFF wordlist (also the web chunk)
 examples/compose   Docker Compose / Podman stack: Hush + Valkey + SeaweedFS (S3)
 charts/hush        Helm chart (values schema, helm-unittest tests, kind test values in ci/)
 internal/config    YAML config, env expansion, validation
@@ -1386,7 +1407,7 @@ check of the dependencies (Trivy, `trivy.yaml`) and a secret scan of the whole h
 (gitleaks); the `perf` e2e project, a 5x race run, fuzzing and vulnerability scans run nightly. See [CONTRIBUTING.md](CONTRIBUTING.md)
 for linters and commit conventions, and [SECURITY.md](SECURITY.md) to report a vulnerability.
 
-The end-to-end suite (`web/e2e/`) builds the app, starts seven real server instances with
+The end-to-end suite (`web/e2e/`) builds the app, starts ten real server instances with
 different configs (`web/e2e/configs/`), a signature-checking webhook receiver and an SMTP
 sink (`cmd/hush-smtp-sink`), then
 drives the UI in Chrome. Every test fails on any uncaught browser error or CSP violation.
@@ -1409,7 +1430,9 @@ drives the UI in Chrome. Every test fails on any uncaught browser error or CSP v
 | `validation` | hostile server answers: wrong sizes, foreign download URLs, unsafe file names and MIME types, malformed config/status/open/request bodies, strict base64url keys, redirects |
 | `requests-keys`, `respond-integrity` | request key replacement (store first, restore on failure), labels at the code-point limit, links always carrying the label key, swapped or injected labels/notes refusing the form, `keyVersion` and `412 key_changed`, a 503 on the request fetch, the reply token in a header (a wrong one: "doesn't exist"; a reply without it: 404), the inbox refusing a reply without a valid MAC |
 | `recovery` | error recovery via `page.route` against the real server: a lost upload answer retried into `already_uploaded` (create and request replies, file checked byte for byte), `upload_in_progress` waited out with the same token and bytes, `408 too_slow`, a proxy's HTML 504 on the one-time open ("may have been opened", no retry), pages without WebCrypto (nothing fetched, the secret survives), requests whose reply file is still uploading (`fulfilling`) for responder, inbox and list, the notice after a sign-out the server couldn't revoke, and slow (throttled) create and reply uploads whose result replaces a scrolled form without moving anything; English and German, every state checked for layout shift and on phones |
-| `mobile`, `layout-shift` | phone-320/390 and tablet-768 projects: tap targets ≥ 44 px, inputs ≥ 16 px, no horizontal overflow, CLS ≈ 0 (these projects also run `network`, `prefetch`, `i18n` and `recovery`) |
+| `generator` | password generator for the secret and the link password: fill, copy, in-page "replace your text?" question, keyboard-only use, options remembered without the value, the passphrase word list as a separately fetched file with integrity and its CC BY attribution (a tampered file refused, a stalled one timing out and retried, a failed one moving nothing) from Hush, a separately hosted UI and an asset origin (`http.assets_url`, CORS), `ui.passwordGenerator: false`, German; desktop and phones, no layout shift while generating, opening options or waiting for the word list |
+| `nav` | the header nav signed out and in, English and German, on desktop and phones: one row (below 768 px its own row, scrolling sideways, with the account action beside the brand), no space held for the replies badge, the badge covering no text and moving nothing, the current page's link in view |
+| `mobile`, `layout-shift` | phone-320/390 and tablet-768 projects: tap targets ≥ 44 px, inputs ≥ 16 px, no horizontal overflow, CLS ≈ 0 (these projects also run `network`, `prefetch`, `i18n`, `recovery`, `generator` and `nav`) |
 
 Run `npx playwright test --ui` in `web/` to debug a test interactively.
 
@@ -1434,3 +1457,11 @@ To add a language, add its catalog files and an entry in `web/src/i18n/core.ts`.
 ## License
 
 [MIT](LICENSE). Copyright (c) 2026 HBT GmbH.
+
+The passphrase generator uses the EFF large wordlist
+(`internal/passgen/eff_large_wordlist.txt`, unchanged, from
+<https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt>) by the Electronic Frontier
+Foundation, licensed under [CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/).
+It is embedded in `hush-cli` and served by the web app as a separate asset
+(`assets/wordlist-<hash>.txt`: the words only, without the dice numbers, under a header with
+this attribution). See [NOTICE](NOTICE).

@@ -249,13 +249,13 @@ jobs:
             org.opencontainers.image.revision=${{ needs.release-please.outputs.sha }}
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.description=End-to-end encrypted secret sharing
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=MIT AND CC-BY-3.0-US
           annotations: |
             org.opencontainers.image.created=${{ steps.version.outputs.created }}
             org.opencontainers.image.revision=${{ needs.release-please.outputs.sha }}
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.description=End-to-end encrypted secret sharing
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=MIT AND CC-BY-3.0-US
       # cache-binary off: no cache in this publishing job (see the header).
       # BuildKit pinned by digest (the same as CI's).
       - uses: ./.github/actions/pins

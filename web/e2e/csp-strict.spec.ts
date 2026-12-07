@@ -128,6 +128,24 @@ test.describe("strict CSP, Trusted Types, COEP and Permissions-Policy", () => {
     await other.close();
   });
 
+  test("password generator: characters, and a passphrase from the lazily loaded word list", async ({ context }) => {
+    const page = await strictPage(context);
+    // The word list is data under connect-src 'self' (fetch with integrity), not a script.
+    const wordlist: string[] = [];
+    page.on("request", (r) => {
+      if (/\/assets\/wordlist-[\w-]+\.txt$/.test(new URL(r.url()).pathname)) wordlist.push(r.resourceType());
+    });
+    await page.goto(OPEN + "/");
+    const secret = page.getByLabel("Secret", { exact: true });
+    await page.getByRole("button", { name: "Generate password" }).click();
+    await expect(secret).toHaveValue(/^.{20}$/);
+    await page.getByRole("button", { name: "Password options" }).click();
+    await page.getByRole("radio", { name: "Passphrase" }).click();
+    await page.getByRole("button", { name: "Generate password" }).click();
+    await expect(secret).toHaveValue(/^[a-z-]+(-[a-z-]+){5}$/);
+    expect(wordlist).toEqual(["fetch"]);
+  });
+
   test("file secret: create with progress, download and decrypt", async ({ context, browser }) => {
     const page = await strictPage(context);
     const s = await createSecret(page, OPEN, {

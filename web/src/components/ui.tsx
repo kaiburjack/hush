@@ -486,9 +486,12 @@ export function useConfirmSwap() {
   const trigger = useRef<HTMLButtonElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
+  const quiet = useRef(false);
   useEffect(() => {
-    if (confirming) confirm.current?.focus();
-    else if (returnFocus.current) {
+    if (confirming) {
+      if (!quiet.current) confirm.current?.focus();
+      quiet.current = false;
+    } else if (returnFocus.current) {
       returnFocus.current = false;
       trigger.current?.focus();
     }
@@ -498,6 +501,12 @@ export function useConfirmSwap() {
     triggerRef: trigger,
     confirmRef: confirm,
     open: () => setConfirming(true),
+    /** Shows the question without moving focus (the user is busy elsewhere, e.g. typing). */
+    ask: () => {
+      if (confirming) return; // already asking (and focused, if the user opened it)
+      quiet.current = true;
+      setConfirming(true);
+    },
     /** Back out; focus goes back to the trigger (if it is still rendered). */
     close: () => {
       returnFocus.current = true;

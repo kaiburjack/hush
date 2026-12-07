@@ -233,7 +233,7 @@ func rawCreateRequest(t *testing.T, h *harness, pub, labelKey []byte, label, not
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, h.ts.URL+"/api/requests", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Hush-Client", "1")
-	res, err := http.DefaultClient.Do(req)
+	res, err := testClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +405,7 @@ func TestCLIKeyFileIsBrowserFormatAndRecoverable(t *testing.T) {
 	}
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, h.ts.URL+"/api/secrets/"+*info.SecretID+"/open", nil)
 	req.Header.Set("X-Hush-Client", "1")
-	res, err := http.DefaultClient.Do(req)
+	res, err := testClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +427,7 @@ func getJSON(t *testing.T, u string, headers map[string]string, out any) {
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := testClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

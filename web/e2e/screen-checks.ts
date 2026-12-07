@@ -39,10 +39,17 @@ export async function smallInputs(page: Page) {
 export async function overflow(page: Page) {
   return page.evaluate(() => {
     const vw = document.documentElement.clientWidth;
+    /** Inside a box that scrolls sideways and itself fits (the header nav's row): reachable, not overflow. */
+    const clipped = (el: HTMLElement) => {
+      for (let a = el.parentElement; a && a !== document.body; a = a.parentElement) {
+        if (/^(auto|scroll)$/.test(getComputedStyle(a).overflowX)) return a.getBoundingClientRect().right <= vw + 1;
+      }
+      return false;
+    };
     const wide = [...document.querySelectorAll<HTMLElement>("body *")]
       .filter((el) => {
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.right > vw + 1 && !el.closest(".visually-hidden, .skip-link");
+        return r.width > 0 && r.right > vw + 1 && !el.closest(".visually-hidden, .skip-link") && !clipped(el);
       })
       .slice(0, 5)
       .map((el) => `${el.tagName.toLowerCase()}.${el.className} right=${Math.round(el.getBoundingClientRect().right)}`);

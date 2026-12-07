@@ -202,6 +202,7 @@ ui:
   theme_switcher: true
   language_switcher: true
   hide_app_name: false
+  password_generator: true                  # "Generate password" for the secret text and link password
   privacy_notice_url: https://example.com/privacy
   imprint_url: https://example.com/imprint
 

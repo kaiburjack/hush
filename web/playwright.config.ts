@@ -46,7 +46,7 @@ const server = (name: string, port: number, scheme = "http") => ({
 });
 
 /** Main flows that also run on phones and tablets (DESIGN: mobile is a core path). */
-const MOBILE_SPECS = /(mobile|layout-shift|layout-shift-slow|network|prefetch|i18n|recovery|split-ui-mobile|reveal-hide|version-skew)\.spec\.ts$/;
+const MOBILE_SPECS = /(mobile|layout-shift|layout-shift-slow|network|prefetch|i18n|recovery|split-ui-mobile|reveal-hide|version-skew|generator|nav)\.spec\.ts$/;
 const touch = { isMobile: true, hasTouch: true, deviceScaleFactor: 2, userAgent: devices["Pixel 7"].userAgent };
 
 export default defineConfig({
@@ -116,9 +116,11 @@ export default defineConfig({
     // site (SameSite=Lax), "split-xsite" on another site over https (SameSite=None; Secure).
     server("split", 18411),
     server("split-xsite", 18414, "https"),
+    // http.assets_url: "assets" loads its bundle and word list from the asset origin on 18419.
+    server("assets", 18418),
     {
       command:
-        "node e2e/static-ui.mjs 18412=http://localhost:18411 18413=http://localhost:18411 " +
+        "node e2e/static-ui.mjs 18419=assets:http://localhost:18418 18412=http://localhost:18411 18413=http://localhost:18411 " +
         "18415=https://localhost:18414 18416=http://api.example.com 18417=-",
       url: "http://127.0.0.1:18417/",
       reuseExistingServer: false,

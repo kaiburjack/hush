@@ -173,7 +173,7 @@ func newHarnessLog(t *testing.T, mut func(*config.Auth), log *slog.Logger) *harn
 	h.ts.Start()
 	t.Cleanup(h.ts.Close)
 	jar, _ := cookiejar.New(nil)
-	h.client = &http.Client{Jar: jar}
+	h.client = &http.Client{Transport: testTransport, Jar: jar}
 	return h
 }
 
@@ -363,14 +363,14 @@ func TestCallbackWithoutLoginCookieOrWithProviderError(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, nil)
-	res := get(t, http.DefaultClient, h.ts.URL+"/auth/callback?state=x&code=y")
+	res := get(t, testClient, h.ts.URL+"/auth/callback?state=x&code=y")
 	if res.status != 400 || h.lastDenied() != "missing_state" {
 		t.Fatalf("no login cookie: %d %q", res.status, h.lastDenied())
 	}
 	// Tampered login cookie.
 	req := newRequest(t, "GET", h.ts.URL+"/auth/callback?state=x&code=y", nil)
 	addCookie(req, "hush_login", "garbage.value")
-	if res = do(t, http.DefaultClient, req); res.status != 400 {
+	if res = do(t, testClient, req); res.status != 400 {
 		t.Fatalf("tampered login cookie: %d", res.status)
 	}
 	// Provider-reported error after a real login start: the IdP's text is
@@ -417,7 +417,7 @@ func TestLogoutCSRFAndRevocation(t *testing.T) {
 		for k, v := range hdr {
 			req.Header.Set(k, v)
 		}
-		c := &http.Client{Jar: h.client.Jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		c := &http.Client{Transport: testTransport, Jar: h.client.Jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		return do(t, c, req).status
 	}
 	if code := post(nil); code != 403 {
@@ -449,7 +449,7 @@ func TestLogoutCSRFAndRevocation(t *testing.T) {
 	req := newRequest(t, "GET", h.ts.URL+"/me", nil)
 	req.AddCookie(stolen)
 	var out struct{ User *User }
-	do(t, http.DefaultClient, req).decode(t, &out)
+	do(t, testClient, req).decode(t, &out)
 	if out.User != nil {
 		t.Fatal("revoked cookie accepted")
 	}
@@ -525,7 +525,7 @@ func TestForgedAndIncompleteSessionsRejected(t *testing.T) {
 		req := newRequest(t, "GET", h.ts.URL+"/me", nil)
 		addCookie(req, "hush_session", v)
 		var out struct{ User *User }
-		do(t, http.DefaultClient, req).decode(t, &out)
+		do(t, testClient, req).decode(t, &out)
 		if out.User != nil {
 			t.Errorf("%s: accepted", name)
 		}
@@ -537,7 +537,7 @@ func TestForgedAndIncompleteSessionsRejected(t *testing.T) {
 		User *User
 		ID   string
 	}
-	do(t, http.DefaultClient, req).decode(t, &out)
+	do(t, testClient, req).decode(t, &out)
 	if out.User == nil || out.ID != subjectID("iss", "sub") {
 		t.Fatalf("valid forged-by-us session rejected: %+v", out.User)
 	}
@@ -587,7 +587,7 @@ func TestForeignOriginIgnoresSessionEndToEnd(t *testing.T) {
 		req.AddCookie(c)
 		req.Header.Set("Sec-Fetch-Site", hdr)
 		var out struct{ User *User }
-		do(t, http.DefaultClient, req).decode(t, &out)
+		do(t, testClient, req).decode(t, &out)
 		if (out.User != nil) != want {
 			t.Errorf("%s: user=%v", hdr, out.User)
 		}

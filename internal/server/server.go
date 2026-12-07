@@ -787,13 +787,16 @@ func (s *Server) csp() string {
 			}
 		}
 	}
-	script := "'self'"
+	// The asset origin serves the bundle (scripts, styles) and the passphrase
+	// word list, which the app fetch()es as data (connect-src).
+	script, connect := "'self'", "'self'"
 	if o := s.assetsOrigin(); o != "" {
 		script += " " + o
 		style += " " + o
+		connect += " " + o
 	}
 	csp := "default-src 'self'; script-src " + script + "; style-src " + style + "; img-src " + img +
-		"; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action " + form +
+		"; connect-src " + connect + "; font-src 'self'; object-src 'none'; base-uri 'none'; form-action " + form +
 		"; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'"
 	if strings.HasPrefix(s.baseURL, "https://") {
 		csp += "; upgrade-insecure-requests"
@@ -802,7 +805,7 @@ func (s *Server) csp() string {
 }
 
 // assetsOrigin is http.assets_url's origin ("" when unset): the only
-// other source of scripts and styles. An origin, not a path: CSP ignores
+// other source of scripts, styles and fetched assets (the word list). An origin, not a path: CSP ignores
 // paths after a redirect anyway, and Subresource Integrity, not the
 // source list, is what vouches for the files.
 func (s *Server) assetsOrigin() string {

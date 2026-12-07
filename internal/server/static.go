@@ -18,7 +18,7 @@ import (
 
 // staticAsset is an embedded frontend file with its gzip form computed once
 // at startup, so compression costs no CPU per request. Only the SPA's JS,
-// CSS and index HTML are compressed: API JSON (BREACH-style length leaks
+// CSS, index HTML and word list are compressed: API JSON (BREACH-style length leaks
 // next to secrets) and encrypted file downloads (incompressible) never are.
 type staticAsset struct {
 	ctype      string
@@ -29,10 +29,18 @@ type staticAsset struct {
 	sri string
 }
 
-var compressible = map[string]bool{".js": true, ".mjs": true, ".css": true, ".html": true}
+var compressible = map[string]bool{".js": true, ".mjs": true, ".css": true, ".html": true, ".txt": true}
+
+// assetTypes are set explicitly: mime.TypeByExtension knows .txt only from
+// the system's mime.types (absent in the FROM scratch image, and without a
+// charset on macOS). The passphrase word list is assets/wordlist-<hash>.txt.
+var assetTypes = map[string]string{".txt": "text/plain; charset=utf-8"}
 
 func newStaticAsset(name string, raw []byte) *staticAsset {
-	ctype := mime.TypeByExtension(path.Ext(name))
+	ctype := assetTypes[path.Ext(name)]
+	if ctype == "" {
+		ctype = mime.TypeByExtension(path.Ext(name))
+	}
 	if ctype == "" {
 		ctype = http.DetectContentType(raw)
 	}

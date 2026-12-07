@@ -82,6 +82,10 @@ Rules for tests:
 - Crypto or protocol changes keep the vectors in `testdata/` passing (Go
   and TypeScript check the same files), add vectors for new formats, and
   update `docs/DESIGN.md`.
+- Password generator changes (alphabets, limits, draws, entropy) go into
+  `internal/passgen` and `web/src/lib/passgen.ts` together, with
+  `testdata/passgen-vectors.json` updated; both suites check it. The EFF
+  wordlist is pinned by SHA-256 on both sides: don't edit it.
 - Statement coverage of the Go tests must stay at or above the total in
   `.testcoverage.yml`. Raise it when coverage grows; don't lower it to merge.
 

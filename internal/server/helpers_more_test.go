@@ -43,7 +43,7 @@ func (e *env) raw(method, path string, body []byte, ct string, headers ...string
 func (e *env) as() *env {
 	jar, _ := cookiejar.New(nil)
 	c := *e
-	c.client = &http.Client{Jar: jar}
+	c.client = &http.Client{Transport: testTransport, Jar: jar}
 	return &c
 }
 
@@ -172,5 +172,5 @@ func newEnvWith(t *testing.T, st store.Store, mutate func(*config.Config)) *env 
 	ts.Start()
 	t.Cleanup(ts.Close)
 	jar, _ := cookiejar.New(nil)
-	return &env{t: t, ts: ts, srv: srv, st: st, blobs: bl, audit: buf, client: &http.Client{Jar: jar}}
+	return &env{t: t, ts: ts, srv: srv, st: st, blobs: bl, audit: buf, client: &http.Client{Transport: testTransport, Jar: jar}}
 }

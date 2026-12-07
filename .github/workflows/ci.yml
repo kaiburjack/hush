@@ -50,7 +50,8 @@ jobs:
       # Besides the sources, every file a test reads counts: Go tests load
       # examples/, web/e2e/configs/, testdata/ and docs/openapi.yaml (the
       # contract test); vitest reads testdata/, examples/static-ui/ and
-      # internal/server/server.go (staticUiExamples.test.ts).
+      # internal/server/server.go (staticUiExamples.test.ts); the web build reads
+      # internal/passgen/eff_large_wordlist.txt (the passphrase chunk).
       # The image embeds server and frontend; compose and the chart's kind
       # test run the image, hush-cli and scripts/.
       - if: github.event_name == 'pull_request'
@@ -79,6 +80,7 @@ jobs:
               - testdata/**
               - examples/static-ui/**
               - internal/server/server.go
+              - internal/passgen/eff_large_wordlist.txt # the passphrase chunk
               - .nvmrc
             go:
               - *gosrc
@@ -229,7 +231,7 @@ jobs:
       - name: Vet the CLI for every release target
         run: |
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
-            GOOS=${target%/*} GOARCH=${target#*/} go vet ./cmd/hush-cli ./internal/hushcrypto
+            GOOS=${target%/*} GOARCH=${target#*/} go vet ./cmd/hush-cli ./internal/hushcrypto ./internal/passgen
           done
 
   web:

@@ -309,7 +309,7 @@ func TestShutdownSlowRequestCompletes(t *testing.T) {
 	}
 	got := make(chan result, 1)
 	go func() {
-		res, err := httpGet(http.DefaultClient, "http://"+r.addr+"/test/slow")
+		res, err := httpGet(testClient, "http://"+r.addr+"/test/slow")
 		if err != nil {
 			got <- result{err: err}
 			return

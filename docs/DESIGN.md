@@ -828,9 +828,9 @@ Every response: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 https `public_url` on requests that arrived over TLS or from a trusted proxy reporting https.
 
 CSP: the SPA shell gets `default-src 'self'; script-src 'self'; style-src 'self'` (+ hashes of any
-inline `<style>`; never `'unsafe-inline'`; + `http.assets_url`'s origin in `script-src` and
-`style-src` only, §2.12), `img-src 'self' data: blob:` (+ external logo/favicon
-hosts), `font-src 'self'`, `object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
+inline `<style>`; never `'unsafe-inline'`; + `http.assets_url`'s origin in `script-src`,
+`style-src` and `connect-src` only, §2.12), `img-src 'self' data: blob:` (+ external logo/favicon
+hosts), `connect-src 'self'`, `font-src 'self'`, `object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
 `form-action 'self'` (+ the OIDC issuer's origin), `require-trusted-types-for 'script';
 trusted-types 'none'`, and `upgrade-insecure-requests` on https. Every non-HTML response (API,
 `/auth` JSON and redirects, downloads, health, assets, errors) gets
@@ -986,21 +986,33 @@ open tabs keep running old code against the new API.
   files. At startup `rewriteAssetTags` points every `<script src>` and stylesheet, modulepreload
   or preload `<link href>` to an embedded `/assets/` file at `<assets_url>/assets/<file>` and
   adds `crossorigin="anonymous"` if missing (Vite already writes `crossorigin`). Icons stay on
-  this origin (they would need `img-src`). The origin, not the path, is added to `script-src`
-  and `style-src`: CSP ignores paths after redirects, and SRI is what vouches for the bytes.
-  COEP `require-corp` is satisfied because the loads are CORS-mode; the asset origin must
-  answer with `Access-Control-Allow-Origin` for Hush's origin. Hush keeps serving `/assets/`.
-  There is no runtime fallback to it (that needs an inline `onerror` script, which the CSP
-  forbids).
+  this origin (they would need `img-src`). The origin, not the path, is added to `script-src`,
+  `style-src` and `connect-src` (the word list, below): CSP ignores paths after redirects, and
+  SRI is what vouches for the bytes. COEP `require-corp` is satisfied because the loads are
+  CORS-mode; the asset origin must answer with `Access-Control-Allow-Origin` for Hush's origin.
+  Hush keeps serving `/assets/`. There is no runtime fallback to it (that needs an inline
+  `onerror` script, which the CSP forbids).
 * **Subresource Integrity, always:** `integrity="sha384-<base64>"` of the exact embedded bytes
   on every such tag, with or without `assets_url`. SRI hashes the decoded body, so Hush's and
   nginx's gzip variants verify. A tag referencing a file missing from the build fails startup.
   The asset origin is therefore trusted for availability only. Lazily imported chunks would not
-  be covered by the tags; Vite emits none today (`build.modulePreload.polyfill: false`, a single
-  entry). If code splitting is introduced, the chunks need integrity too (an import map with
-  `integrity`, whose inline script needs a CSP hash). Until then `Integrity-Policy` makes such a
-  chunk fail closed in supporting browsers (and in the Chromium e2e suite) instead of running
-  unverified.
+  be covered by the tags, so there are none: Vite's own code splitting stays off
+  (`build.modulePreload.polyfill: false`, a single entry). The passphrase word list
+  (`assets/wordlist-<hash>.txt`, §4.13) is data, not code: a build plugin (`wordlistAsset` in
+  `web/vite.config.ts`) emits it as a hashed asset and puts its file name and SHA-384 into the
+  main bundle, and the app loads it with `fetch(url, { integrity: "sha384-…", credentials:
+  "omit" })`, which every supported browser verifies (a mismatch rejects the fetch). The URL is
+  resolved against `import.meta.url`, so with `assets_url` it comes from the asset origin like the
+  bundle: a CORS request (`connect-src` names the origin, which must answer with
+  `Access-Control-Allow-Origin`); on a separately hosted UI it is same-origin. It is listed in
+  `-export-assets` and its manifest (with a `.gz` sibling; served as `text/plain; charset=utf-8`).
+  Not a script: a lazily `import()`ed module carries no integrity (so `Integrity-Policy` refuses
+  it), and verifying it through `<link rel="modulepreload" integrity>` first fails in browsers
+  without modulepreload (Safari before 17, Firefox before 115; the load never settled). Not an
+  import map with `integrity` either: its inline script would need a CSP hash per build, which a
+  separately hosted UI (§2.11, `script-src 'self'`) would have to track. A future lazy chunk would
+  fail closed under `Integrity-Policy` in supporting browsers (and in the Chromium e2e suite)
+  instead of running unverified.
 * **`Integrity-Policy: blocked-destinations=(script)`** on pages (Chromium 138+, Firefox 145+;
   others ignore it): scripts without integrity metadata, and no-cors script loads, are refused.
   Only `script`: the operator's custom CSS (`/branding/`) changes at runtime and carries no hash.
@@ -1062,6 +1074,7 @@ with the browser profile can read it), as in Yopass.
 | localStorage | `hush:request-terminal:v2` | `{ id: status }` of stored requests known to be final (`cancelled`, `expired`, `gone`) | With the request; an entry goes as soon as a non-final status is seen. The unversioned `hush:request-terminal` is dropped on load |
 | localStorage | `hush:receipt:{secretId}` | Receipt tokens of secrets created here (§4.8) | Forget, Clear finished |
 | localStorage | `hush:lang`, `hush:theme` | UI language and theme | Never |
+| localStorage | `hush:generator` | Password generator options (`{v:1, kind, length, classes, words, separator, …}`, §4.13); never a generated value | Never (replaced on change) |
 | sessionStorage | `hush:frag:{path}` | The URL fragment of `/s/:id` (decryption key), `/receipt` (receipt token) and `/r/:id` (fingerprint and label key), so a reload works after the fragment is stripped from the address bar | See below |
 | sessionStorage | `hush:reloaded-for` | The build the tab last reloaded itself for (§2.12) | Never (per tab) |
 | sessionStorage | `hush:logout-revocation-failed` | Sign-out couldn't end the session everywhere: show a notice | When shown |
@@ -1132,6 +1145,7 @@ ui:
   theme_switcher: true      # light/dark toggle (false: always theme.mode)
   language_switcher: true
   hide_app_name: false      # navbar shows only the logo
+  password_generator: true  # "Generate password" for the secret text and the link password (§4.13)
   privacy_notice_url: ""    # footer links
   imprint_url: ""
 
@@ -1175,7 +1189,7 @@ writable / S3 bucket reachable) and exits 0/1 (Docker HEALTHCHECK on distroless)
               "prefetchSecret": true },
   "timeouts": { "apiMs": 30000, "transferIdleMs": 60000 },   // §2.7
   "ui": { "helpPage": true, "themeSwitcher": true, "languageSwitcher": true, "hideAppName": false,
-          "privacyNoticeUrl": null, "imprintUrl": null },
+          "passwordGenerator": true, "privacyNoticeUrl": null, "imprintUrl": null },
   "auth": { ..., "requireForAll": false, "logoutRedirect": false },
   "features": { ..., "restrictedRecipients": false, "emailCodes": false, "notifications": false,
                 "maxNoteLength": 1000, "maxLabelLength": 100 },
@@ -1300,7 +1314,12 @@ Checked in `open` *before* anything is consumed. A refusal never burns.
   - Actions per request: Copy link, Revoke, Replace key pair, Export.
   - List-level actions: Import, "Clear collected", "Purge all". Purge revokes every active request
     on the server and wipes local keys, but keeps entries whose revocation failed.
-  - The nav "Requests" link shows a badge counting local requests with a reply waiting.
+  - The nav "Requests" link shows a badge counting local requests with a reply waiting ("9+"
+    above nine; the exact count is in the link's accessible name). It is drawn over the link's
+    top-right corner, out of the flow: no space is held for it, and it moves nothing when it
+    appears. Below 768 px the nav has a row of its own that scrolls sideways instead of
+    wrapping (the current page's link is kept in view; an edge with more links fades), and sign
+    in / out sits beside the brand.
 
 ### 4.8 Receipts in this browser
 
@@ -1376,6 +1395,20 @@ Hidden when `ui.help_page: false`.
   one-time file still cannot be fetched, the CLI says that opening claimed it and that only that
   run held its download token. A request in state `fulfilling` is reported as "the reply is
   still being uploaded" (`request status`, `--wait` keeps waiting; `request fetch` exits 5).
+* `send --generate` (§4.13): the secret is a new password made by `internal/passgen` (the web
+  generator's semantics, defaults and limits). Flags: `--length`, `--upper`, `--lower`, `--digits`,
+  `--symbols`, `--avoid-lookalikes`; `--passphrase` with `--words`, `--separator` (`-`, `.`, `_`,
+  `space`, `none`), `--capitalize`, `--add-digit`. Generator flags without `--generate`, character
+  flags with `--passphrase`, passphrase flags without it, impossible options, `--file` and
+  `--password-stdin` are usage errors (exit 1) before any request. stdin is ignored: never read,
+  polled or checked. It is often shared (`while read -r u; do hush-cli send --generate; done <
+  users`), and every probe for "input waiting" either consumes from it, can block, or guesses (a
+  pipe's writer may not have started; a regular file's offset says nothing about whose input the
+  rest is). `--generate` is explicit, and the value it sent is printed, so piped text that was
+  meant as the secret is not lost silently. The link goes to stdout; after it,
+  and only once the secret is stored, stderr gets `Generated password|passphrase (about N bits;
+  shown only now, keep it private): VALUE`. It is printed to stderr even when stderr is not a
+  terminal: that is the only copy outside the secret, and stdout stays link-only for scripts.
 * Exit codes: 0 ok, 1 usage/local, 2 server/network, 3 decryption or access refused, 4 request
   closed, 5 no reply yet (or still uploading), 130 interrupted (Ctrl-C; 128+n for SIGTERM and
   SIGHUP, which stop the CLI the same way: partial downloads are removed and the message says
@@ -1393,6 +1426,97 @@ All UI strings are externalised (no runtime dependency beyond a tiny in-house `t
   `localStorage["hush:lang"]`.
 * `<html lang>` is updated.
 * Server-rendered pages (sign-in failure) stay English, as in Yopass.
+
+### 4.13 Password generator
+
+"Generate password" next to the secret text and "Generate" under the link password (create page),
+and `hush-cli send --generate` (§4.11). `ui.password_generator` (default `true`, `/api/config`
+`ui.passwordGenerator`) shows or hides both web controls; the CLI is unaffected. One definition,
+implemented twice: `internal/passgen` (Go) and `web/src/lib/passgen.ts`, held together by
+`testdata/passgen-vectors.json` (alphabets, entropy, refusals, and the exact output for fixed
+random sequences), which both test suites read.
+
+**Randomness.** Only `crypto/rand` (Go) and `crypto.getRandomValues` (web). Each draw takes one
+uint32 (Go: 4 bytes big-endian). A uniform value in `[0, n)` uses rejection sampling: with
+`limit = 2^32 − (2^32 mod n)`, values `≥ limit` are discarded and drawn again, else `v mod n`. No
+modulo bias, and the same sequence of uint32s gives the same password in both implementations.
+
+**Characters.** Classes, in alphabet order:
+
+| Class | Characters |
+|---|---|
+| upper | `A–Z` |
+| lower | `a–z` |
+| digits | `0–9` |
+| symbols | `` !#$%&()*+,-./:;<=>?@[]^_{\|}~ `` (28): ASCII punctuation without space, `'`, `"`, `` ` `` and `\`, so a value needs no escaping inside single quotes (shell, YAML) or double quotes (JSON, YAML, `.env`); in a shell's double quotes `$` and `!` still expand |
+
+"Avoid look-alikes" removes `I l 1 | O 0 o` from every class. The alphabet is the concatenation of
+the enabled classes (after removal). Length `L` is 8–128 (default 20; all four classes, look-alikes
+allowed). A candidate of `L` uniform draws from the alphabet is kept only if every enabled class
+occurs in it; otherwise the whole string is drawn again (no forced positions, so the result is
+uniform over all valid strings; at most 10,000 attempts: the worst valid case, 8 characters with
+all four classes and no look-alikes (24 + 24 + 8 + 27 = 83 characters), succeeds 43.7% of the time
+by inclusion–exclusion, so all attempts fail with probability below 10^−2495). Refused: no class enabled (`no_classes`), `L` below the number of classes (`too_short`,
+reachable only through the API), `L` outside 8–128 (`length`).
+
+**Passphrases.** Words from the EFF large wordlist (7,776 words, indices `11111`–`66666`,
+CC BY 3.0 US, see the README), `internal/passgen/eff_large_wordlist.txt`, byte for byte as
+published (SHA-256 `addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e`, pinned in
+the Go and web tests together with the format: 7,776 lines in dice order, unique words of
+`[a-z-]`). 3–20 words (default 6), each a uniform draw, joined by `-` (default), space, `.`, `_` or
+nothing. "Capitalise" upper-cases each word's first letter. "Add a digit": after the words, a
+uniform position `p ∈ [0, words)` and then a digit `d ∈ [0, 10)`; `d` is appended to word `p`.
+
+**Entropy** (log2 of the number of equally likely outcomes; the generator draws uniformly from
+exactly that set):
+
+* Characters, alphabet size `N`, enabled classes with sizes `n_i`, `n_S = Σ_{i∈S} n_i`: by
+  inclusion–exclusion `Σ_S (−1)^|S| (N − n_S)^L` strings contain every class, so
+  `bits = L·log2(N) + log2(Σ_S (−1)^|S| ((N − n_S)/N)^L)`, summing over the subsets in bitmask
+  order (the same floating-point steps in both languages; fixture tolerance 1e-9). Defaults:
+  129.69 bits.
+* Passphrases: `words·log2(7776)`, plus `log2(10) + log2(words)` with "add a digit". Default:
+  77.55 bits. Capitalisation and the separator add nothing (they are fixed choices). Without a
+  separator the figure is an upper bound: the EFF list is not prefix-free, so a few concatenations
+  can be split more than one way.
+* Shown rounded **down** (never overstated): in the UI, "Strength ≈ 129 bits" describes the
+  password in the field while it is the one generated there with the current options; otherwise
+  (before generating, after editing it, or after changing the options, which both targets share)
+  the line reads "New passwords ≈ 129 bits". The CLI prints `about 129 bits`.
+
+**Web UI** (`web/src/components/generator.tsx`).
+* The generated value fills the field and stays editable; it counts toward the text limit like
+  typed text. Copy appears after generating (its space is reserved, hidden and `inert` until
+  then). The link password field switches to visible text when filled.
+* Text the user typed (anything other than the last generated value) is never replaced silently:
+  the button row swaps, in place, for "Replace your text with a new password? Replace / Keep"
+  (focus moves to Replace; Keep or Escape returns it to Generate). No `window.confirm`.
+* Options (behind an "Options" disclosure, `aria-expanded`, opened only by the user): kind
+  (radio group, arrow keys), length or words, classes and look-alikes, separator, capitalise,
+  add a digit. Impossible options disable Generate and the status line says why. Both targets
+  share one set of options, remembered in `localStorage["hush:generator"]` (§3.1; only valid
+  options, never a value; malformed fields fall back to the defaults).
+* After generating, a polite live region announces where the value went and its strength; focus
+  stays on the button.
+* No layout shift: the button row and the question share one slot sized to the larger; the status
+  line (strength, option problem, "Loading the word list…", word list error) reserves the height
+  of its longest variant, each reserved in the style it is shown in (errors are bolder); both kinds' option layers share one slot. Tap targets ≥ 44 px; inputs
+  16 px.
+* The word list is a separate file (`assets/wordlist-<hash>.txt`, ≈ 63 KB, ≈ 25 KB gzipped)
+  fetched only when the passphrase kind is chosen or used, with Subresource Integrity (§2.12). It
+  starts with the CC BY 3.0 US attribution (`#` lines: EFF, the source URL, the licence's name and
+  URI, the change made), inside the hashed and integrity-checked bytes, so it travels with the file
+  to any host; then one word per line (the dice numbers are dropped). The served text is pinned by
+  SHA-256 in `web/src/lib/wordlist.test.ts`; the in-repo EFF file stays byte for byte as published.
+  The app skips the `#` lines and checks 7,776 unique words before use. A load that has not
+  finished after 20 s is aborted. A load, integrity or timeout failure shows "The word list couldn't
+  be loaded. Try again, or choose Characters." and keeps the field as it was; it is not remembered,
+  so the next Generate tries again, and any change to the options clears the message. The words are
+  English in every UI language (the German hint says so).
+* The field may change while the word list loads (the user types). Generate remembers what the
+  field held when it was pressed and fills only if it still holds that; otherwise it keeps the text
+  and shows the "Replace …?" question without moving focus (the next keystroke must not answer
+  it), announced politely.
 
 ## 5. Events (audit log + webhooks + metrics)
 

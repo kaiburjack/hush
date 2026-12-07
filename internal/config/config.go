@@ -277,12 +277,15 @@ type Policy struct {
 
 // UI toggles presentation features.
 type UI struct {
-	HelpPage         bool   `yaml:"help_page"`
-	ThemeSwitcher    bool   `yaml:"theme_switcher"`
-	LanguageSwitcher bool   `yaml:"language_switcher"`
-	HideAppName      bool   `yaml:"hide_app_name"`
-	PrivacyNoticeURL string `yaml:"privacy_notice_url"`
-	ImprintURL       string `yaml:"imprint_url"`
+	HelpPage         bool `yaml:"help_page"`
+	ThemeSwitcher    bool `yaml:"theme_switcher"`
+	LanguageSwitcher bool `yaml:"language_switcher"`
+	HideAppName      bool `yaml:"hide_app_name"`
+	// PasswordGenerator offers "Generate password" for the secret text and
+	// the link password on the create page (docs/DESIGN.md §4.13).
+	PasswordGenerator bool   `yaml:"password_generator"`
+	PrivacyNoticeURL  string `yaml:"privacy_notice_url"`
+	ImprintURL        string `yaml:"imprint_url"`
 }
 
 // RestrictedRecipients lets signed-in senders name the one person who may
@@ -596,7 +599,7 @@ func Default() Config {
 		Receipts: Receipts{Enabled: true, Retention: Duration(7 * 24 * time.Hour)},
 		Requests: Requests{Enabled: true, MaxNoteLength: 1000, MaxLabelLength: 100},
 		Policy:   Policy{MinExpiry: Duration(time.Minute), DefaultOneTime: true, DefaultReadReceipt: true, PrefetchSecret: true},
-		UI:       UI{HelpPage: true, ThemeSwitcher: true, LanguageSwitcher: true},
+		UI:       UI{HelpPage: true, ThemeSwitcher: true, LanguageSwitcher: true, PasswordGenerator: true},
 		SMTP:     SMTP{TLS: "starttls", MaxPerMinute: 60},
 		Security: Security{Landlock: true, Seccomp: true},
 		Metrics:  Metrics{Enabled: false},

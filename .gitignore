@@ -14,9 +14,14 @@
 # Tool caches in the workspace (Trivy in CI)
 /.cache/
 
-# Go coverage (CI writes coverage.out / coverage.html)
+# Go coverage and test reports (CI writes coverage.out / coverage.html and
+# gotestsum's junit.xml; --jsonfile / --rerun-fails-report locally)
 /coverage.*
 *.coverprofile
+/junit.xml
+/gotestsum*.json
+/test-output.json
+/rerun-fails*.txt
 
 # --- Local runtime data (SQLite, disk file store, audit logs, e2e runs) ------
 /data/

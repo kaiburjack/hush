@@ -31,6 +31,7 @@ ui:
   help_page: true
   theme_switcher: true
   language_switcher: true
+  password_generator: true
 # Restricted recipients: example.com users sign in; anyone else gets a code
 # by mail. Mail goes to the local sink:
 #   go run ./cmd/hush-smtp-sink -addr 127.0.0.1:2525 -out data/mails.ndjson

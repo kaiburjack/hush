@@ -78,7 +78,7 @@ func TestShutdownWaitsForHandlersBeforeStoreClose(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+r.addr+"/api/secrets/AAAAAAAAAAAAAAAAAAAAAA", nil)
-		if res, err := http.DefaultClient.Do(req); err == nil {
+		if res, err := testClient.Do(req); err == nil {
 			_ = res.Body.Close()
 		}
 	}()

@@ -158,14 +158,14 @@ func TestAPINeverCompressed(t *testing.T) {
 	for _, path := range []string{"/api/config", "/api/secrets/" + c.ID} {
 		req := newRequest(t, "GET", e.ts.URL+path, nil)
 		req.Header.Set("Accept-Encoding", "gzip") // set by hand: no transparent decompression
-		if res := fetch(t, http.DefaultClient, req); res.header.Get("Content-Encoding") != "" {
+		if res := fetch(t, testClient, req); res.header.Get("Content-Encoding") != "" {
 			t.Fatalf("%s compressed", path)
 		}
 	}
 	req := newRequest(t, "GET", e.ts.URL+*o.DownloadURL, nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	req.Header.Set("X-Download-Token", *o.DownloadToken)
-	res := fetch(t, http.DefaultClient, req)
+	res := fetch(t, testClient, req)
 	if res.header.Get("Content-Encoding") != "" || !bytes.Equal(res.body, payload) {
 		t.Fatalf("download compressed or altered: %v", res.header)
 	}

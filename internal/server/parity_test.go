@@ -60,7 +60,7 @@ func parityEnv(t *testing.T, mutate func(*config.Config)) (*env, *mailtest.Serve
 func (e *env) fresh(t *testing.T) *env {
 	jar, _ := cookiejar.New(nil)
 	c := *e
-	c.t, c.client = t, &http.Client{Jar: jar}
+	c.t, c.client = t, &http.Client{Transport: testTransport, Jar: jar}
 	return &c
 }
 
@@ -650,7 +650,7 @@ func TestGrantScopedToOneSecret(t *testing.T) {
 		req := newRequest(t, "POST", e.ts.URL+"/api/secrets/"+id+"/open", nil)
 		req.Header.Set("X-Hush-Client", "1")
 		req.Header.Set("Cookie", cookie)
-		return fetch(t, http.DefaultClient, req).status
+		return fetch(t, testClient, req).status
 	}
 	for name, cookie := range map[string]string{
 		"A's grant under B's name":   "hush_grant_" + b.ID + "=" + grantA,
@@ -1302,6 +1302,7 @@ func TestConfigParityFields(t *testing.T) {
 		c.Policy.ForceOneTime, c.Policy.ForceGeneratedKey, c.Policy.DisableOneClickLink = true, true, true
 		c.Policy.ForceExpiry = config.Duration(24 * time.Hour)
 		c.UI.HelpPage, c.UI.HideAppName, c.UI.PrivacyNoticeURL = false, true, "https://example.com/privacy"
+		c.UI.PasswordGenerator = false
 	})
 	var cfg struct {
 		LinksURL *string `json:"linksUrl"`
@@ -1317,7 +1318,7 @@ func TestConfigParityFields(t *testing.T) {
 		t.Fatalf("policy %+v", p)
 	}
 	if u["helpPage"] != false || u["hideAppName"] != true || u["privacyNoticeUrl"] != "https://example.com/privacy" || u["imprintUrl"] != nil ||
-		u["themeSwitcher"] != true || u["languageSwitcher"] != true {
+		u["themeSwitcher"] != true || u["languageSwitcher"] != true || u["passwordGenerator"] != false {
 		t.Fatalf("ui %+v", u)
 	}
 	if f["restrictedRecipients"] != true || f["emailCodes"] != true || f["notifications"] != true {
@@ -1333,6 +1334,9 @@ func TestConfigParityFields(t *testing.T) {
 	}
 	if subMap(t, plain, "policy")["forceExpiry"] != nil {
 		t.Fatal("forceExpiry should be null")
+	}
+	if subMap(t, plain, "ui")["passwordGenerator"] != true {
+		t.Fatal("the password generator is on by default")
 	}
 }
 
@@ -1358,7 +1362,7 @@ func TestLogoutRedirect(t *testing.T) {
 	if sessionCookie(alice) != nil {
 		t.Fatal("session cookie not cleared")
 	}
-	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	noFollow := &http.Client{Transport: testTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res := fetch(t, noFollow, newRequest(t, "GET", out.Redirect, nil))
 	if res.status != 302 || res.header.Get("Location") != e.ts.URL+"/" {
 		t.Fatalf("idp logout: %d %s", res.status, res.header.Get("Location"))

@@ -24,6 +24,9 @@ COPY web/package.json web/package-lock.json ./
 # --ignore-scripts: no dependency lifecycle scripts run during the build.
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY web/ ./
+# The passphrase word list lives with the Go code (hush-cli embeds it); the web build
+# turns it into a lazily loaded chunk (web/vite.config.ts).
+COPY internal/passgen/eff_large_wordlist.txt /src/internal/passgen/
 RUN npm run build
 
 # ---- server ----
@@ -59,16 +62,20 @@ RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs=false -tags n
 # * Fixed mtimes keep the layer reproducible: SOURCE_DATE_EPOCH (BuildKit
 #   passes it from the build environment; elsewhere use --build-arg), or
 #   without it the Unix epoch.
+# * LICENSE and NOTICE (the EFF wordlist the web app serves, CC BY 3.0 US) go
+#   to /usr/share/doc/hush.
 # * The binary is root-owned and read-only; /data (SQLite and the disk file
 #   store by default, mount a volume here) is the runtime user's alone.
 ARG SOURCE_DATE_EPOCH
-RUN mkdir -p /rootfs/etc/ssl/certs /rootfs/data \
+RUN mkdir -p /rootfs/etc/ssl/certs /rootfs/data /rootfs/usr/share/doc/hush \
  && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ \
  && cp /out/hush /rootfs/hush \
+ && cp LICENSE NOTICE /rootfs/usr/share/doc/hush/ \
  && chown -R 0:0 /rootfs \
  && chown 65532:65532 /rootfs/data \
  && chmod 0755 /rootfs /rootfs/etc /rootfs/etc/ssl /rootfs/etc/ssl/certs \
- && chmod 0644 /rootfs/etc/ssl/certs/ca-certificates.crt \
+ && chmod 0755 /rootfs/usr /rootfs/usr/share /rootfs/usr/share/doc /rootfs/usr/share/doc/hush \
+ && chmod 0644 /rootfs/etc/ssl/certs/ca-certificates.crt /rootfs/usr/share/doc/hush/LICENSE /rootfs/usr/share/doc/hush/NOTICE \
  && chmod 0555 /rootfs/hush \
  && chmod 0700 /rootfs/data \
  && find /rootfs -exec touch -d "@${SOURCE_DATE_EPOCH:-0}" {} +
@@ -95,6 +102,6 @@ LABEL org.opencontainers.image.title="hush" \
       org.opencontainers.image.description="End-to-end encrypted secret sharing" \
       org.opencontainers.image.source="https://github.com/HBTGmbH/hush" \
       org.opencontainers.image.url="https://github.com/HBTGmbH/hush" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="MIT AND CC-BY-3.0-US" \
       org.opencontainers.image.version="${VERSION}"
 ENTRYPOINT ["/hush"]

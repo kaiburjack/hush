@@ -33,7 +33,8 @@ cache='public, max-age=31536000, immutable'
 sync() { aws s3 sync "$out/assets/" "$BUCKET/assets/" --size-only --no-progress --cache-control "$cache" --exclude '*' "$@"; }
 sync --include '*.js' --content-type 'text/javascript; charset=utf-8'
 sync --include '*.css' --content-type 'text/css; charset=utf-8'
-sync --include '*' --exclude '*.js' --exclude '*.css' --exclude '*.gz' # other types: guessed from the extension
+sync --include '*.txt' --content-type 'text/plain; charset=utf-8' # the passphrase word list
+sync --include '*' --exclude '*.js' --exclude '*.css' --exclude '*.txt' --exclude '*.gz' # other types: guessed from the extension
 
 # 3. Keep the manifest (file -> sha384) for retention bookkeeping, outside
 #    the served prefix: nginx only serves */assets/*.

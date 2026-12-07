@@ -637,7 +637,7 @@ func proxyTo(base string) http.Handler {
 			return
 		}
 		req.Header = r.Header.Clone()
-		res, err := http.DefaultTransport.RoundTrip(req)
+		res, err := testTransport.RoundTrip(req)
 		if err != nil {
 			http.Error(w, err.Error(), 502)
 			return

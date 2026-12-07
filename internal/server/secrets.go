@@ -132,7 +132,7 @@ func (s *Server) configDoc(caller, user *auth.User) configResp {
 		Timeouts: map[string]any{"apiMs": (c.HTTP.APIReadTimeout.D() + c.HTTP.APIWriteTimeout.D()).Milliseconds(),
 			"transferIdleMs": c.HTTP.TransferIdleTimeout.D().Milliseconds()},
 		UI: map[string]any{"helpPage": c.UI.HelpPage, "themeSwitcher": c.UI.ThemeSwitcher, "languageSwitcher": c.UI.LanguageSwitcher,
-			"hideAppName": c.UI.HideAppName, "privacyNoticeUrl": strPtr(c.UI.PrivacyNoticeURL), "imprintUrl": strPtr(c.UI.ImprintURL)},
+			"hideAppName": c.UI.HideAppName, "passwordGenerator": c.UI.PasswordGenerator, "privacyNoticeUrl": strPtr(c.UI.PrivacyNoticeURL), "imprintUrl": strPtr(c.UI.ImprintURL)},
 		Build: s.buildID,
 	}
 }

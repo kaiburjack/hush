@@ -161,18 +161,33 @@ a {
   flex-direction: column;
 }
 
+/* Header: brand, then the nav and the account action (sign in / out) on one row. Below 768 px
+   the brand and the action share the first row and the nav gets a row of its own, which
+   scrolls sideways when its links don't fit (Layout.tsx useNavStrip), so it never wraps. */
 .topbar {
-  padding-left: max(1.5rem, env(safe-area-inset-left));
-  padding-right: max(1.5rem, env(safe-area-inset-right));
-  display: flex;
-  flex-wrap: wrap;
+  --topbar-pad-left: max(var(--topbar-pad, 1.5rem), env(safe-area-inset-left));
+  --topbar-pad-right: max(var(--topbar-pad, 1.5rem), env(safe-area-inset-right));
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "brand nav account";
   align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
   width: 100%;
   max-width: 880px;
   margin: 0 auto;
-  padding: 1.1rem 1.5rem;
+  padding: 1.1rem var(--topbar-pad-right) 1.1rem var(--topbar-pad-left);
+}
+.topbar > .brand {
+  grid-area: brand;
+  margin-right: 1rem;
+}
+.topbar > .nav {
+  grid-area: nav;
+}
+/* Margins, not a column gap: without accounts there is no third column, and no gap for it. */
+.topbar > .account {
+  grid-area: account;
+  display: flex;
+  margin-left: 0.75rem;
 }
 
 .brand {
@@ -205,6 +220,9 @@ a {
   flex-wrap: wrap;
   justify-content: flex-end;
 }
+.nav > * {
+  white-space: nowrap;
+}
 .nav a,
 .nav-button {
   color: var(--muted);
@@ -230,8 +248,48 @@ a {
 }
 .nav-button {
   border: 1px solid var(--line);
-  margin-left: 0.5rem;
   color: var(--ink);
+}
+@media (max-width: 767px) {
+  .topbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "brand account"
+      "nav nav";
+    row-gap: 0.6rem;
+  }
+  .topbar > .brand {
+    justify-self: start;
+    margin-right: 0;
+  }
+  /* One row, edge to edge (its padding lines the first link up with the brand), scrolling. */
+  .nav {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    margin-left: calc(-1 * var(--topbar-pad-left));
+    margin-right: calc(-1 * var(--topbar-pad-right));
+    padding-left: var(--topbar-pad-left);
+    padding-right: var(--topbar-pad-right);
+  }
+  .nav::-webkit-scrollbar {
+    display: none;
+  }
+  .nav > * {
+    flex: none;
+  }
+  /* More links behind an edge: it fades out. */
+  .nav[data-fade="end"] {
+    mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+  }
+  .nav[data-fade="start"] {
+    mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+  }
+  .nav[data-fade="both"] {
+    mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+  }
 }
 
 .main {
@@ -1119,7 +1177,9 @@ input.mono-input {
 
 @media (max-width: 560px) {
   .topbar {
-    padding: 0.9rem 1rem;
+    --topbar-pad: 1rem;
+    padding-top: 0.9rem;
+    padding-bottom: 0.9rem;
   }
   .main {
     padding-left: 1rem;
@@ -1225,27 +1285,30 @@ h2[tabindex="-1"]:focus,
   margin: 0;
 }
 
+/* Replies waiting: a count over the link's top-right corner (out of the flow, so it takes no
+   space while there is none and moves nothing when it appears), clear of the text before it
+   and of the next link's text. */
 .nav-badged {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
+  position: relative;
 }
 .nav-badge {
-  display: inline-grid;
+  position: absolute;
+  top: calc(50% - 1.25rem);
+  right: -0.5rem;
+  display: grid;
   place-items: center;
-  min-width: 1.35rem;
-  height: 1.35rem;
-  padding: 0 0.3rem;
+  min-width: 1.05rem;
+  height: 1.05rem;
+  padding: 0 0.25rem;
   border-radius: 999px;
-  font-size: 0.75rem;
+  font-size: 0.6875rem;
   font-weight: 700;
   line-height: 1;
   background: var(--primary);
   color: var(--on-primary);
+  box-shadow: 0 0 0 2px var(--paper);
   font-variant-numeric: tabular-nums;
-}
-.nav-badge.is-empty {
-  visibility: hidden;
+  pointer-events: none;
 }
 
 .brand-mark,
@@ -1433,14 +1496,10 @@ h2[tabindex="-1"]:focus,
 @media (max-width: 560px) {
   .nav {
     gap: 0;
-    justify-content: flex-start;
   }
   .nav a,
   .nav-button {
     padding: 0.4rem 0.55rem;
-  }
-  .nav-button {
-    margin-left: 0;
   }
   .footer-controls {
     margin-left: 0;
@@ -1592,4 +1651,82 @@ h2[tabindex="-1"]:focus,
 .update-notice-actions .btn {
   min-height: 44px;
   min-width: 44px;
+}
+
+/* ---------- Password generator (components/generator.tsx) ---------- */
+
+.gen {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+  min-width: 0;
+}
+.gen-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.gen-copy {
+  display: inline-flex;
+}
+.gen-copy.is-off {
+  visibility: hidden;
+}
+.gen-chevron {
+  display: inline-block;
+  width: 0.45rem;
+  height: 0.45rem;
+  margin: -0.2rem 0 0 0.1rem;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+}
+.gen-options-toggle[aria-expanded="true"] .gen-chevron {
+  margin-top: 0.25rem;
+  transform: rotate(-135deg);
+}
+.gen-question {
+  font-weight: 600;
+  font-size: 0.9375rem;
+}
+/* Strength, option problems and word-list states share this line (sized to the longest). */
+.gen-status {
+  margin: 0;
+}
+.gen-status > * {
+  font-size: 0.8125rem;
+}
+.gen-panel {
+  margin: 0;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-sunk);
+  padding: 1rem;
+  display: grid;
+  gap: 1rem;
+}
+.gen-panel[hidden] {
+  display: none;
+}
+.gen-kind {
+  margin-bottom: 0;
+}
+.segmented button[role="radio"][aria-checked="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.gen-toggles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.75rem 1.25rem;
+}
+/* The characters themselves (A–Z, the symbols, the look-alikes). */
+.gen-classes .field-hint {
+  font-family: var(--font-mono);
+}
+.gen-number input {
+  max-width: 8rem;
 }

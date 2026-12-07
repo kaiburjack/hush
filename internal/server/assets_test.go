@@ -45,7 +45,9 @@ func viteFS(index string) fstest.MapFS {
 		"assets/index-1.css": {Data: []byte(strings.Repeat("body{color:red}\n", 200))},
 		"assets/plain-1.css": {Data: []byte("p{margin:0}")},
 		"assets/icon-1.svg":  {Data: []byte("<svg/>")},
-		"favicon.svg":        {Data: []byte("<svg/>")},
+		// The passphrase word list: data the app fetch()es, not a tag.
+		"assets/wordlist-1.txt": {Data: []byte("# attribution\n" + strings.Repeat("abacus\nabdomen\n", 200))},
+		"favicon.svg":           {Data: []byte("<svg/>")},
 	}
 }
 
@@ -170,11 +172,14 @@ func TestAssetsCSPAndIntegrityPolicy(t *testing.T) {
 		}
 		h := get(srv, "/").Header()
 		csp := h.Get("Content-Security-Policy")
-		script, style := "script-src 'self';", "style-src 'self';"
+		script, style, connect := "script-src 'self';", "style-src 'self';", "connect-src 'self';"
 		if base != "" {
 			script, style = "script-src 'self' https://static.example.com:8443;", "style-src 'self' https://static.example.com:8443;"
+			// The word list is fetched from the asset origin (CORS, with integrity).
+			connect = "connect-src 'self' https://static.example.com:8443;"
 		}
-		if !strings.Contains(csp, script) || !strings.Contains(csp, style) || strings.Count(csp, "static.example.com") != 2*min(len(base), 1) ||
+		if !strings.Contains(csp, script) || !strings.Contains(csp, style) || !strings.Contains(csp, connect) ||
+			strings.Count(csp, "static.example.com") != 3*min(len(base), 1) ||
 			!strings.Contains(csp, "require-trusted-types-for 'script'; trusted-types 'none'") {
 			t.Errorf("base %q: CSP %s", base, csp)
 		}
@@ -254,7 +259,7 @@ func TestExportAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Version != "1.2.3" || m.Build != srv.buildID || len(m.Files) != 5 {
+	if m.Version != "1.2.3" || m.Build != srv.buildID || len(m.Files) != 6 {
 		t.Fatalf("manifest %+v", m)
 	}
 	out := os.DirFS(dir)
@@ -272,6 +277,11 @@ func TestExportAssets(t *testing.T) {
 	gz, err := fs.ReadFile(out, "assets/index-1.js.gz")
 	if err != nil || !bytes.Equal(gunzip(t, gz), fsys["assets/index-1.js"].Data) {
 		t.Fatalf("gzip sibling: %v", err)
+	}
+	// The word list (.txt) gets a gzip sibling for gzip_static too.
+	gz, err = fs.ReadFile(out, "assets/wordlist-1.txt.gz")
+	if err != nil || !bytes.Equal(gunzip(t, gz), fsys["assets/wordlist-1.txt"].Data) || m.Files["assets/wordlist-1.txt"] != sri(fsys["assets/wordlist-1.txt"].Data) {
+		t.Fatalf("word list: gzip sibling %v, sri %q", err, m.Files["assets/wordlist-1.txt"])
 	}
 	if _, err := os.Stat(filepath.Join(dir, "assets", "chunk-1.js.gz")); err == nil {
 		t.Error("gzip sibling for a file gzip doesn't shrink")
@@ -481,6 +491,32 @@ func TestCacheGuardIDPath(t *testing.T) {
 			if h.Get("Cache-Control") != want || h.Get("CDN-Cache-Control") != ccNoStore || h.Get("Surrogate-Control") != ccNoStore {
 				t.Errorf("%q %d: %v", tc.set, code, h)
 			}
+		}
+	}
+}
+
+// The word list is served as UTF-8 text (explicitly: the FROM scratch image
+// has no mime.types), compressed when the client accepts gzip, and its
+// decoded body matches the SRI value the bundle carries.
+func TestWordlistAssetServed(t *testing.T) {
+	t.Parallel()
+	fsys := viteFS(viteIndex)
+	srv, err := assetServer(t, fsys, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enc := range []string{"identity", "gzip"} {
+		w := get(srv, "/assets/wordlist-1.txt", "Accept-Encoding", enc)
+		body := w.Body.Bytes()
+		if enc == "gzip" {
+			if w.Header().Get("Content-Encoding") != "gzip" {
+				t.Fatal("word list not served compressed")
+			}
+			body = gunzip(t, body)
+		}
+		if w.Code != 200 || w.Header().Get("Content-Type") != "text/plain; charset=utf-8" || w.Header().Get("X-Content-Type-Options") != "nosniff" ||
+			!bytes.Equal(body, fsys["assets/wordlist-1.txt"].Data) || srv.assets["assets/wordlist-1.txt"].sri != sri(body) {
+			t.Errorf("%s: %d %v", enc, w.Code, w.Header())
 		}
 	}
 }

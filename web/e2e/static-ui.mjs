@@ -3,10 +3,13 @@
  * the documented security headers (CSP naming the API), SPA fallback, and a runtime
  * /config.json naming the API. One listener per argument:
  *
- *   node e2e/static-ui.mjs 18412=http://localhost:18411 18413=-
+ *   node e2e/static-ui.mjs 18412=http://localhost:18411 18413=- 18419=assets:http://localhost:18418
  *
- * "-" serves no config.json (404: same-origin mode). Binds 127.0.0.1 only; browse it as
- * http://localhost:<port> or http://127.0.0.1:<port> (different sites to the browser).
+ * "-" serves no config.json (404: same-origin mode). "assets:<origin>" is an asset origin
+ * (http.assets_url = http://127.0.0.1:<port>/hush, examples/asset-origin) instead: only
+ * /hush/assets/<file>, with Access-Control-Allow-Origin for that Hush origin. Binds 127.0.0.1
+ * only; browse it as http://localhost:<port> or http://127.0.0.1:<port> (different sites to the
+ * browser).
  */
 import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
@@ -83,7 +86,37 @@ function fileAt(urlPath) {
   }
 }
 
+/** An asset origin: flat file names below /hush/assets/, CORS for `allowed` only (examples/asset-origin). */
+function assetOrigin(allowed) {
+  return (req, res) => {
+    const path = new URL(req.url ?? "/", "http://x").pathname;
+    const name = /^\/hush\/assets\/([A-Za-z0-9_-][A-Za-z0-9_.-]*)$/.exec(path)?.[1];
+    const file = name && (req.method === "GET" || req.method === "HEAD") ? fileAt(`/assets/${name}`) : null;
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (!file) {
+      res.writeHead(404, { "Cache-Control": "no-store", "Content-Type": "text/plain" }).end("not found");
+      return;
+    }
+    const cors = req.headers.origin === allowed ? { "Access-Control-Allow-Origin": allowed } : {};
+    res.writeHead(200, {
+      ...cors,
+      Vary: "Origin",
+      "Cache-Control": "public, max-age=31536000, immutable",
+      "Content-Type": TYPES[extname(file)] ?? "application/octet-stream",
+    });
+    if (req.method === "HEAD") res.end();
+    else createReadStream(file).pipe(res);
+  };
+}
+
 function listen(port, apiUrl) {
+  if (apiUrl.startsWith("assets:")) {
+    const server = createServer(assetOrigin(apiUrl.slice("assets:".length)));
+    return new Promise((ok, fail) => {
+      server.once("error", fail);
+      server.listen(port, "127.0.0.1", () => ok(server));
+    });
+  }
   const api = apiUrl === "-" ? "" : apiUrl;
   const origin = api ? new URL(api).origin : "";
   const headers = securityHeaders(origin);
@@ -117,7 +150,7 @@ function listen(port, apiUrl) {
 
 const specs = process.argv.slice(2);
 if (specs.length === 0) {
-  console.error("usage: node e2e/static-ui.mjs <port>=<apiUrl|->...");
+  console.error("usage: node e2e/static-ui.mjs <port>=<apiUrl|-|assets:origin>...");
   process.exit(2);
 }
 // In order: the last port answering means every listener is up (Playwright waits for it).

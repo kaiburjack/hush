@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { api, type CreateSecretRequest, type CreateSecretResponse } from "../api";
 import { PasswordField, ExpiryField, SecretInput, Toggle } from "../components/fields";
+import { useGeneratorOptions } from "../components/generator";
 import {
   ErrorNotice,
   ErrorSlot,
@@ -111,6 +112,9 @@ function CreatePageBody() {
   const [recipient, setRecipient] = useState("");
   const [notify, setNotify] = useState(false);
   const [notifyLabel, setNotifyLabel] = useState("");
+  /** Password generator options (shared by the secret text and the link password; remembered). */
+  const generatorState = useGeneratorOptions();
+  const generator = cfg.ui.passwordGenerator ? generatorState : undefined;
   const [progress, setProgress] = useState<{ phase: Phase; done: number; total: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -386,6 +390,7 @@ function CreatePageBody() {
           disabled={busy || hasPending}
           maxEnvelopeBytes={createLimit(cfg)}
           signInMaxBytes={signInLimit(cfg)}
+          generator={generator}
         />
 
         <fieldset className="options" disabled={busy || hasPending}>
@@ -413,6 +418,7 @@ function CreatePageBody() {
               onChange={setPassword}
               hint={t("create.passwordHint")}
               autoFocus
+              generator={generator}
             />
           )}
           {!forceSeparate && (

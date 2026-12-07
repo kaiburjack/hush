@@ -177,7 +177,7 @@ func newFaultEnv(t *testing.T, st store.Store, o faultOpts) *env {
 	ts.Start()
 	t.Cleanup(ts.Close)
 	jar, _ := cookiejar.New(nil)
-	return &env{t: t, ts: ts, srv: srv, st: st, blobs: bl, audit: buf, client: &http.Client{Jar: jar}}
+	return &env{t: t, ts: ts, srv: srv, st: st, blobs: bl, audit: buf, client: &http.Client{Transport: testTransport, Jar: jar}}
 }
 
 func quotaCounter(t *testing.T, st store.Store) string {

@@ -29,11 +29,11 @@ release's files. See the README section
    On MinIO, use the same policy with an `aws:SourceIp` condition for the proxy's address.
    CI gets a separate key that may only `s3:PutObject` under `hush/`.
 2. Run nginx with [`nginx.conf`](nginx.conf). List your Hush origin(s) in the `$cors_origin`
-   map. The pages load the files with `crossorigin="anonymous"`, which Subresource Integrity
-   needs across origins, so without a matching `Access-Control-Allow-Origin` the browser
-   refuses them.
+   map. The pages load the files with `crossorigin="anonymous"` and `fetch()` the passphrase
+   word list (`wordlist-<hash>.txt`), both CORS requests, which Subresource Integrity needs
+   across origins, so without a matching `Access-Control-Allow-Origin` the browser refuses them.
 3. Set `http.assets_url: https://static.example.com/hush` (Helm: `assetsUrl`). Hush adds the
-   origin to `script-src` and `style-src` in its CSP.
+   origin to `script-src`, `style-src` and `connect-src` in its CSP.
 
 ## Every release
 
@@ -64,7 +64,7 @@ the last few months lists (`manifests/<build>.json`, written by `sync.sh`).
 
 Availability, not integrity. Every `<script>` and stylesheet tag in Hush's `index.html`
 carries `integrity="sha384-…"`, computed at startup from the bytes embedded in the
-binary. Hush serves `index.html` itself, so the bucket can't change those hashes.
+binary, and the bundle fetches the word list with the SHA-384 the build put into it. Hush serves `index.html` itself, so the bucket can't change those hashes.
 A modified file is refused by the browser, and the worst a compromised bucket or proxy can
 do is break the page. Hush also sends `Integrity-Policy: blocked-destinations=(script)`,
 so supporting browsers refuse any script that has no integrity metadata.
