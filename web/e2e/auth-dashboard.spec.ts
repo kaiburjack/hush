@@ -1,4 +1,4 @@
-import { SSO, createSecret, expect, login, openFresh, test, uniqueEmail } from "./fixtures";
+import { createSecret, expect, login, openFresh, signInInPage, SSO, test, uniqueEmail } from "./fixtures";
 
 test.describe("OIDC sign-in (mock provider)", () => {
   test("signed-out visitors must sign in to create, and are sent back where they were", async ({ page }) => {
@@ -24,7 +24,7 @@ test.describe("OIDC sign-in (mock provider)", () => {
   });
 
   test("email domains outside the allow-list are rejected", async ({ page }) => {
-    await login(page, "mallory@evil.test");
+    await signInInPage(page, "mallory@evil.test");
     await expect(page.getByRole("heading", { name: "Sign-in failed" })).toBeVisible();
     await expect(page.getByText(/not allowed to use this service/)).toBeVisible();
     await page.goto(SSO + "/");
@@ -32,7 +32,7 @@ test.describe("OIDC sign-in (mock provider)", () => {
   });
 
   test("look-alike domains are rejected", async ({ page }) => {
-    await login(page, "eve@example.com.evil.test");
+    await signInInPage(page, "eve@example.com.evil.test");
     await expect(page.getByRole("heading", { name: "Sign-in failed" })).toBeVisible();
   });
 
@@ -50,7 +50,7 @@ test.describe("OIDC sign-in (mock provider)", () => {
   });
 
   test("open redirects via ?next= are neutralised", async ({ page }) => {
-    await login(page, uniqueEmail("redir"), "//evil.test/phish");
+    await signInInPage(page, uniqueEmail("redir"), "//evil.test/phish");
     await expect(page).toHaveURL(SSO + "/");
   });
 

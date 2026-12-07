@@ -124,7 +124,29 @@ export const uniqueEmail = (prefix: string, domain = "example.com") =>
   `${prefix}-${process.pid}-${Date.now().toString(36)}-${counter++}@${domain}`;
 
 /** Signs in through the mock OIDC provider on the SSO instance. */
+/**
+ * Signs in on the "sso" instance, then opens `next`. The sign-in runs as HTTP requests that share
+ * the page's cookies, and the page starts with a plain navigation: after the form's
+ * POST → 302 → 303 chain in the page, Chrome on the slow Linux CI runners sometimes left Playwright
+ * without the page's network events, so page.route() mocks never applied (a mocked 401 reached
+ * the real server and created the secret). Tests of the sign-in flow itself (rejections, the
+ * denied page, next= handling) use signInInPage.
+ */
 export async function login(page: Page, email: string, next = "/") {
+  const form = await page.request.get(`${SSO}/auth/login?next=${encodeURIComponent(next)}`);
+  expect(form.ok(), "mock sign-in page").toBe(true);
+  const unescape = (v: string) => v.replace(/&#34;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  const hidden = Object.fromEntries(
+    [...(await form.text()).matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((m) => [m[1]!, unescape(m[2]!)]),
+  );
+  expect(Object.keys(hidden), "the mock sign-in form's hidden fields").toContain("state");
+  const done = await page.request.post(form.url(), { form: { ...hidden, email, name: "Dev User", verified: "1" } });
+  expect(done.ok(), `signed in and redirected to ${next}`).toBe(true);
+  await page.goto(`${SSO}${next}`);
+}
+
+/** Signs in through the mock provider's page in the browser, ending wherever the flow ends. */
+export async function signInInPage(page: Page, email: string, next = "/") {
   await page.goto(`${SSO}/auth/login?next=${encodeURIComponent(next)}`);
   await expect(page.getByRole("heading", { name: "Mock sign-in" })).toBeVisible();
   await page.locator("#email").fill(email);

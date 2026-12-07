@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { APIRequestContext, Browser, Page } from "@playwright/test";
-import { SSO, createSecret, expect, login, openFresh, readNdjson, test, testBytes, uniqueEmail } from "./fixtures";
+import { createSecret, expect, login, openFresh, readNdjson, signInInPage, SSO, test, testBytes, uniqueEmail } from "./fixtures";
 
 interface AuditLine {
   time: string;
@@ -152,7 +152,7 @@ test.describe("audit log, webhooks and metrics (SSO instance)", () => {
 
   test("denied sign-ins are audited", async ({ page }) => {
     const email = uniqueEmail("denied", "evil.test");
-    await login(page, email);
+    await signInInPage(page, email);
     await expect(page.getByRole("heading", { name: "Sign-in failed" })).toBeVisible();
     const line = audit().find((l) => l.event === "auth.login_denied" && l.details?.email === email);
     expect(line?.details?.reason).toBe("not_allowed");

@@ -1,5 +1,5 @@
 /** Sign-in edge cases, dashboard empty states and receipt transitions. */
-import { OPEN, SSO, createSecret, expect, login, openFresh, test, testBytes, uniqueEmail } from "./fixtures";
+import { createSecret, expect, login, OPEN, openFresh, signInInPage, SSO, test, testBytes, uniqueEmail } from "./fixtures";
 
 test.describe("sign-in edge cases", () => {
   test("deep links survive the sign-in round trip (next=/dashboard)", async ({ page }) => {
@@ -23,14 +23,14 @@ test.describe("sign-in edge cases", () => {
       ["javascript:alert(1)", "/"],
     ] as const) {
       await page.context().clearCookies();
-      await login(page, uniqueEmail("next"), next);
+      await signInInPage(page, uniqueEmail("next"), next);
       await expect(page, next).toHaveURL(SSO + want);
     }
   });
 
   test("the denied page explains why, offers a way back and sets no session", async ({ page, context }) => {
     const email = uniqueEmail("nope", "evil.test");
-    await login(page, email);
+    await signInInPage(page, email);
     await expect(page.getByRole("heading", { name: "Sign-in failed" })).toBeVisible();
     await expect(page.getByText(`Your account (${email}) is not allowed to use this service.`)).toBeVisible();
     await expect(page.getByRole("link", { name: "Back" })).toHaveAttribute("href", "/");
