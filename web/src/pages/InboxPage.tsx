@@ -159,6 +159,12 @@ function InboxPageBody() {
     }
   };
 
+  // A spinner is showing: the status, or the reply's key, is still on its way.
+  const loading =
+    !gone &&
+    error == null &&
+    (!info || (info.status === "fulfilled" && !!info.secretId && !keyError && !(linkKey && material)));
+
   return (
     <div className="page">
       <PageHeader title={t("inbox.title")}>
@@ -250,11 +256,15 @@ function InboxPageBody() {
         </Notice>
       )}
 
-      <p>
-        <Link className="text-link" to="/request">
-          {t("inbox.newRequest")}
-        </Link>
-      </p>
+      {/* Only once the status is shown: below a spinner, it would move down when the answer
+          (or the key) replaces the spinner. Appearing below moves nothing. */}
+      {!loading && (
+        <p>
+          <Link className="text-link" to="/request">
+            {t("inbox.newRequest")}
+          </Link>
+        </p>
+      )}
     </div>
   );
 }

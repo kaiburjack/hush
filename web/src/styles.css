@@ -1194,6 +1194,14 @@ input.mono-input {
   .btn-large {
     width: 100%;
   }
+  /* A label that doesn't fit wraps instead of widening the page: long German labels with a
+     wide system font (DejaVu Sans on Linux) or a larger text size. In a wrapping row the
+     button moves to its own line first. */
+  .btn {
+    white-space: normal;
+    text-wrap: balance;
+    max-width: 100%;
+  }
   .slip {
     padding: 1.25rem;
   }

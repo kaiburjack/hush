@@ -52,6 +52,10 @@ const STRINGS = {
     receipts: "Receipts in this browser",
     pending: "Not opened yet",
     need: "What do you need?",
+    inbox: "Request inbox",
+    noReply: "No reply yet",
+    newRequest: "Make a new request",
+    requestLink: "Link to send",
     createRequest: "Create request link",
     requestReady: "Your request is ready",
     signInCreate: "Sign in to create secrets",
@@ -79,6 +83,10 @@ const STRINGS = {
     receipts: "Lesebestätigungen in diesem Browser",
     pending: "Noch nicht geöffnet",
     need: "Was benötigen Sie?",
+    inbox: "Posteingang der Anfrage",
+    noReply: "Noch keine Antwort",
+    newRequest: "Neue Anfrage erstellen",
+    requestLink: "Zu versendender Link",
     createRequest: "Anfrage-Link erstellen",
     signInCreate: "Melden Sie sich an, um Geheimnisse zu erstellen",
     signInRequest: "Melden Sie sich an, um Geheimnisse anzufragen",
@@ -287,6 +295,20 @@ for (const lang of ["en", "de"] as const) {
       await expect(page.locator(".pill-pending")).toHaveCount(3, { timeout: 30_000 });
       await expect(page.locator(".pill-pending").first()).toContainText(L.pending);
       await expectStable(page, `${lang} receipts: list`);
+    });
+
+    test("request inbox: status", async ({ page }) => {
+      await page.goto(OPEN + "/request");
+      await page.getByLabel(L.need).fill("slow inbox");
+      await page.getByRole("button", { name: L.createRequest }).click();
+      await expect(page.getByRole("heading", { name: L.requestReady })).toBeVisible({ timeout: 30_000 });
+      const id = new URL(await page.getByLabel(L.requestLink).inputValue()).pathname.split("/").pop()!;
+      await slow(page, `**/api/requests/${id}/response`, "GET");
+      await openFresh(page, `${OPEN}/inbox/${id}`);
+      await expect(page.getByRole("heading", { name: L.inbox })).toBeVisible();
+      await expect(page.getByRole("heading", { name: L.noReply })).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByRole("link", { name: L.newRequest })).toBeVisible();
+      await expectStable(page, `${lang} inbox: load`);
     });
 
     test("receipt page: status", async ({ page, browser }) => {
