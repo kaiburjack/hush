@@ -12,6 +12,10 @@
  *   first branch whose flags all hold (FLAGS; `!` negates) is kept, the others dropped;
  * - TOKENS: placeholders for the instance's values, replaced HTML-escaped.
  *
+ * The offline page (offline.html, the service worker's answer to a page load without a connection,
+ * src/sw/worker.ts) is rendered here too: the top bar without the account area, and the whole
+ * OfflinePage below it.
+ *
  * Only what the server can know is prerendered: views that depend on the URL fragment or on this
  * browser's storage (a tracking page, an inbox, a request reply form) get the top bar only, and
  * their content appears below it when the app renders, moving nothing. Nothing below the heading
@@ -21,9 +25,11 @@
 import { options, render } from "preact";
 import { AppRoutes } from "../App";
 import { DEFAULT_POLICY, DEFAULT_UI, type AppConfig } from "../api";
+import { Layout } from "../components/Layout";
+import { OfflinePage } from "../components/ui";
 import { StaticConfig } from "../config";
 import { LANGS, setLang, type Lang } from "../i18n/core";
-import { MemoryRouter } from "../lib/router";
+import { MemoryRouter, Route, Routes } from "../lib/router";
 
 /** The conditions the server evaluates (internal/server/prerender.go prerenderFlags). */
 export const FLAGS = ["readOnly", "requests", "receipts", "helpPage", "auth", "user", "requireForCreate", "logo", "hideAppName"] as const;
@@ -139,6 +145,30 @@ export const ROUTES: RouteSpec[] = [
   { pattern: "*", path: "/hushpr-not-found", views: [{ when: "", flags: {} }] },
 ];
 
+/** offline.html's routes: the layout around the offline page, whatever the path. */
+function OfflineRoutes() {
+  return (
+    <Routes>
+      <Route element={<Layout />}>
+        <Route path="*" element={<OfflinePage />} />
+      </Route>
+    </Routes>
+  );
+}
+
+/** What a template is made of: a page's (the app's routes; heading only) or offline.html's. */
+interface Shape {
+  tree: typeof AppRoutes;
+  /** The sign-in/sign-out area (offline it couldn't do anything). */
+  account: boolean;
+  /** What of the rendered <main> is kept. */
+  content: (main: Element) => Node[];
+}
+
+const PAGE: Shape = { tree: AppRoutes, account: true, content: (main) => headingOf(main) };
+const OFFLINE: Shape = { tree: OfflineRoutes, account: false, content: (main) => [...main.cloneNode(true).childNodes] };
+const OFFLINE_ROUTE: RouteSpec = { pattern: "offline", path: "/hushpr-offline", views: [{ when: "", flags: {} }] };
+
 function configFor(f: Flags): AppConfig {
   return {
     appName: TOKENS.appName,
@@ -164,14 +194,14 @@ function configFor(f: Flags): AppConfig {
 }
 
 /** The app at `path`, as its first render draws it (no effects run: nothing is fetched). */
-function renderAt(path: string, f: Flags, lang: Lang): Element {
+function renderAt(path: string, f: Flags, lang: Lang, Tree: typeof AppRoutes): Element {
   setLang(lang);
   const host = document.createElement("div");
   document.body.append(host);
   render(
     <StaticConfig config={configFor(f)}>
       <MemoryRouter initialEntries={[path]}>
-        <AppRoutes />
+        <Tree />
       </MemoryRouter>
     </StaticConfig>,
     host,
@@ -220,12 +250,12 @@ function headingOf(main: Element): Node[] {
 }
 
 /** One route's first view in one language, with the server's markers. */
-function template(route: RouteSpec, lang: Lang): string {
-  const base = renderAt(route.path, BASE, lang);
+function template(route: RouteSpec, lang: Lang, shape: Shape = PAGE): string {
+  const base = renderAt(route.path, BASE, lang, shape.tree);
   const shell = one(base, ".shell");
   const top = one(shell, "header.topbar");
   const alt = (alts: Alt[], pick: (view: Element) => Node[]) =>
-    alts.map((a) => ({ when: a.when, nodes: pick(renderAt(route.path, { ...BASE, ...a.flags }, lang)) }));
+    alts.map((a) => ({ when: a.when, nodes: pick(renderAt(route.path, { ...BASE, ...a.flags }, lang, shape.tree)) }));
 
   one(top, ".brand").replaceWith(...alternatives(alt(BRAND, (v) => [one(v, ".topbar > .brand")])));
   const nav = one(top, "nav");
@@ -235,13 +265,17 @@ function template(route: RouteSpec, lang: Lang): string {
     if (when === undefined) throw new Error(`prerender: no condition for the nav link to ${a.getAttribute("href")}`);
     a.replaceWith(...alternatives([{ when, nodes: [a] }]));
   }
-  one(top, ".account").replaceWith(
-    ...alternatives(alt(ACCOUNT, (v) => [...v.querySelectorAll(".topbar > .account")])),
-  );
+  if (shape.account) {
+    one(top, ".account").replaceWith(
+      ...alternatives(alt(ACCOUNT, (v) => [...v.querySelectorAll(".topbar > .account")])),
+    );
+  } else {
+    for (const el of top.querySelectorAll(".account")) el.remove();
+  }
 
   const main = one(shell, "main");
   main.replaceChildren(
-    ...(route.views ? alternatives(alt(route.views, (v) => headingOf(one(v, "main")))) : []),
+    ...(route.views ? alternatives(alt(route.views, (v) => shape.content(one(v, "main")))) : []),
   );
   while (main.nextSibling) main.nextSibling.remove(); // the footer and the update notice
 
@@ -267,6 +301,8 @@ export interface Prerendered {
   tokens: typeof TOKENS;
   langs: readonly Lang[];
   routes: { pattern: string; views: Record<Lang, string> }[];
+  /** offline.html's view (no sign-in link: the next token never appears). */
+  offline: Record<Lang, string>;
 }
 
 export function prerenderAll(): Prerendered {
@@ -276,5 +312,6 @@ export function prerenderAll(): Prerendered {
     pattern: r.pattern,
     views: Object.fromEntries(LANGS.map((l) => [l, template(r, l)])) as Record<Lang, string>,
   }));
-  return { v: 1, flags: FLAGS, tokens: TOKENS, langs: LANGS, routes };
+  const offline = Object.fromEntries(LANGS.map((l) => [l, template(OFFLINE_ROUTE, l, OFFLINE)])) as Record<Lang, string>;
+  return { v: 1, flags: FLAGS, tokens: TOKENS, langs: LANGS, routes, offline };
 }

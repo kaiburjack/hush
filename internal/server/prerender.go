@@ -40,6 +40,9 @@ import (
 // path, as the sign-in link's return path on a secret's page does); signed-in
 // ones get theirs rendered per request (it names them), never cached by
 // shared caches.
+//
+// The file also has the offline page's view (pwa.go): offline.html is made
+// from it at startup like a signed-out page, without the bundle.
 
 const prerenderFile = "prerender.json"
 
@@ -53,7 +56,9 @@ type prerenderDoc struct {
 		Pattern string            `json:"pattern"`
 		Views   map[string]string `json:"views"`
 	} `json:"routes"`
-	Script string `json:"script"`
+	// Offline is offline.html's view by language (optional).
+	Offline map[string]string `json:"offline"`
+	Script  string            `json:"script"`
 }
 
 // prerenderFlags are the conditions this server evaluates (render.tsx FLAGS).
@@ -184,6 +189,8 @@ type prerendered struct {
 	// inlined stylesheets'.
 	scriptCSP string
 	styleCSP  []string
+	// offline is offline.html (nil: the UI build has no offline view).
+	offline *staticAsset
 }
 
 // loadPrerender reads prerender.json and completes the views for this
@@ -226,7 +233,7 @@ func (s *Server) loadPrerender(static fs.FS, index []byte) (*prerendered, error)
 	p := &prerendered{langs: doc.Langs, tokens: doc.Tokens, tail: index[at+len(rootEl):]}
 	p.head, p.styleCSP = s.inlineStylesheets(index[:at+len(rootEl)])
 	p.scriptCSP = cspHash([]byte(doc.Script))
-	p.script = []byte(s.bootScriptTag(doc.Script))
+	p.script = []byte(s.bootScriptTag(doc.Script, false))
 
 	catchAll := false
 	for _, r := range doc.Routes {
@@ -271,7 +278,56 @@ func (s *Server) loadPrerender(static fs.FS, index []byte) (*prerendered, error)
 		rt.anon = newStaticAsset("index.html", page)
 		rt.anon.ctype = "text/html; charset=utf-8"
 	}
+	if len(doc.Offline) > 0 {
+		views := map[string]prTemplate{}
+		for _, l := range doc.Langs {
+			t, err := parsePrTemplate(doc.Offline[l])
+			if err != nil {
+				return nil, fmt.Errorf("%s: offline (%s): %w", prerenderFile, l, err)
+			}
+			views[l] = t
+		}
+		p.offline = newStaticAsset(offlineFile, s.offlinePage(p, views, doc.Script))
+	}
 	return p, nil
+}
+
+var (
+	externalScriptRe = regexp.MustCompile(`(?is)<script\b[^>]*\bsrc\s*=[^>]*>\s*</script>`)
+	modulePreloadRe  = regexp.MustCompile(`(?is)<link\b[^>]*\brel\s*=\s*"modulepreload"[^>]*>`)
+	iconLinkRe       = regexp.MustCompile(`(?is)<link\b[^>]*\brel\s*=\s*"icon"[^>]*>`)
+)
+
+// offlinePage is offline.html: the page without the bundle (no app runs
+// there, and none could load), the offline view in every language as a
+// signed-out visitor would see it, and the boot script, which shows it and
+// makes its button reload the page. Nothing on it needs the network: the
+// service worker has the default favicon; an operator's (theme.favicon_url)
+// gives way to an empty icon.
+func (s *Server) offlinePage(p *prerendered, views map[string]prTemplate, script string) []byte {
+	strip := func(b []byte) []byte { return modulePreloadRe.ReplaceAll(externalScriptRe.ReplaceAll(b, nil), nil) }
+	head := strip(p.head)
+	if s.cfg.Theme.FaviconURL != "" {
+		first := true
+		head = iconLinkRe.ReplaceAllFunc(head, func([]byte) []byte {
+			if !first {
+				return nil
+			}
+			first = false
+			return []byte(`<link rel="icon" href="data:,">`)
+		})
+	}
+	flags, r := s.prerenderFlags(nil), s.prerenderReplacer(p, nil, "")
+	var b bytes.Buffer
+	b.Write(head)
+	for _, l := range p.langs {
+		b.WriteString(`<template id="hush-pr-` + l + `">`)
+		_, _ = r.WriteString(&b, views[l].eval(flags)) // a bytes.Buffer never fails
+		b.WriteString(`</template>`)
+	}
+	b.WriteString(s.bootScriptTag(script, true))
+	b.Write(strip(p.tail))
+	return b.Bytes()
 }
 
 func cspHash(b []byte) string {
@@ -329,8 +385,9 @@ func integrityOf(tag []byte) []byte {
 
 // bootScriptTag is the boot script with this instance's theme settings,
 // which it reads from its own data attributes (the CSP hash covers only the
-// script's text, so it is the same for every instance).
-func (s *Server) bootScriptTag(script string) string {
+// script's text, so it is the same for every instance); offline: on
+// offline.html.
+func (s *Server) bootScriptTag(script string, offline bool) string {
 	t, ui := s.cfg.Theme, s.cfg.UI
 	var b strings.Builder
 	b.WriteString("<script")
@@ -349,6 +406,9 @@ func (s *Server) bootScriptTag(script string) string {
 	if ui.LanguageSwitcher {
 		b.WriteString(" data-lang-switcher")
 	}
+	if offline {
+		b.WriteString(" data-offline")
+	}
 	b.WriteString(">" + script + "</script>")
 	return b.String()
 }
@@ -357,26 +417,7 @@ func (s *Server) bootScriptTag(script string) string {
 // path (escaped, as the browser has it) for the sign-in link's return path;
 // "" leaves the placeholder.
 func (s *Server) prerenderPage(p *prerendered, rt *prRoute, user *auth.User, path string) []byte {
-	c := s.cfg
-	flags := map[string]bool{
-		"readOnly": c.ReadOnly, "requests": c.Requests.Enabled, "receipts": c.Receipts.Enabled,
-		"helpPage": c.UI.HelpPage, "auth": c.Auth.Enabled, "user": c.Auth.Enabled && user != nil,
-		"requireForCreate": c.Auth.Enabled && (c.Auth.RequireForCreate || c.Auth.RequireForAll),
-		"logo":             s.logoURL() != "", "hideAppName": c.UI.HideAppName,
-	}
-	// The values /api/config gives the app (configDoc), so its first render matches.
-	repl := []string{
-		p.tokens["appName"], htmlEscape(c.Theme.AppName),
-		p.tokens["logoUrl"], htmlEscape(s.logoURL()),
-		p.tokens["loginUrl"], htmlEscape(s.apiURL("/auth/login")),
-	}
-	if path != "" {
-		repl = append(repl, p.tokens["next"], encodeURIComponent(path))
-	}
-	if user != nil {
-		repl = append(repl, p.tokens["email"], htmlEscape(user.Email))
-	}
-	r := strings.NewReplacer(repl...)
+	flags, r := s.prerenderFlags(user), s.prerenderReplacer(p, user, path)
 	var b bytes.Buffer
 	b.Grow(len(p.head) + len(p.tail) + len(p.script) + 12<<10)
 	b.Write(p.head)
@@ -398,6 +439,36 @@ func (s *Server) prerenderPage(p *prerendered, rt *prRoute, user *auth.User, pat
 	b.Write(p.script)
 	b.Write(p.tail)
 	return b.Bytes()
+}
+
+// prerenderFlags are the templates' conditions for user (nil: signed out).
+func (s *Server) prerenderFlags(user *auth.User) map[string]bool {
+	c := s.cfg
+	return map[string]bool{
+		"readOnly": c.ReadOnly, "requests": c.Requests.Enabled, "receipts": c.Receipts.Enabled,
+		"helpPage": c.UI.HelpPage, "auth": c.Auth.Enabled, "user": c.Auth.Enabled && user != nil,
+		"requireForCreate": c.Auth.Enabled && (c.Auth.RequireForCreate || c.Auth.RequireForAll),
+		"logo":             s.logoURL() != "", "hideAppName": c.UI.HideAppName,
+	}
+}
+
+// prerenderReplacer fills in the placeholders: the values /api/config gives
+// the app (configDoc), so its first render matches. path "" leaves the
+// sign-in link's return path, a nil user the email.
+func (s *Server) prerenderReplacer(p *prerendered, user *auth.User, path string) *strings.Replacer {
+	c := s.cfg
+	repl := []string{
+		p.tokens["appName"], htmlEscape(c.Theme.AppName),
+		p.tokens["logoUrl"], htmlEscape(s.logoURL()),
+		p.tokens["loginUrl"], htmlEscape(s.apiURL("/auth/login")),
+	}
+	if path != "" {
+		repl = append(repl, p.tokens["next"], encodeURIComponent(path))
+	}
+	if user != nil {
+		repl = append(repl, p.tokens["email"], htmlEscape(user.Email))
+	}
+	return strings.NewReplacer(repl...)
 }
 
 // logoURL is /api/config's logoUrl ("" without a logo).

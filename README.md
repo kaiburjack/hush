@@ -731,7 +731,7 @@ everything that is safe to store and nothing else:
 | `/assets/*` | `public, max-age=31536000, immutable` (file names are content hashes) |
 | `/`, `/index.html`, `/receipt`, `/request`, `/dashboard`, `/receipts`, `/help` (the ID-free pages) | `http.html_cache_control`, default `no-cache`: stored, revalidated by ETag (304). With `http.html_cdn_max_age: 5m` the edge may serve it for 5 minutes without asking (`CDN-Cache-Control`, `Surrogate-Control`); after a deploy, purge or wait that long. With accounts (`auth.enabled`), `private, no-cache` instead (see below). |
 | `/s/…`, `/r/…`, `/inbox/…`, any other path (it may carry an ID) | `private, no-cache` (`no-store` if `html_cache_control` has it), plus `CDN-Cache-Control: no-store` and `Surrogate-Control: no-store`, always (see below) |
-| `/favicon.svg` | `public, no-cache` |
+| `/favicon.svg`, the app icons, `/manifest.webmanifest`, `/sw.js`, `/offline.html` | `public, no-cache` |
 | `/branding/*` | `immutable` for the `?v=<hash>` URLs Hush emits, else `public, no-cache` (or `theme.assets_max_age`) |
 | `/api/*`, `/auth/*`, `/livez`, `/healthz`, `/readyz`, any error or redirect | `no-store` (API: `no-store, no-transform`, so no edge recompresses API JSON) |
 
@@ -866,7 +866,8 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 `Origin-Agent-Cluster`, `X-Permitted-Cross-Domain-Policies: none`,
 `X-DNS-Prefetch-Control: off`, a `Permissions-Policy` denying everything but
 `clipboard-write`, a strict Content-Security-Policy (no `'unsafe-inline'`: the one inline script and
-stylesheet of a page are allowed by their hashes; Trusted Types; non-HTML responses get
+stylesheet of a page are allowed by their hashes; Trusted Types with one policy, which only
+registers the service worker; non-HTML responses get
 `default-src 'none'; sandbox`) and, on HTTPS, HSTS (`http.hsts_*`). Pages also
 carry `Integrity-Policy: blocked-destinations=(script)`, and every bundle tag has Subresource
 Integrity (see [Zero-downtime updates and asset hosting](#zero-downtime-updates-and-asset-hosting)). Details in
@@ -890,6 +891,22 @@ renders as soon as its bundle runs, drawing the same view over the prerendered o
 nothing moving (CLS 0). On a throttled phone profile (Slow 4G, 4× CPU) the largest paint comes
 about 100 ms after the HTML. Signed-out pages are computed once at startup, and a separately
 hosted UI keeps its plain `index.html`.
+
+### Install as an app
+
+Hush can be installed as an app: Chrome and Edge offer it, as do "Add to Home Screen" on Android
+and iOS. It then opens in its own window, with its icon and the theme's color. The manifest
+(`/manifest.webmanifest`) takes the name, colors and icon from `theme`. With
+`theme.favicon_url`, that URL is the app's icon: give an SVG, or a PNG of at least 512 px.
+
+A service worker (`/sw.js`) keeps a copy of the UI build's files and of an offline page, and
+nothing else. Pages still come from the server, each requested once. Only when there is no
+connection does the offline page answer, and its "Try again" button reloads the link, key
+included. API calls and anything a visitor typed, created or opened never go into its cache.
+Each new UI build replaces the worker and deletes the previous build's copies. Only pages that
+Hush serves register it: the pages' CSP allows exactly one Trusted Types policy, `hush-sw`,
+which accepts `/sw.js` and nothing else. A separately hosted UI doesn't register it. Details in
+[DESIGN §2.13](docs/DESIGN.md).
 
 ### Hosting the UI separately
 
@@ -967,7 +984,7 @@ http:
 
   (one line in practice; plus `Origin-Agent-Cluster: ?1` and the `Permissions-Policy` from the
   examples). The app needs no inline scripts or styles, `eval`, WebAssembly or workers, and runs
-  under Trusted Types with no policy. `style-src`, `img-src` and `font-src` name the API for the
+  under Trusted Types with no policy (it registers its service worker only on pages Hush serves). `style-src`, `img-src` and `font-src` name the API for the
   custom CSS, logo, favicon and any fonts or images that CSS loads from `/branding/` (Hush
   serves them with a CORP header that allows this; a logo or favicon on a third host must send
   `Cross-Origin-Resource-Policy: cross-origin` because of `require-corp`). `form-action 'self'`
@@ -1435,7 +1452,7 @@ for linters and commit conventions, and [SECURITY.md](SECURITY.md) to report a v
 The end-to-end suite (`web/e2e/`) builds the app, starts ten real server instances with
 different configs (`web/e2e/configs/`), a signature-checking webhook receiver and an SMTP
 sink (`cmd/hush-smtp-sink`), then
-drives the UI in Chrome. Every test fails on any uncaught browser error or CSP violation.
+drives the UI in Chrome and Firefox. Every test fails on any uncaught browser error or CSP violation.
 
 | Spec | Covers |
 |---|---|
@@ -1448,7 +1465,7 @@ drives the UI in Chrome. Every test fails on any uncaught browser error or CSP v
 | `branding-readonly` | theme, logo, colours, custom CSS, footer, read-only reader sharing the writer's database, disabled features |
 | `security` | security headers, CSRF, key and plaintext never sent to the server, rate limiting, tamper detection, mobile layout |
 | `api-crypto` | TypeScript crypto ↔ Go server compatibility at the API level |
-| `csp-strict` | the built app under the strictest policy (`style-src 'self'`, Trusted Types with no policies, COEP/CORP, a locked-down Permissions-Policy) injected by rewriting real responses: text, file, request and receipt flows, help, theme and language switches, branding; negative controls prove the policy is enforced |
+| `csp-strict` | the built app under the strictest policy (`style-src 'self'`, Trusted Types with only the service worker's policy, COEP/CORP, a locked-down Permissions-Policy) injected by rewriting real responses: text, file, request and receipt flows, help, theme and language switches, branding; negative controls prove the policy is enforced |
 | `network` | a misbehaving server via `page.route`: 502/503 on GETs retried automatically (Retry-After honoured), create never retried, hung status/open calls end in "didn't respond" with Try again, stalled uploads/downloads time out and can be retried or cancelled, 429 countdown, 507, `outcome_unknown`; every state checked for layout shift and on phones |
 | `prefetch` | `prefetchSecret: false` (top-level and under `policy`): no status lookup, generic one-time warning, open first then password, files, separate key |
 | `i18n` | the main flows in German (create, open, files, requests, receipts, help) with no overflow at 320 px and no layout shift; the switcher keeps form input, persists, sets `<html lang>`, and hides with `ui.languageSwitcher: false` |
@@ -1457,6 +1474,8 @@ drives the UI in Chrome. Every test fails on any uncaught browser error or CSP v
 | `recovery` | error recovery via `page.route` against the real server: a lost upload answer retried into `already_uploaded` (create and request replies, file checked byte for byte), `upload_in_progress` waited out with the same token and bytes, `408 too_slow`, a proxy's HTML 504 on the one-time open ("may have been opened", no retry), pages without WebCrypto (nothing fetched, the secret survives), requests whose reply file is still uploading (`fulfilling`) for responder, inbox and list, the notice after a sign-out the server couldn't revoke, and slow (throttled) create and reply uploads whose result replaces a scrolled form without moving anything; English and German, every state checked for layout shift and on phones |
 | `generator` | password generator for the secret and the link password: fill, copy, in-page "replace your text?" question, keyboard-only use, options remembered without the value, the passphrase word list as a separately fetched file with integrity and its CC BY attribution (a tampered file refused, a stalled one timing out and retried, a failed one moving nothing) from Hush, a separately hosted UI and an asset origin (`http.assets_url`, CORS), `ui.passwordGenerator: false`, German; desktop and phones, no layout shift while generating, opening options or waiting for the word list |
 | `nav` | the header nav signed out and in, English and German, on desktop and phones: one row (below 768 px its own row, scrolling sideways, with the account action beside the brand), no space held for the replies badge, the badge covering no text and moving nothing, the current page's link in view |
+| `prerender` | every route's prerendered first view, in both languages and every branding, drawn over by the app with nothing moving; the boot script's and stylesheet's hashes; pages that depend on the session never shared-cacheable |
+| `pwa` | the manifest and icons; the service worker stores only the build's files and the offline page; page loads come from the server once; offline: the offline page in English and German, then "Try again" opens the link with its key (Chrome; Playwright's Firefox can't take a worker offline) |
 | `mobile`, `layout-shift` | phone-320/390 and tablet-768 projects: tap targets ≥ 44 px, inputs ≥ 16 px, no horizontal overflow, CLS ≈ 0 (these projects also run `network`, `prefetch`, `i18n`, `recovery`, `generator` and `nav`) |
 
 Run `npx playwright test --ui` in `web/` to debug a test interactively.

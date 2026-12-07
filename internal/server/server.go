@@ -181,6 +181,10 @@ func New(o Options) (*Server, error) {
 		if s.public, err = loadPublicFiles(s.static); err != nil {
 			return nil, err
 		}
+		if s.public[manifestFile], err = s.webManifestAsset(); err != nil {
+			return nil, err
+		}
+		s.stampServiceWorker()
 	} else {
 		s.buildID = buildID(nil)
 	}
@@ -809,7 +813,7 @@ func (s *Server) csp() string {
 	}
 	csp := "default-src 'self'; script-src " + script + "; style-src " + style + "; img-src " + img +
 		"; connect-src " + connect + "; font-src 'self'; object-src 'none'; base-uri 'none'; form-action " + form +
-		"; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'"
+		"; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types " + swPolicy
 	if strings.HasPrefix(s.baseURL, "https://") {
 		csp += "; upgrade-insecure-requests"
 	}
@@ -1176,7 +1180,10 @@ func (s *Server) record(r *http.Request, status int, start time.Time, bytes int6
 
 // ---- static frontend ----
 
-var titleRe = regexp.MustCompile(`(?s)<title>.*?</title>`)
+var (
+	titleRe          = regexp.MustCompile(`(?s)<title>.*?</title>`)
+	appleTouchIconRe = regexp.MustCompile(`(?is)<link\b[^>]*\brel\s*=\s*"apple-touch-icon"[^>]*>`)
+)
 
 func (s *Server) renderIndex() ([]byte, error) {
 	b, err := fs.ReadFile(s.static, "index.html")
@@ -1187,7 +1194,10 @@ func (s *Server) renderIndex() ([]byte, error) {
 	b = titleRe.ReplaceAll(b, []byte("<title>"+htmlEscape(t.AppName)+"</title>"))
 	var head bytes.Buffer
 	if t.FaviconURL != "" {
-		fmt.Fprintf(&head, `<link rel="icon" href="%s">`, htmlEscape(s.brandingURL(t.FaviconURL)))
+		fav := htmlEscape(s.brandingURL(t.FaviconURL))
+		fmt.Fprintf(&head, `<link rel="icon" href="%s">`, fav)
+		// Also the home screen icon (iOS; the manifest's for the others).
+		b = appleTouchIconRe.ReplaceAll(b, []byte(`<link rel="apple-touch-icon" href="`+fav+`">`))
 	}
 	if t.CustomCSS != "" && t.AssetsDir != "" {
 		fmt.Fprintf(&head, `<link rel="stylesheet" href="%s">`, htmlEscape(s.brandingURL("/branding/"+strings.TrimPrefix(t.CustomCSS, "/"))))
@@ -1247,6 +1257,12 @@ func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+	if p == offlineFile && s.prerender != nil && s.prerender.offline != nil {
+		// A page (with the pages' CSP), the same for everyone.
+		w.Header().Set("Cache-Control", ccRevalidate)
+		s.prerender.offline.serve(w, r, p)
+		return
+	}
 	if p != "" && p != "index.html" {
 		if a := s.assets[p]; a != nil {
 			w.Header().Set("Cache-Control", ccImmutable)
@@ -1256,11 +1272,14 @@ func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
 		if a := s.public[p]; a != nil {
 			w.Header().Set("Cache-Control", ccRevalidate)
 			w.Header().Del("Integrity-Policy") // not a page
-			if cspReportable(r.URL.Path) {
-				w.Header().Set("Content-Security-Policy", minimalCSP+s.cspReport())
-			} else {
-				w.Header().Set("Content-Security-Policy", minimalCSP)
+			csp := minimalCSP
+			if p == swFile {
+				csp = swCSP
 			}
+			if cspReportable(r.URL.Path) {
+				csp += s.cspReport()
+			}
+			w.Header().Set("Content-Security-Policy", csp)
 			a.serve(w, r, p)
 			return
 		}

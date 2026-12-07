@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { build as viteBuild, createServer, type Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 import { distBuildId, withBuildMeta } from "./src/lib/buildId.ts";
 import { WORDLIST_PATH, servedWordlist } from "./src/lib/wordlistSource.ts";
+import { CACHE_PREFIX, type SwBuild } from "./src/sw/worker.ts";
 
 /**
  * Subresource Integrity on the built index.html: `integrity="sha384-…"` on the entry script and
@@ -145,7 +146,7 @@ function prerender(): Plugin {
       order: "post",
       sequential: true,
       async handler() {
-        const script = await bootScript(root);
+        const script = await classicScript(root, "src/boot/inline.ts");
         const views = await renderViews(root);
         writeFileSync(resolve(outDir, PRERENDER_FILE), JSON.stringify({ ...views, script }) + "\n");
       },
@@ -153,21 +154,60 @@ function prerender(): Plugin {
   };
 }
 
-/** src/boot/inline.ts as one self-contained, minified classic script. */
-async function bootScript(root: string): Promise<string> {
+/**
+ * dist/sw.js, the service worker (src/sw/sw.ts), with this build's cache name (the build ID, as
+ * `<meta name="hush-build">` has it) and files: every UI build has a different worker, which
+ * browsers install on their next page load. Next to index.html, not in assets/: its URL must stay
+ * the same (and it is never immutable); Hush serves it with its own headers.
+ */
+function serviceWorker(): Plugin {
+  let root = "";
+  let outDir = "";
+  let assetsDir = "assets";
+  let base = "/";
+  return {
+    name: "hush-sw",
+    apply: "build",
+    enforce: "post",
+    configResolved(c) {
+      root = c.root;
+      outDir = resolve(c.root, c.build.outDir);
+      assetsDir = c.build.assetsDir;
+      base = c.base;
+    },
+    closeBundle: {
+      order: "post",
+      sequential: true,
+      async handler() {
+        const assets = readdirSync(resolve(outDir, assetsDir))
+          .filter((f) => !/\.(gz|br|map)$/.test(f))
+          .sort()
+          .map((f) => `${base}${assetsDir}/${f}`);
+        // The icon of the offline page too (internal/server/pwa.go): it loads without a connection.
+        if (readdirSync(outDir).includes("favicon.svg")) assets.push(`${base}favicon.svg`);
+        const build: SwBuild = { cache: CACHE_PREFIX + distBuildId(outDir), assets, offline: `${base}offline.html` };
+        writeFileSync(resolve(outDir, "sw.js"), (await classicScript(root, "src/sw/sw.ts", { __HUSH_SW__: JSON.stringify(build) })) + "\n");
+      },
+    },
+  };
+}
+
+/** `entry` as one self-contained, minified classic script (`define`: constants filled in). */
+async function classicScript(root: string, entry: string, define: Record<string, string> = {}): Promise<string> {
   const out = await viteBuild({
     configFile: false,
     root,
     logLevel: "warn",
+    define,
     build: {
       write: false,
       minify: true,
       emptyOutDir: false,
-      lib: { entry: resolve(root, "src/boot/inline.ts"), formats: ["iife"], name: "hushBoot" },
+      lib: { entry: resolve(root, entry), formats: ["iife"], name: "hush" },
     },
   });
   const chunks = (Array.isArray(out) ? out : [out]).flatMap((o) => ("output" in o ? o.output : [])).filter((o) => o.type === "chunk");
-  if (chunks.length !== 1) throw new Error(`boot script: expected one chunk, got ${chunks.length}`);
+  if (chunks.length !== 1) throw new Error(`${entry}: expected one chunk, got ${chunks.length}`);
   return chunks[0]!.code.trim();
 }
 
@@ -224,7 +264,7 @@ const backend = process.env.HUSH_BACKEND ?? "http://localhost:1337";
 const proxied = ["/api", "/auth", "/branding", "/mock-oidc", "/healthz"];
 
 export default defineConfig({
-  plugins: [wordlistAsset(), subresourceIntegrity(), buildIdMeta(), prerender()],
+  plugins: [wordlistAsset(), subresourceIntegrity(), buildIdMeta(), prerender(), serviceWorker()],
   resolve: { alias: preactAliases },
   oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
   build: {

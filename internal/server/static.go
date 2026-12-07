@@ -34,7 +34,7 @@ var compressible = map[string]bool{".js": true, ".mjs": true, ".css": true, ".ht
 // assetTypes are set explicitly: mime.TypeByExtension knows .txt only from
 // the system's mime.types (absent in the FROM scratch image, and without a
 // charset on macOS). The passphrase word list is assets/wordlist-<hash>.txt.
-var assetTypes = map[string]string{".txt": "text/plain; charset=utf-8"}
+var assetTypes = map[string]string{".txt": "text/plain; charset=utf-8", ".webmanifest": "application/manifest+json"}
 
 func newStaticAsset(name string, raw []byte) *staticAsset {
 	ctype := assetTypes[path.Ext(name)]

@@ -180,7 +180,7 @@ func TestAssetsCSPAndIntegrityPolicy(t *testing.T) {
 		}
 		if !strings.Contains(csp, script) || !strings.Contains(csp, style) || !strings.Contains(csp, connect) ||
 			strings.Count(csp, "static.example.com") != 3*min(len(base), 1) ||
-			!strings.Contains(csp, "require-trusted-types-for 'script'; trusted-types 'none'") {
+			!strings.Contains(csp, "require-trusted-types-for 'script'; trusted-types hush-sw") {
 			t.Errorf("base %q: CSP %s", base, csp)
 		}
 		if h.Get("Integrity-Policy") != integrityPolicy {

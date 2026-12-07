@@ -297,7 +297,7 @@ func (s *Server) brandingURL(u string) string {
 // redirects) counts as carrying an ID; /branding/ files are decided by
 // cacheGuard once it is known whether a file was served (brandingPath).
 func (s *Server) idFreePath(p string) bool {
-	if p == "/" || idFreePages[p] {
+	if p == "/" || idFreePages[p] || p == "/"+offlineFile && s.prerender != nil && s.prerender.offline != nil {
 		return true
 	}
 	if !cleanPath(p) {

@@ -33,6 +33,15 @@ it("renders every route and language with well-formed markers", () => {
   expect(home.en).toContain(TOKENS.appName);
   expect(home.en).toContain(`${TOKENS.loginUrl}?next=${TOKENS.next}"`);
   expect(home.de).toContain('aria-label="Hauptmenü"');
+  // offline.html: the whole offline page, no account area (it couldn't sign anyone in or out).
+  for (const lang of out.langs) {
+    const html = out.offline[lang];
+    expect(html).toMatch(/^<div class="shell">.*<header class="topbar">.*<main /);
+    expect(html).toContain(TOKENS.appName);
+    expect(html).toMatch(/<button[^>]* data-reload=""[ >]/);
+    expect(html).not.toMatch(/class="account|hushpr-login-url|hushpr-next|hushpr-email/);
+  }
+  expect(out.offline.de).toContain("Sie sind offline");
   // The pages whose first view the server can't know: the top bar only.
   for (const p of ["/receipt", "/r/:id", "/inbox/:id"]) {
     expect(out.routes.find((r) => r.pattern === p)!.views.en).toMatch(/<main [^>]*><\/main>/);

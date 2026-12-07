@@ -20,7 +20,8 @@ export const STRICT_CSP = [
   "form-action 'self'",
   "frame-ancestors 'none'",
   "require-trusted-types-for 'script'",
-  "trusted-types 'none'",
+  // The one policy: it registers the service worker, "/sw.js" only (src/lib/sw.ts).
+  "trusted-types hush-sw",
 ].join("; ");
 
 export const STRICT_PERMISSIONS = [

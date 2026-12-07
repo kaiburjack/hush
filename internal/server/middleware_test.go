@@ -61,7 +61,7 @@ func checkHeaders(t *testing.T, name string, h http.Header) {
 		return
 	}
 	for _, d := range []string{"default-src 'self'", "script-src 'self'", "object-src 'none'", "base-uri 'none'",
-		"require-trusted-types-for 'script'", "trusted-types 'none'", "font-src 'self';"} {
+		"require-trusted-types-for 'script'", "trusted-types hush-sw", "font-src 'self';"} {
 		if !strings.Contains(csp, d) {
 			t.Errorf("%s: CSP lacks %q", name, d)
 		}

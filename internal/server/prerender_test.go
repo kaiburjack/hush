@@ -77,6 +77,10 @@ func prerenderFS(t *testing.T) fstest.MapFS {
 		"tokens": map[string]string{"appName": "hushpr-app-name", "logoUrl": "/hushpr-logo-url", "loginUrl": "/hushpr-login-url",
 			"next": "hushpr-next", "email": "hushpr-email@hushpr.invalid"},
 		"routes": routes, "script": "boot()",
+		"offline": map[string]string{
+			"en": `<header class="topbar"><span>hushpr-app-name</span></header><main><!--hush:if readOnly--><p>RO</p><!--hush:end--><h1>Offline en</h1><button data-reload="">Try</button></main>`,
+			"de": `<header class="topbar"><span>hushpr-app-name</span></header><main><h1>Offline de</h1></main>`,
+		},
 	})
 	if err != nil {
 		t.Fatal(err)

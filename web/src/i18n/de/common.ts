@@ -59,6 +59,8 @@ export const common = {
   "ui.checking": "Wird geprüft…",
   "ui.notFoundTitle": "Seite nicht gefunden",
   "ui.notFoundBody": "Unter dieser Adresse gibt es nichts.",
+  "ui.offlineTitle": "Sie sind offline",
+  "ui.offlineBody": "{app} braucht eine Verbindung, um diese Seite zu laden. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.",
   "ui.createSecret": "Geheimnis erstellen",
   "ui.keep": "Behalten",
   "ui.confirm": "Bestätigen: {action}",

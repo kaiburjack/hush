@@ -791,7 +791,7 @@ startup, add it here and to `sandbox.FromConfig`.**
 | `/assets/*` (content-hashed) | `public, max-age=31536000, immutable` | ETag per encoding, `Vary: Accept-Encoding` (also on 304) |
 | ID-free SPA pages (`idFreePages`: `/`, `/index.html`, `/receipt`, `/request`, `/dashboard`, `/receipts`, `/help`) | `http.html_cache_control`, default `no-cache` (+ `CDN-Cache-Control`/`Surrogate-Control: max-age=N` with `http.html_cdn_max_age`). With accounts the prerendered page depends on the session (top bar, embedded `/api/config`): `private, no-cache` (`no-store` kept), `Vary: Cookie`, both CDN headers `no-store` | ETag (signed-out pages) |
 | Every other path: `/s/<id>`, `/r/<id>`, `/inbox/<id>`, unknown pages, API, redirects, errors | `private, no-cache` unless already `no-store`; always `CDN-Cache-Control: no-store`, `Surrogate-Control: no-store` | ETag (pages) |
-| Other embedded files (`/favicon.svg`, `/config.json`) | `public, no-cache` | ETag |
+| Other embedded files (`/favicon.svg`, `/config.json`, the app icons, `/sw.js`), `/manifest.webmanifest` (from `theme`), `/offline.html` (§2.13) | `public, no-cache` | ETag |
 | `/branding/*?v=<current hash>` | `public, max-age=31536000, immutable` | ETag |
 | `/branding/*` otherwise | `public, no-cache` (or `max-age=theme.assets_max_age`) | ETag (content hash) |
 | `/api/*`, `/auth/*` (downloads included) | `no-store, no-transform` | — |
@@ -833,9 +833,11 @@ bundle stylesheet, in `style-src` (internal/server/prerender.go); never `'unsafe
 `style-src` and `connect-src` only, §2.12), `img-src 'self' data: blob:` (+ external logo/favicon
 hosts), `connect-src 'self'`, `font-src 'self'`, `object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
 `form-action 'self'` (+ the OIDC issuer's origin), `require-trusted-types-for 'script';
-trusted-types 'none'`, and `upgrade-insecure-requests` on https. Every non-HTML response (API,
+trusted-types hush-sw` (the one policy: it turns exactly `/sw.js` into a script URL to register
+the service worker, §2.13), and `upgrade-insecure-requests` on https. Every non-HTML response (API,
 `/auth` JSON and redirects, downloads, health, assets, errors) gets
-`default-src 'none'; frame-ancestors 'none'; sandbox`; `/branding/*` gets
+`default-src 'none'; frame-ancestors 'none'; sandbox`; `/sw.js` gets
+`default-src 'none'; connect-src 'self'` (a worker's fetches follow its own script's policy); `/branding/*` gets
 `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; sandbox`
 plus `Content-Disposition: inline`, so an operator SVG opened directly can't run script.
 `http.csp_report_uri` adds `report-uri`/`report-to` and `Reporting-Endpoints`, but only to
@@ -1050,6 +1052,52 @@ open tabs keep running old code against the new API.
   long as tabs from that release may be open (months, or forever).
 * **Shell caching:** `http.html_cache_control` and `html_cdn_max_age` that let a browser or edge
   reuse the shell are only safe with `assets_url`; Hush warns otherwise (§2.8).
+
+### 2.13 Installable app and service worker
+
+`/manifest.webmanifest` (internal/server/pwa.go) names the app from `theme`: `app_name`,
+`primary_color` as `theme_color`, the page background of `theme.mode` as `background_color`, and
+the icons (web/public, drawn from the favicon by web/scripts/icons.mjs; with `theme.favicon_url`
+that URL is the only icon, `sizes: any`, so the installed app carries the operator's brand).
+`<link rel="apple-touch-icon">` follows `favicon_url` too.
+
+The service worker (web/src/sw, built into `dist/sw.js` with the build ID and file list) stores
+only what every visitor gets alike:
+
+- install: this build's `/assets/` files, `/favicon.svg` and `/offline.html` into `hush-<build ID>`;
+  activate: navigation preload on, every other `hush-*` cache deleted, open pages claimed;
+- a same-origin GET navigation is answered with the preloaded response (so a page, the OIDC
+  callback included, is requested exactly once), else the network's; only when that fails for want
+  of a connection does the cached `/offline.html` answer. Server errors pass through unchanged;
+- a GET for one of this build's files: from the cache, else the network;
+- everything else (API, `/auth` posts, uploads, other origins, other methods) gets no
+  `respondWith`: the browser handles it as without a worker, and nothing of it is stored.
+
+So no page, API answer, secret, request, key or visitor data ever reaches Cache Storage, and an ID
+in a URL is never a cache key there. Logout's `Clear-Site-Data` doesn't need `"storage"` for it.
+
+`/offline.html` is built at startup from the prerender's offline view (prerender.go
+`offlinePage`) for a signed-out visitor, without the bundle (no external script, no
+modulepreload, no embedded config): the top bar without the account area, the notice and a
+button that the boot script (`data-offline`) wires to `location.reload()`, which keeps the URL's
+fragment, unlike a link. With an operator favicon its icon is `data:,` (the worker doesn't have
+the operator's). Served like an ID-free page with the pages' CSP; 404 when the UI build has no
+offline view.
+
+The registration (web/src/lib/sw.ts) runs after the load event, only on pages Hush served (they
+carry the embedded config, so their CSP is Hush's): the `hush-sw` policy accepts `"/sw.js"` and
+throws on anything else, `updateViaCache: "none"`. A separately hosted UI (§2.11) never registers,
+so its host's CSP (`trusted-types 'none'` in the examples) logs no violation. With
+`http.assets_url` pages load their files from the asset origin, past the worker's copies; the
+offline page still works. Each UI build is a new `sw.js`, which browsers install on their next
+page load (`skipWaiting`): an open page of the old build then fetches its remaining files from
+the network, as it would without a worker. Hush appends to the `sw.js` it serves a hash of
+`/offline.html` and `/favicon.svg` (pwa.go `stampServiceWorker`), so a config change that alters
+the offline page (name, colors, nav) or a new favicon is a new worker too, which caches the new
+copies.
+
+The e2e suite blocks service workers (`serviceWorkers: "block"`: page routes don't see requests a
+worker answers) except in `e2e/pwa.spec.ts`.
 
 ## 3. Frontend routes
 

@@ -72,4 +72,16 @@ describe("boot", () => {
     boot({});
     expect(root().innerHTML).toBe("<p>app</p>");
   });
+
+  it("offline.html: the view even without WebCrypto (no app runs), and Try again reloads", () => {
+    vi.stubGlobal("crypto", {});
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    document.body.innerHTML = '<div id="root"></div><template id="hush-pr-en"><h1>Offline</h1><button data-reload="">Try again</button></template>';
+    boot({ offline: "" });
+    expect(root().querySelector("h1")?.textContent).toBe("Offline");
+    root().querySelector("button")!.click();
+    expect(reload).toHaveBeenCalledOnce();
+    vi.unstubAllGlobals();
+  });
 });

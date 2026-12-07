@@ -46,7 +46,7 @@ const server = (name: string, port: number, scheme = "http") => ({
 });
 
 /** Main flows that also run on phones and tablets (DESIGN: mobile is a core path). */
-const MOBILE_SPECS = /(mobile|layout-shift|layout-shift-slow|network|prefetch|i18n|recovery|split-ui-mobile|reveal-hide|version-skew|generator|nav)\.spec\.ts$/;
+const MOBILE_SPECS = /(mobile|layout-shift|layout-shift-slow|network|prefetch|i18n|recovery|split-ui-mobile|reveal-hide|version-skew|generator|nav|pwa)\.spec\.ts$/;
 const FUNCTIONAL_IGNORE = [/perf\.spec\.ts$/, /(^|[/-])mobile\.spec\.ts$/];
 const touch = { isMobile: true, hasTouch: true, deviceScaleFactor: 2, userAgent: devices["Pixel 7"].userAgent };
 
@@ -70,6 +70,9 @@ export default defineConfig({
     acceptDownloads: true,
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
+    // Page routes don't see requests a service worker answers: the worker runs in pwa.spec.ts
+    // only (which allows it), so that every other spec's routes keep applying.
+    serviceWorkers: "block",
   },
   projects: [
     // "teardown" (not "dependencies") so that --repeat-each still repeats the functional suite.

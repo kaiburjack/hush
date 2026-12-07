@@ -476,6 +476,25 @@ export function NotFoundPage() {
   );
 }
 
+/**
+ * The page the service worker shows when a page can't load for want of a connection
+ * (src/sw/worker.ts): offline.html, prerendered at build time and completed by Hush. No bundle
+ * runs there; the boot script makes "Try again" reload the page, keeping the URL's fragment (a
+ * link to the same URL would drop it, and with it a secret's key).
+ */
+export function OfflinePage() {
+  const { t } = useI18n();
+  const cfg = useConfig();
+  return (
+    <div className="page">
+      <PageHeader title={t("ui.offlineTitle")}>{t("ui.offlineBody", { app: cfg.appName })}</PageHeader>
+      <button type="button" className="btn btn-primary" data-reload="">
+        {t("ui.tryAgain")}
+      </button>
+    </div>
+  );
+}
+
 /** Inline two-step confirmation for destructive row actions. */
 /**
  * Focus management for a "button → confirm / keep" swap: the confirm button receives focus when

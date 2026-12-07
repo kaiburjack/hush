@@ -1,9 +1,13 @@
 import { render } from "preact";
 import { App } from "./App";
 import { applyThemeChoice, preloadConfig, storedTheme } from "./config";
+import { registerServiceWorker } from "./lib/sw";
 import "./styles.css";
 
 const root = document.getElementById("root")!;
+// Served by Hush (it embeds the config; api.ts takes it out on the first load), so under Hush's
+// CSP, which allows the service worker's Trusted Types policy (lib/sw.ts).
+const fromHush = document.getElementById("hush-config") !== null;
 
 async function start() {
   if (root.firstChild) {
@@ -21,3 +25,4 @@ async function start() {
 }
 
 void start();
+if (import.meta.env.PROD && fromHush) registerServiceWorker();

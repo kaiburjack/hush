@@ -15,6 +15,8 @@ export interface BootOptions {
   themeSwitcher?: string;
   /** Present: the visitor's saved language applies (ui.language_switcher). */
   langSwitcher?: string;
+  /** Present: offline.html, where no app runs (src/sw/worker.ts). */
+  offline?: string;
 }
 
 export function boot(opts: BootOptions) {
@@ -24,8 +26,12 @@ export function boot(opts: BootOptions) {
   document.documentElement.lang = lang;
   const root = document.getElementById("root");
   const view = document.getElementById(`hush-pr-${lang}`);
+  const offline = opts.offline !== undefined;
   // Without WebCrypto most pages show a notice instead (NeedsCrypto): leave the drawing to the app.
-  if (root && !root.firstChild && view instanceof HTMLTemplateElement && cryptoSupport() === "ok") {
+  // Offline no app runs: the view is all there is.
+  if (root && !root.firstChild && view instanceof HTMLTemplateElement && (offline || cryptoSupport() === "ok")) {
     root.append(view.content.cloneNode(true));
   }
+  // "Try again" reloads: the same URL, fragment included (a link would drop it, and a secret's key).
+  if (offline) root?.querySelector("[data-reload]")?.addEventListener("click", () => location.reload());
 }
