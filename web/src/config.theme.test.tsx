@@ -70,6 +70,6 @@ describe("runtime theme", () => {
     render(<ConfigProvider><p>app</p></ConfigProvider>);
     expect(await screen.findByRole("heading", { name: "This site isn't set up correctly" })).toBeTruthy();
     expect(screen.getByText(/config\.json names no valid API address/)).toBeTruthy();
-    expect(srv.calls.some((c) => c.url.includes("api.example.com"))).toBe(false);
+    expect(srv.calls.some((c) => new URL(c.url, location.href).hostname === "api.example.com")).toBe(false);
   });
 });

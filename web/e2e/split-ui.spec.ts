@@ -325,7 +325,7 @@ test.describe("separately hosted UI: refusals", () => {
     const seen = watch(page.context());
     await page.goto(BAD_CONFIG_UI + "/");
     await expect(page.getByRole("heading", { name: "This site isn't set up correctly" })).toBeVisible();
-    expect(seen.some((s) => s.url.includes("api.example.com"))).toBe(false);
+    expect(seen.some((s) => new URL(s.url).hostname === "api.example.com")).toBe(false);
   });
 
   test("without config.json the UI stays on its own origin", async ({ page }) => {

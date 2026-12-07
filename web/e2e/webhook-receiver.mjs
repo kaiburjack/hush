@@ -1,6 +1,6 @@
 // Minimal webhook receiver for the E2E suite. Verifies each delivery's HMAC
-// signature and appends {path, id, type, valid, attempt, status, data} to
-// $E2E_RUN_DIR/webhooks.ndjson.
+// signature and keeps {path, id, type, valid, attempt, status, data} in memory
+// (nothing it receives is written anywhere); GET /deliveries lists them.
 //
 //   /hook           accepts every valid delivery
 //   /hook-filtered  same, used by an endpoint subscribed to a subset of events
@@ -8,16 +8,17 @@
 //                   (exercises the sender's retries)
 import { createServer } from "node:http";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { appendFileSync } from "node:fs";
-import { join } from "node:path";
 
 const secret = process.env.E2E_WEBHOOK_SECRET;
-const out = join(process.env.E2E_RUN_DIR, "webhooks.ndjson");
 const PATHS = new Set(["/hook", "/hook-filtered", "/hook-flaky"]);
 const attempts = new Map();
+const deliveries = [];
 
 createServer((req, res) => {
   if (req.method === "GET" && req.url === "/health") return res.end("ok");
+  if (req.method === "GET" && req.url === "/deliveries") {
+    return res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify(deliveries));
+  }
   if (req.method !== "POST" || !PATHS.has(req.url)) return res.writeHead(404).end();
   const chunks = [];
   req.on("data", (c) => chunks.push(c));
@@ -36,20 +37,17 @@ createServer((req, res) => {
     attempts.set(key, attempt);
     let status = valid ? 204 : 401;
     if (valid && req.url === "/hook-flaky" && attempt === 1) status = 503;
-    appendFileSync(
-      out,
-      JSON.stringify({
-        path: req.url,
-        id,
-        type: payload.type,
-        valid,
-        attempt,
-        status,
-        contentType: req.headers["content-type"],
-        userAgent: req.headers["user-agent"],
-        data: payload.data,
-      }) + "\n",
-    );
+    deliveries.push({
+      path: req.url,
+      id,
+      type: payload.type,
+      valid,
+      attempt,
+      status,
+      contentType: req.headers["content-type"],
+      userAgent: req.headers["user-agent"],
+      data: payload.data,
+    });
     res.writeHead(status).end();
   });
 }).listen(18409, "127.0.0.1");

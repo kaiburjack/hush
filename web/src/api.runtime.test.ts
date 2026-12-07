@@ -151,7 +151,7 @@ describe("runtime config (/config.json)", () => {
     // The answer of the early same-origin request (started alongside /config.json) is never used.
     expect((await api.config()).appName).toBe("Remote");
     expect(apiBase()).toBe(API);
-    const remote = calls.filter((c) => c.url.startsWith(API));
+    const remote = calls.filter((c) => new URL(c.url, "http://localhost").origin === API);
     expect(remote.map((c) => c.url)).toEqual([`${API}/api/config`]);
     expect(remote[0]!.init.credentials).toBe("include");
     expect(remote[0]!.init.referrerPolicy).toBe("no-referrer");
@@ -184,7 +184,7 @@ describe("runtime config (/config.json)", () => {
     expect(e).toBeInstanceOf(UiError);
     expect((e as UiError).key).toBe("boot.badRuntimeConfig");
     expect(apiBase()).toBe("");
-    expect(calls.some((c) => c.url.includes("example.com"))).toBe(false);
+    expect(calls.some((c) => /(^|\.)example\.com$/.test(new URL(c.url, "http://localhost").hostname))).toBe(false);
   });
 
   it("broken JSON fails closed", async () => {

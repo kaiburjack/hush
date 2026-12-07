@@ -28,10 +28,11 @@ function subresourceIntegrity(): Plugin {
       handler(html, ctx) {
         const bundle = ctx.bundle;
         if (!bundle) return html;
-        return html.replace(/<(?:script|link)\b[^>]*>/g, (tag) => {
-          if (/\sintegrity=/.test(tag)) return tag;
-          if (tag.startsWith("<link") && !/\srel="(?:stylesheet|modulepreload)"/.test(tag)) return tag;
-          const url = /\s(?:src|href)="([^"]+)"/.exec(tag)?.[1];
+        // Case-insensitive, as HTML is (Vite writes lower case, a plugin might not).
+        return html.replace(/<(?:script|link)\b[^>]*>/gi, (tag) => {
+          if (/\sintegrity=/i.test(tag)) return tag;
+          if (/^<link/i.test(tag) && !/\srel="(?:stylesheet|modulepreload)"/i.test(tag)) return tag;
+          const url = /\s(?:src|href)="([^"]+)"/i.exec(tag)?.[1];
           if (!url?.startsWith(base)) return tag;
           const out = bundle[url.slice(base.length)];
           if (!out) return tag;
@@ -99,7 +100,8 @@ function wordlistAsset(): Plugin {
       this.addWatchFile(WORDLIST_PATH);
       const text = servedWordlist();
       if (id === "\0" + WORDS) return `export default ${JSON.stringify(text)};\n`;
-      if (!build) return `export const wordlist = { load: () => import(${JSON.stringify(WORDS)}).then((m) => m.default) };\n`;
+      // WORDS is a constant without quotes or backslashes: a plain string literal.
+      if (!build) return `export const wordlist = { load: () => import("${WORDS}").then((m) => m.default) };\n`;
       const file = `wordlist-${createHash("sha256").update(text).digest("base64url").slice(0, 10)}.txt`;
       this.emitFile({ type: "asset", fileName: `${assetsDir}/${file}`, source: text });
       const integrity = "sha384-" + createHash("sha384").update(text).digest("base64");

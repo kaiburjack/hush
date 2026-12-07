@@ -28,7 +28,11 @@ interface Hook {
 const fp = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 12);
 
 const audit = () => readNdjson<AuditLine>("sso-audit.ndjson");
-const hooks = (path = "/hook") => readNdjson<Hook>("webhooks.ndjson").filter((h) => h.path === path);
+/** The deliveries e2e/webhook-receiver.mjs received at `path`. */
+async function hooks(path = "/hook"): Promise<Hook[]> {
+  const all = (await (await fetch("http://127.0.0.1:18409/deliveries")).json()) as Hook[];
+  return all.filter((h) => h.path === path);
+}
 
 async function metric(request: APIRequestContext, pattern: RegExp): Promise<number> {
   const body = await (await request.get(`${SSO}/metrics`)).text();
@@ -88,9 +92,9 @@ test.describe("audit log, webhooks and metrics (SSO instance)", () => {
 
     // Webhooks are delivered asynchronously, each signed.
     await expect
-      .poll(() => hooks().filter((h) => h.data?.secretFingerprint === fp(s.id)).map((h) => h.type).sort())
+      .poll(async () => (await hooks()).filter((h) => h.data?.secretFingerprint === fp(s.id)).map((h) => h.type).sort())
       .toEqual(["secret.created", "secret.deleted", "secret.viewed"]);
-    const mine = hooks().filter((h) => h.data?.secretFingerprint === fp(s.id));
+    const mine = (await hooks()).filter((h) => h.data?.secretFingerprint === fp(s.id));
     expect(mine.every((h) => h.valid && h.status === 204)).toBe(true);
     expect(mine.every((h) => h.contentType?.startsWith("application/json"))).toBe(true);
     expect(new Set(mine.map((h) => h.id)).size).toBe(3); // unique delivery ids
@@ -184,13 +188,13 @@ test.describe("audit log, webhooks and metrics (SSO instance)", () => {
     await respond(browser, respondLink, "reply");
 
     await expect
-      .poll(() => hooks().filter((h) => h.data?.requestFingerprint === fp(requestId)).map((h) => h.type))
+      .poll(async () => (await hooks()).filter((h) => h.data?.requestFingerprint === fp(requestId)).map((h) => h.type))
       .toEqual(expect.arrayContaining(["request.created", "request.fulfilled"]));
     // The reply secret's own lifecycle carries the request id too.
     await expect
-      .poll(() => hooks().filter((h) => h.data?.requestFingerprint === fp(requestId) && h.type === "secret.created").length)
+      .poll(async () => (await hooks()).filter((h) => h.data?.requestFingerprint === fp(requestId) && h.type === "secret.created").length)
       .toBe(1);
-    const forRequest = JSON.stringify(hooks().filter((h) => h.data?.requestFingerprint === fp(requestId)));
+    const forRequest = JSON.stringify((await hooks()).filter((h) => h.data?.requestFingerprint === fp(requestId)));
     expect(forRequest).not.toContain("webhook check");
     expect(forRequest).not.toContain(requestId);
   });
@@ -204,14 +208,14 @@ test.describe("audit log, webhooks and metrics (SSO instance)", () => {
     await expect(other.getByLabel("Secret content")).toHaveText("filtered");
     await other.context().close();
 
-    await expect.poll(() => hooks("/hook-filtered").filter((h) => h.data?.secretFingerprint === fp(s.id)).map((h) => h.type)).toEqual(["secret.viewed"]);
+    await expect.poll(async () => (await hooks("/hook-filtered")).filter((h) => h.data?.secretFingerprint === fp(s.id)).map((h) => h.type)).toEqual(["secret.viewed"]);
     // The unfiltered endpoint got everything for the same secret.
     await expect
-      .poll(() => hooks("/hook").filter((h) => h.data?.secretFingerprint === fp(s.id)).map((h) => h.type).sort())
+      .poll(async () => (await hooks("/hook")).filter((h) => h.data?.secretFingerprint === fp(s.id)).map((h) => h.type).sort())
       .toEqual(["secret.created", "secret.viewed"]);
     // Across the whole run, the filtered endpoint never saw anything else.
-    expect(new Set(hooks("/hook-filtered").map((h) => h.type))).toEqual(
-      new Set(hooks("/hook-filtered").map((h) => h.type).filter((t) => t === "secret.viewed" || t === "request.cancelled")),
+    expect(new Set((await hooks("/hook-filtered")).map((h) => h.type))).toEqual(
+      new Set((await hooks("/hook-filtered")).map((h) => h.type).filter((t) => t === "secret.viewed" || t === "request.cancelled")),
     );
   });
 
@@ -219,15 +223,15 @@ test.describe("audit log, webhooks and metrics (SSO instance)", () => {
     await login(page, uniqueEmail("retry"), "/request");
     const { requestId } = await createRequestAs(page, "retry me");
     await expect
-      .poll(() => hooks("/hook-flaky").filter((h) => h.data?.requestFingerprint === fp(requestId)).map((h) => [h.attempt, h.status]), { timeout: 15_000 })
+      .poll(async () => (await hooks("/hook-flaky")).filter((h) => h.data?.requestFingerprint === fp(requestId)).map((h) => [h.attempt, h.status]), { timeout: 15_000 })
       .toEqual([
         [1, 503],
         [2, 204],
       ]);
-    const [first, second] = hooks("/hook-flaky").filter((h) => h.data?.requestFingerprint === fp(requestId));
+    const [first, second] = (await hooks("/hook-flaky")).filter((h) => h.data?.requestFingerprint === fp(requestId));
     expect(first!.id).toBe(second!.id);
     expect(first!.valid && second!.valid).toBe(true);
-    expect(hooks("/hook-flaky").every((h) => h.type === "request.created")).toBe(true);
+    expect((await hooks("/hook-flaky")).every((h) => h.type === "request.created")).toBe(true);
   });
 
   test("Prometheus metrics move with activity and never contain identifiers", async ({ page, request }) => {
