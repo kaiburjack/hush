@@ -2,7 +2,7 @@ openapi: 3.1.1
 info:
   title: Hush HTTP API
   # The Hush release; release-please sets it (0.0.0 = unreleased).
-  version: 0.0.0 # x-release-please-version
+  version: 0.1.0 # x-release-please-version
   summary: End-to-end encrypted secret sharing (one-time links, files, read receipts, secret requests).
   license:
     name: MIT
