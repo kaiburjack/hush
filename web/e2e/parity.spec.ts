@@ -7,7 +7,7 @@
 import type { Browser, Page } from "@playwright/test";
 import { b64uEncode } from "../src/crypto/encoding";
 import { generateLinkKey, sealEnvelope } from "../src/crypto/envelope";
-import { PARITY, PARITY_LINKS, STRICT, expect, readNdjson, replyAuth, test, uniqueEmail } from "./fixtures";
+import { PARITY, PARITY_LINKS, STRICT, expect, readNdjson, replyAuth, test, uniqueEmail, submitMockSignIn } from "./fixtures";
 
 interface Mail {
   from: string;
@@ -34,7 +34,7 @@ async function signIn(page: Page, origin: string, email: string, next = "/") {
   await page.goto(`${origin}/auth/login?next=${encodeURIComponent(next)}`);
   await expect(page.getByRole("heading", { name: "Mock sign-in" })).toBeVisible();
   await page.locator("#email").fill(email);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await submitMockSignIn(page);
 }
 
 async function fresh(browser: Browser) {

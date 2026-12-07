@@ -136,7 +136,11 @@ test.describe("receipt transitions", () => {
     await page.goto(SSO + "/dashboard");
     const row = page.locator(".rows").first().getByRole("listitem").first();
     await row.getByRole("button", { name: "Delete" }).click();
-    await row.getByRole("button", { name: "Delete now" }).click();
+    // Wait for the server's answer: leaving the page first would cancel the request.
+    await Promise.all([
+      page.waitForResponse((r) => r.request().method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/me/secrets/")),
+      row.getByRole("button", { name: "Delete now" }).click(),
+    ]);
     await openFresh(page, s.trackingLink!);
     await expect(page.getByText("Deleted").first()).toBeVisible();
     await openFresh(page, s.link);

@@ -157,12 +157,21 @@ export async function login(page: Page, email: string, next = "/") {
   await page.goto(`${SSO}${next}`);
 }
 
-/** Signs in through the mock provider's page in the browser, ending wherever the flow ends. */
+/**
+ * Submits the mock provider's sign-in form and waits until the page the flow ends on has loaded.
+ * A test that navigated on before that would cancel that page's scripts mid-download, which
+ * Firefox reports as an integrity failure (of the empty body).
+ */
+export async function submitMockSignIn(page: Page) {
+  await Promise.all([page.waitForEvent("load"), page.getByRole("button", { name: "Sign in" }).click()]);
+}
+
+/** Signs in through the mock provider's page in the browser, ending (loaded) wherever the flow ends. */
 export async function signInInPage(page: Page, email: string, next = "/") {
   await page.goto(`${SSO}/auth/login?next=${encodeURIComponent(next)}`);
   await expect(page.getByRole("heading", { name: "Mock sign-in" })).toBeVisible();
   await page.locator("#email").fill(email);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await submitMockSignIn(page);
 }
 
 export interface CreateOptions {
