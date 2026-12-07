@@ -204,7 +204,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.chart == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # Twelve cross builds plus helm (for the chart hook): about 10 minutes
+    # with a cold Go cache on a 2-vCPU runner (private repositories).
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -227,11 +229,17 @@ jobs:
           version: ${{ steps.pins.outputs.goreleaser-version }}
           args: release --snapshot --clean --skip=sign
       # The OS-specific code of the CLI and its crypto (the server's is
-      # covered by golangci-lint on Linux; GoReleaser only compiles).
+      # covered by golangci-lint on Linux; GoReleaser only compiles). With
+      # GoReleaser's build settings (.goreleaser.yaml: no cgo, -trimpath, the
+      # netgo/osusergo tags), vet reuses the packages it just compiled
+      # instead of compiling every dependency again for six targets.
       - name: Vet the CLI for every release target
+        env:
+          CGO_ENABLED: "0"
         run: |
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
-            GOOS=${target%/*} GOARCH=${target#*/} go vet ./cmd/hush-cli ./internal/hushcrypto ./internal/passgen
+            GOOS=${target%/*} GOARCH=${target#*/} go vet -trimpath -tags netgo,osusergo \
+              ./cmd/hush-cli ./internal/hushcrypto ./internal/passgen
           done
 
   web:

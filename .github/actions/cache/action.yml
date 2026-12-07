@@ -3,7 +3,8 @@ description: >-
   actions/cache that only saves when `save` is 'true' (pushes to main and
   scheduled runs) and only restores otherwise (pull requests and the merge
   queue), so PR runs cannot evict main's entries. Saving is skipped on an
-  exact key hit.
+  exact key hit. Use it from a job's steps only: nested in another composite
+  action, its save (a post step) gets no inputs and silently does nothing.
 inputs:
   path:
     description: Paths to cache (newline separated)

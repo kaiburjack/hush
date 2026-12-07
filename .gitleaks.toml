@@ -32,6 +32,18 @@ paths = ['''_test\.go$''']
 regexes = ['''^(WHSECRETMARK|RAWSECRETID)[0-9]+$''']
 
 [[allowlists]]
+description = "Example request ID of the reply-authorisation tests (an ID, not a credential)"
+condition = "AND"
+paths = ['''(^|/)internal/hushcrypto/reply_test\.go$''']
+regexes = ['''^Zz_-9yXwVuTsRqPo$''']
+
+[[allowlists]]
+description = "Placeholder receipt and upload tokens in the web app's unit tests: sequential hex digits"
+condition = "AND"
+paths = ['''(^|/)web/src/.*\.test\.tsx?$''']
+regexes = ['''^(rcpt|up)_0123456789abcdef$''']
+
+[[allowlists]]
 description = "Example secret ID in the web app's unit tests"
 condition = "AND"
 paths = ['''(^|/)web/src/.*\.test\.tsx?$''']

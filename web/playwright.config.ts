@@ -54,8 +54,9 @@ export default defineConfig({
   fullyParallel: true,
   // One worker per core: the tests mostly wait on browsers and servers, so this beats the
   // default (half the cores) — locally 8 → 16 workers took the suite from ~153s to ~116s,
-  // flake-free over repeated runs. CI keeps Playwright's default.
-  workers: process.env.CI ? undefined : "100%",
+  // flake-free over repeated runs. CI too: with the default, a 2-vCPU runner (private
+  // repositories) ran all tests in one worker, about half an hour.
+  workers: "100%",
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? "github" : "list",

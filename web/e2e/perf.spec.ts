@@ -143,14 +143,18 @@ test.describe("page weight", () => {
   test("first load stays small and entirely first-party", async ({ browser }) => {
     const ctx = await browser.newContext();
     const page = await ctx.newPage();
-    const requests: { url: string; type: string; bytes: number }[] = [];
-    page.on("requestfinished", async (r) => {
-      const sizes = await r.sizes();
-      requests.push({ url: r.url(), type: r.resourceType(), bytes: sizes.responseBodySize + sizes.responseHeadersSize });
+    // Collected as promises and awaited below: an async listener could still be reading the
+    // last sizes when the test sums them up.
+    const pending: Promise<{ url: string; type: string; bytes: number }>[] = [];
+    page.on("requestfinished", (r) => {
+      pending.push(
+        r.sizes().then((sizes) => ({ url: r.url(), type: r.resourceType(), bytes: sizes.responseBodySize + sizes.responseHeadersSize })),
+      );
     });
     await page.goto(OPEN + "/");
     await expect(page.getByLabel("Secret", { exact: true })).toBeVisible();
     await page.waitForLoadState("networkidle");
+    const requests = await Promise.all(pending);
     const origins = new Set(requests.map((r) => new URL(r.url).origin));
     expect([...origins], "no third-party requests (privacy and speed)").toEqual([OPEN]);
     expect(requests.length, "request count").toBeLessThanOrEqual(8);

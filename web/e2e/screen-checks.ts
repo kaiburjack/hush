@@ -53,7 +53,10 @@ export async function overflow(page: Page) {
       })
       .slice(0, 5)
       .map((el) => `${el.tagName.toLowerCase()}.${el.className} right=${Math.round(el.getBoundingClientRect().right)}`);
-    return { scroll: document.documentElement.scrollWidth - vw, wide };
+    // Only a positive difference is overflow. With classic (non-overlay) scrollbars, as on the
+    // Linux CI runners, Chrome reports the root's scrollWidth below clientWidth (by the scrollbar's
+    // width) on a page tall enough to scroll, because of `scrollbar-gutter: stable`.
+    return { scroll: Math.max(0, document.documentElement.scrollWidth - vw), wide };
   });
 }
 

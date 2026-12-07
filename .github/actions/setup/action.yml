@@ -36,17 +36,30 @@ runs:
     # fuzz corpora) under the repository's cache limit. The dependencies'
     # build objects, the expensive part, stay valid; Hush's own packages
     # recompile. A new go.sum or Go version starts from the newest entry.
-    - if: inputs.go-cache != ''
-      uses: ./.github/actions/cache
+    # actions/cache directly, not through ./.github/actions/cache: the runner
+    # does not pass inputs to the post step (the save) of an action nested in
+    # a composite inside a composite ("Input required and not supplied:
+    # path"), so the nested form restored but never saved.
+    - if: inputs.go-cache != '' && inputs.save-cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/go/pkg/mod
           ~/.cache/go-build
         key: go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-${{ hashFiles('go.sum', 'tools/**/go.sum') }}
-        restore-prefix: |
+        restore-keys: |
           go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-
           go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-
-        save: ${{ inputs.save-cache }}
+    - if: inputs.go-cache != '' && inputs.save-cache != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        key: go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-${{ hashFiles('go.sum', 'tools/**/go.sum') }}
+        restore-keys: |
+          go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.pins.outputs.go-version }}-
+          go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-
     - if: inputs.web-stub == 'true'
       shell: bash
       run: make --no-print-directory web-stub
@@ -55,13 +68,18 @@ runs:
       with:
         node-version-file: .nvmrc
         package-manager-cache: false # it would also save on pull requests; see below
-    - if: inputs.node == 'true'
-      uses: ./.github/actions/cache
+    - if: inputs.node == 'true' && inputs.save-cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.npm
         key: npm-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
-        restore-prefix: npm-${{ runner.os }}-
-        save: ${{ inputs.save-cache }}
+        restore-keys: npm-${{ runner.os }}-
+    - if: inputs.node == 'true' && inputs.save-cache != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.npm
+        key: npm-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+        restore-keys: npm-${{ runner.os }}-
     - if: inputs.node == 'true'
       shell: bash
       working-directory: web

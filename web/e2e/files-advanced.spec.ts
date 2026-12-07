@@ -132,19 +132,17 @@ test.describe("file transfers", () => {
     const s = await createSecret(page, OPEN, { file: { name: "hdr.bin", mimeType: "application/octet-stream", buffer: testBytes(1000) } });
     const r = await recipient(browser);
     const urls: string[] = [];
-    let tokenHeader: string | undefined;
-    let openToken: string | undefined;
-    r.on("request", (q) => {
-      urls.push(q.url());
-      if (q.url().endsWith("/file") && q.method() === "GET") tokenHeader = q.headers()["x-download-token"];
-    });
-    r.on("response", async (res) => {
-      if (res.url().endsWith("/open")) openToken = (await res.json()).downloadToken;
-    });
+    r.on("request", (q) => urls.push(q.url()));
     await r.goto(s.link);
+    // Awaited explicitly: an async "response" listener could still be reading the body when
+    // the download finishes.
+    const opened = r.waitForResponse((res) => res.url().endsWith("/open"));
+    const fileRequest = r.waitForRequest((q) => q.url().endsWith("/file") && q.method() === "GET");
     const dl = r.waitForEvent("download");
     await r.getByRole("button", { name: "Reveal and download" }).click();
     await dl;
+    const openToken: string | undefined = (await (await opened).json()).downloadToken;
+    const tokenHeader = (await fileRequest).headers()["x-download-token"];
     expect(openToken).toMatch(/^[A-Za-z0-9_-]{20,}$/);
     expect(tokenHeader).toBe(openToken);
     expect(urls.join("\n")).not.toContain(openToken!);
