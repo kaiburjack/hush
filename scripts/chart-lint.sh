@@ -28,9 +28,9 @@ tool() { go tool -modfile=tools/go.mod "$@"; }
 # Kubernetes (yannh/kubernetes-json-schema) and CRDs (datreeio/CRDs-catalog).
 # A released version's schema never changes, so bump the refs (by hand, no
 # Dependabot ecosystem covers them) when adding a new minor here.
-KUBE_VERSIONS=(1.35.8 1.36.4 1.37.0)
+KUBE_VERSIONS=(1.35.11 1.36.7 1.37.3)
 K8S_SCHEMAS_REF=e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1
-CRD_SCHEMAS_REF=a156431e79b70bc42c4a280a90abc1d5f1045e69
+CRD_SCHEMAS_REF=b47880ea17febcd167ee477066b2dee882a5c37a
 SCHEMA_K8S="https://raw.githubusercontent.com/yannh/kubernetes-json-schema/$K8S_SCHEMAS_REF/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json"
 SCHEMA_CRD="https://raw.githubusercontent.com/datreeio/CRDs-catalog/$CRD_SCHEMAS_REF/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
 
