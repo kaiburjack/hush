@@ -7,7 +7,7 @@
 # matters: it is the version an action downloads (golangci-lint, GoReleaser,
 # Trivy, zizmor).
 FROM docker.io/moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c AS buildkit
-FROM ghcr.io/hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d AS hadolint
+FROM ghcr.io/hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d AS hadolint
 FROM docker.io/golangci/golangci-lint:v2.15.0 AS golangci-lint
 FROM docker.io/goreleaser/goreleaser:v2.20.5 AS goreleaser
 FROM docker.io/aquasec/trivy:0.77.0 AS trivy
