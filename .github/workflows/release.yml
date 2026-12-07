@@ -3,12 +3,12 @@ name: Release
 # On every push to main:
 #   1. release-please updates the release PR, or - when the release PR was just
 #      merged - creates the vX.Y.Z tag and a DRAFT GitHub release.
-#   2. The image job publishes ghcr.io/hbtgmbh/hush:edge and :sha-<short>, plus
+#   2. The image job publishes ghcr.io/<owner>/hush:edge and :sha-<short>, plus
 #      :X.Y.Z, :X.Y, :X (from 1.0) and :latest when a release was created.
 #   3. Only for a release: GoReleaser builds the binaries and the Helm chart
 #      package, checksums, SBOMs and signs them and uploads them into the
 #      draft; they get a build provenance attestation; the chart is also
-#      pushed to oci://ghcr.io/hbtgmbh/charts/hush (signed and attested by
+#      pushed to oci://ghcr.io/<owner>/charts/hush (signed and attested by
 #      digest), and the draft release is published last.
 #
 # Everything happens in this one workflow because tags and releases created
@@ -49,9 +49,9 @@ defaults:
   run:
     shell: bash --noprofile --norc -euo pipefail {0}
 
-env:
-  IMAGE: ghcr.io/hbtgmbh/hush
-  CHART_REPO: oci://ghcr.io/hbtgmbh/charts
+# The image and chart go to the repository owner's GHCR namespace (lowercased:
+# HBTGmbH/hush publishes ghcr.io/hbtgmbh/hush, a fork its own): the "Registry
+# names" step of each publishing job sets IMAGE, CHART_REPO and CHART_NAME.
 
 jobs:
   release-please:
@@ -205,6 +205,14 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
+      - name: Registry names
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          {
+            echo "IMAGE=ghcr.io/$owner/hush"
+            echo "CHART_REPO=oci://ghcr.io/$owner/charts"
+            echo "CHART_NAME=ghcr.io/$owner/charts/hush"
+          } >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.sha }}
@@ -317,6 +325,14 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
+      - name: Registry names
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          {
+            echo "IMAGE=ghcr.io/$owner/hush"
+            echo "CHART_REPO=oci://ghcr.io/$owner/charts"
+            echo "CHART_NAME=ghcr.io/$owner/charts/hush"
+          } >> "$GITHUB_ENV"
       # For the pinned helm (tools/go.mod); no cache (see the header).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -368,7 +384,7 @@ jobs:
       - name: Build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/hbtgmbh/charts/hush
+          subject-name: ${{ env.CHART_NAME }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
@@ -383,6 +399,14 @@ jobs:
     permissions:
       contents: write # publish (un-draft) the release
     steps:
+      - name: Registry names
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          {
+            echo "IMAGE=ghcr.io/$owner/hush"
+            echo "CHART_REPO=oci://ghcr.io/$owner/charts"
+            echo "CHART_NAME=ghcr.io/$owner/charts/hush"
+          } >> "$GITHUB_ENV"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

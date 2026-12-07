@@ -215,6 +215,8 @@ jobs:
         id: pins
       # Trivy's vulnerability DB is cached by the action (one key per day);
       # trivy.yaml adds ignore-unfixed and the exit code.
+      - name: Image name (the owner's GHCR namespace, lowercased)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hush" >> "$GITHUB_ENV"
       - name: Edge image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
@@ -223,7 +225,7 @@ jobs:
         with:
           version: v${{ steps.pins.outputs.trivy-version }} # the image tag has no v
           scan-type: image
-          image-ref: ghcr.io/hbtgmbh/hush:edge
+          image-ref: ${{ env.IMAGE }}:edge
           scanners: vuln
           severity: HIGH,CRITICAL
       - name: Filesystem (go.mod, package-lock.json, Dockerfiles, secrets)

@@ -30,6 +30,17 @@ const IGNORED = [
   // Network failures that tests inject on purpose (route.abort); the UI's handling is asserted there.
   /Failed to load resource: net::ERR_(CONNECTION_RESET|FAILED|ABORTED|TIMED_OUT|EMPTY_RESPONSE)/,
 ];
+/**
+ * Permissions-Policy features that Chrome recognises only on some platforms: Linux desktop Chrome
+ * has neither Web Bluetooth nor Web Share, so it warns "Unrecognized feature" for the header's
+ * `bluetooth=()` and `web-share=()` (CI runs on Linux). The header keeps them to deny the APIs
+ * where they exist. Tolerated on Linux only, so a misspelt feature still fails everywhere else.
+ */
+const PLATFORM_FEATURES = process.platform === "linux" ? ["bluetooth", "web-share"] : [];
+const platformFeatureWarning = (text: string) => {
+  const m = /^Error with Permissions-Policy header: Unrecognized feature: '([a-z-]+)'\.$/.exec(text);
+  return m !== null && PLATFORM_FEATURES.includes(m[1]!);
+};
 /** Policy problems are failures even when Chrome only logs them as warnings. */
 const POLICY_MESSAGE = /content security policy|trusted.?type|permissions[- ]policy|feature policy|cross-origin-(embedder|resource|opener)-policy/i;
 /** Prefix of the console line the init script writes for every `securitypolicyviolation` event. */
@@ -66,7 +77,7 @@ async function instrument(context: BrowserContext, errors: string[]) {
     // split-ui's unlisted UI origin is meant to be refused by the API's CORS policy.
     if (/from origin 'http:\/\/localhost:18413' has been blocked by CORS policy/.test(text)) return;
     if (m.type() === "error") errors.push(`console: ${text}`);
-    else if (m.type() === "warning" && POLICY_MESSAGE.test(text)) errors.push(`console warning: ${text}`);
+    else if (m.type() === "warning" && POLICY_MESSAGE.test(text) && !platformFeatureWarning(text)) errors.push(`console warning: ${text}`);
   });
 }
 

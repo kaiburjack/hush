@@ -846,7 +846,10 @@ func cspReportable(p string) bool {
 
 // permissionsPolicy denies every powerful feature; only clipboard-write
 // (copy buttons) is allowed for our own origin. Only tokens Chrome
-// recognises (unknown ones log console errors).
+// recognises (unknown ones log console warnings). bluetooth and web-share
+// are known to Chrome on macOS, Windows, ChromeOS and Android, not on Linux
+// desktop, which warns about them; they stay to deny the APIs where they
+// exist (the e2e suite tolerates exactly those two warnings on Linux).
 const permissionsPolicy = "accelerometer=(), autoplay=(), bluetooth=(), browsing-topics=(), camera=(), " +
 	"clipboard-write=(self), display-capture=(), encrypted-media=(), fullscreen=(), gamepad=(), geolocation=(), gyroscope=(), hid=(), " +
 	"idle-detection=(), local-fonts=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), " +
