@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter } from "../lib/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppConfig, SecretStatus } from "../api";
 import { ConfigProvider } from "../config";

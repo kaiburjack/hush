@@ -1,5 +1,5 @@
-import { Component, useEffect, useId, useRef, useState, type ErrorInfo, type ReactNode } from "react";
-import { Link, useLocation } from "react-router";
+import { Component, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { Link, useLocation } from "../lib/router";
 import { ApiError, type ErrorCode } from "../api";
 import { useConfig } from "../config";
 import { translate, type MsgKey } from "../i18n/core";
@@ -104,7 +104,8 @@ export function ReservedMessage({
  */
 export function useFocusOnMount<T extends HTMLElement>(enabled = true) {
   const ref = useRef<T>(null);
-  useEffect(() => {
+  // A layout effect: focus moves before the next paint, never leaving a frame on <body>.
+  useLayoutEffect(() => {
     if (enabled) ref.current?.focus();
     // Only on mount: later renders must not pull focus back.
   }, []);
@@ -487,7 +488,8 @@ export function useConfirmSwap() {
   const confirm = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   const quiet = useRef(false);
-  useEffect(() => {
+  // A layout effect: focus moves before the next paint, never leaving a frame on <body>.
+  useLayoutEffect(() => {
     if (confirming) {
       if (!quiet.current) confirm.current?.focus();
       quiet.current = false;

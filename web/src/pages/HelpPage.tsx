@@ -1,4 +1,4 @@
-import { Link } from "react-router";
+import { Link } from "../lib/router";
 import { PageHeader } from "../components/ui";
 import { useConfig } from "../config";
 import { useI18n } from "../i18n/react";

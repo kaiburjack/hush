@@ -5,7 +5,7 @@
  */
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter } from "../lib/router";
 import { afterEach, expect, it, vi } from "vitest";
 import { ConfigProvider } from "../config";
 import { LOAD_TIMEOUT_MS } from "../lib/wordlist";

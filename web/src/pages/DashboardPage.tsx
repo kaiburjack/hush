@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router";
+import { Link } from "../lib/router";
 import { api, type MyRequest, type Receipt } from "../api";
 import { useRequestLabel } from "../components/requests";
 import { ErrorNotice, PageHeader, RowConfirm, SignInPrompt, Spinner, StatusPill } from "../components/ui";

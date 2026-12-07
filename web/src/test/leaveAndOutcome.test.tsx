@@ -7,7 +7,7 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { BrowserRouter, Link, MemoryRouter, Route, Routes } from "react-router";
+import { BrowserRouter, Link, MemoryRouter, Route, Routes } from "../lib/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type PublicRequest } from "../api";
 import { SecretOpener } from "../components/SecretOpener";

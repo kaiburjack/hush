@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useParams } from "react-router";
+import { useParams } from "../lib/router";
 import { SecretOpener } from "../components/SecretOpener";
 import { PageHeader, NeedsCrypto } from "../components/ui";
 import type { Bytes } from "../crypto/encoding";

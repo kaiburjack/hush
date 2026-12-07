@@ -6,7 +6,7 @@
  */
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes } from "../lib/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, downloadEncrypted, type AppConfig, type SecretStatus } from "../api";
 import { Layout } from "../components/Layout";

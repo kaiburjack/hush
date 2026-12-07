@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link } from "../lib/router";
 import { ApiError, api, type Receipt } from "../api";
 import { ErrorNotice, Notice, PageHeader, Spinner, StableLabel, StatusPill, useConfirmSwap } from "../components/ui";
 import { DELETE_OVERRIDES } from "../i18n/errors";

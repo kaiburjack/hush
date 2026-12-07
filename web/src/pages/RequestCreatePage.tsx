@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
-import { Link } from "react-router";
+import { Link } from "../lib/router";
 import { api } from "../api";
 import { ExpiryField, Toggle } from "../components/fields";
 import { ExportPanel, RequestImport } from "../components/requests";

@@ -3,7 +3,6 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
-import react from "@vitejs/plugin-react";
 import { distBuildId, withBuildMeta } from "./src/lib/buildId.ts";
 import { WORDLIST_PATH, servedWordlist } from "./src/lib/wordlistSource.ts";
 
@@ -108,11 +107,27 @@ function wordlistAsset(): Plugin {
   };
 }
 
+/**
+ * Preact runs the app (about 10 KB instead of React's ~200 KB): the code keeps React's API and
+ * types, and every React import resolves to preact/compat, in the build, the dev server and the
+ * unit tests alike. JSX compiles straight to Preact's runtime.
+ */
+const preactAliases = [
+  { find: /^react$/, replacement: "preact/compat" },
+  { find: /^react-dom$/, replacement: "preact/compat" },
+  { find: /^react-dom\/client$/, replacement: "preact/compat/client" },
+  { find: /^react-dom\/test-utils$/, replacement: "preact/test-utils" },
+  { find: /^react\/jsx-runtime$/, replacement: "preact/jsx-runtime" },
+  { find: /^react\/jsx-dev-runtime$/, replacement: "preact/jsx-dev-runtime" },
+];
+
 const backend = process.env.HUSH_BACKEND ?? "http://localhost:1337";
 const proxied = ["/api", "/auth", "/branding", "/mock-oidc", "/healthz"];
 
 export default defineConfig({
-  plugins: [react(), wordlistAsset(), subresourceIntegrity(), buildIdMeta()],
+  plugins: [wordlistAsset(), subresourceIntegrity(), buildIdMeta()],
+  resolve: { alias: preactAliases },
+  oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
   build: {
     outDir: "dist",
     emptyOutDir: true,
@@ -133,6 +148,15 @@ export default defineConfig({
     setupFiles: ["src/test/setup.ts"],
     testTimeout: 30000,
     restoreMocks: true,
+    // Testing Library's ESM build, through Vite: its React imports get the Preact aliases too
+    // (its default CommonJS build would require() the real react-dom).
+    alias: [
+      {
+        find: /^@testing-library\/react$/,
+        replacement: resolve(import.meta.dirname, "node_modules/@testing-library/react/dist/@testing-library/react.esm.js"),
+      },
+    ],
+    server: { deps: { inline: ["@testing-library/react"] } },
     coverage: {
       provider: "v8",
       include: ["src/**/*.{ts,tsx}"],

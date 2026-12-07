@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Link } from "react-router";
+import { Link } from "../lib/router";
 import { api, type CreateSecretRequest, type CreateSecretResponse } from "../api";
 import { PasswordField, ExpiryField, SecretInput, Toggle } from "../components/fields";
 import { useGeneratorOptions } from "../components/generator";

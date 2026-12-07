@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { Link, NavLink, Outlet, useLocation } from "react-router";
+import { Link, NavLink, Outlet, useLocation } from "../lib/router";
 import { applyThemeChoice, saveThemeChoice, storedTheme, useConfig, type ThemeChoice } from "../config";
 import type { MsgKey } from "../i18n/core";
 import { LanguageSwitcher, useI18n } from "../i18n/react";

@@ -2,7 +2,7 @@
 /** The password generator on the create page: the secret text and the link password (DESIGN §4.13). */
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter } from "../lib/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_UI, type AppConfig } from "../api";
 import { ConfigProvider } from "../config";

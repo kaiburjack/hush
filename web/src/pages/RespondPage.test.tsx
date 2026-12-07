@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes } from "../lib/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent } from "@testing-library/react";
 import type { AppConfig, PublicRequest } from "../api";
@@ -112,10 +112,10 @@ describe("RespondPage", () => {
     await setup({ config: { limits, auth: { ...testConfig().auth, enabled: true } } });
     const ta = await screen.findByLabelText("Secret", { exact: true });
     // 300 B of envelope: less the envelope's own 77 B and the reply MAC's 57 B.
-    fireEvent.change(ta, { target: { value: "x".repeat(166) } });
+    fireEvent.input(ta, { target: { value: "x".repeat(166) } });
     expect(screen.queryByRole("alert")).toBeNull();
     // Over the anonymous limit (the server would answer 413): refused in the form.
-    fireEvent.change(ta, { target: { value: "x".repeat(167) } });
+    fireEvent.input(ta, { target: { value: "x".repeat(167) } });
     expect(screen.getByRole("alert").textContent).toBe(
       "This text is 167 B. The limit is 166 B; share it as a file instead. Sign in to share up to 866 B of text.",
     );
@@ -130,9 +130,9 @@ describe("RespondPage", () => {
       config: { limits, auth: { ...testConfig().auth, enabled: true }, user: { email: "b@example.com", name: "B" } as AppConfig["user"] },
     });
     const ta = await screen.findByLabelText("Secret", { exact: true });
-    fireEvent.change(ta, { target: { value: "x".repeat(500) } });
+    fireEvent.input(ta, { target: { value: "x".repeat(500) } });
     expect(screen.queryByRole("alert")).toBeNull();
-    fireEvent.change(ta, { target: { value: "x".repeat(867) } });
+    fireEvent.input(ta, { target: { value: "x".repeat(867) } });
     expect(screen.getByRole("alert").textContent).toMatch(/The limit is 866 B; share it as a file instead\.$/);
   });
 
@@ -140,7 +140,7 @@ describe("RespondPage", () => {
     const { maxSecretBytesSignedIn: _, ...older } = { ...testConfig().limits, maxSecretBytes: 300 };
     await setup({ config: { limits: older } });
     const ta = await screen.findByLabelText("Secret", { exact: true });
-    fireEvent.change(ta, { target: { value: "x".repeat(167) } });
+    fireEvent.input(ta, { target: { value: "x".repeat(167) } });
     expect(screen.getByRole("alert").textContent).toMatch(/The limit is 166 B/);
   });
 

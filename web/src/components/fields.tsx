@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent, type Ref } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type Ref } from "react";
 import { useConfig } from "../config";
 import { useI18n } from "../i18n/react";
 import { formatBytes, formatDuration, unitName } from "../lib/format";
@@ -213,6 +213,20 @@ export function PasswordField({
   const id = useId();
   const { t } = useI18n();
   const [show, setShow] = useState(false);
+  const input = useRef<HTMLInputElement | null>(null);
+  const setInput = useCallback(
+    (el: HTMLInputElement | null) => {
+      input.current = el;
+      if (typeof inputRef === "function") inputRef(el);
+      else if (inputRef) (inputRef as { current: HTMLInputElement | null }).current = el;
+    },
+    [inputRef],
+  );
+  // Focused when it appears (React's autoFocus): Preact only renders the autofocus attribute,
+  // which browsers apply during page load, not to a field shown later.
+  useLayoutEffect(() => {
+    if (autoFocus) input.current?.focus();
+  }, []);
   return (
     <div className="field">
       <label className="field-label" htmlFor={id}>
@@ -221,11 +235,10 @@ export function PasswordField({
       <div className="input-with-action">
         <input
           id={id}
-          ref={inputRef}
+          ref={setInput}
           type={show ? "text" : "password"}
           value={value}
           autoComplete={autoComplete}
-          autoFocus={autoFocus}
           spellCheck={false}
           onChange={(e) => onChange(e.target.value)}
         />

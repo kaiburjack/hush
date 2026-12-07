@@ -7,7 +7,7 @@
  */
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes } from "../lib/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppConfig, SecretStatus } from "../api";
 import { UpdateNotice } from "../components/UpdateNotice";
@@ -345,7 +345,9 @@ describe("5: a failed status lookup is tried again", () => {
     expect(lookups()).toBe(2);
     srv.on(`GET /api/requests/${RID}/response`, { status: "open", secretId: null, ephemeralPublicKey: null, fulfilledAt: null });
     await act(async () => void vi.advanceTimersByTime(60_000));
-    await waitFor(() => expect(result.current.status(RID)).toBe("open"));
+    // waitFor can't poll here (it uses setInterval, which is faked): let the lookup finish first.
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(result.current.status(RID)).toBe("open");
     expect(lookups()).toBe(3);
   });
 

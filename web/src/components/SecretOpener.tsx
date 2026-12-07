@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react";
 import { flushSync } from "react-dom";
-import { Link, useLocation } from "react-router";
+import { Link, useLocation } from "../lib/router";
 import { ApiError, api, type SecretStatus } from "../api";
 import { useConfig } from "../config";
 import type { Bytes } from "../crypto/encoding";
@@ -166,12 +166,18 @@ export function SecretOpener({
   const keyInputRef = useRef<HTMLInputElement>(null);
   /**
    * Set when the user acts (Reveal, Retry, Check again, unlocked by code): the view that results
-   * takes focus (its heading, or the field to correct), instead of focus falling to <body>.
+   * takes focus (its heading, or the field to correct), instead of focus falling to <body>. Holds
+   * the view the user acted in, and the focus goes to the next other view that settles ("" once a
+   * loading view came in between: then whichever view settles, even one like the last). The view
+   * matters because the effects of the view acted in may still be pending when the action runs
+   * (Preact runs them after the next paint): they must not take the focus meant for the next one.
    */
-  const focusNextView = useRef(false);
+  const focusNextView = useRef<string | null>(null);
   const viewFocus = useRef<HTMLElement | null>(null);
+  // Only ever set: when one view replaces another, the old target's detach (null) may come after
+  // the new one attached. A detached target is skipped when focusing (isConnected).
   const focusTarget = useCallback((el: HTMLElement | null) => {
-    viewFocus.current = el;
+    if (el) viewFocus.current = el;
   }, []);
   /**
    * Leaving the page hides what was revealed (pagehide, so a page restored from the back/forward
@@ -204,7 +210,7 @@ export function SecretOpener({
     };
   }, [revealedKind]);
   const showConcealed = () => {
-    focusNextView.current = true;
+    focusNextView.current = view;
     setConcealed(null);
   };
   /** Stands in for the hidden content: a spacer of its height, with "Show … again" over it. */
@@ -422,7 +428,7 @@ export function SecretOpener({
     e.preventDefault();
     if (inFlight.current) return;
     inFlight.current = true;
-    focusNextView.current = true;
+    focusNextView.current = view;
     try {
       if (state.s === "locked") {
         if (state.busy) return;
@@ -440,10 +446,16 @@ export function SecretOpener({
   const view =
     (state.s === "file" ? `file:${state.attempts}` : state.s === "locked" ? `locked:${attempt}` : state.s) +
     (concealed !== null ? ":concealed" : "");
-  useEffect(() => {
-    if (!focusNextView.current || state.s === "loading" || state.s === "opening") return;
-    if (state.s === "locked" && state.busy) return;
-    focusNextView.current = false;
+  // A layout effect: focus moves before the next paint, never leaving a frame on <body>.
+  useLayoutEffect(() => {
+    const from = focusNextView.current;
+    if (from === null) return;
+    if (state.s === "loading" || state.s === "opening") {
+      focusNextView.current = "";
+      return;
+    }
+    if (from === view || (state.s === "locked" && state.busy)) return;
+    focusNextView.current = null;
     if (state.s === "locked") {
       // Wrong password or key: the alert says why; focus goes to the field to correct, unless the
       // user is still in a field (pressed Enter there). A disabled button has lost focus anyway.
@@ -454,7 +466,7 @@ export function SecretOpener({
       field?.select();
       return;
     }
-    viewFocus.current?.focus();
+    if (viewFocus.current?.isConnected) viewFocus.current.focus();
     // `view` covers every change that matters; `state` itself changes with each progress tick.
   }, [view]);
 
@@ -499,7 +511,7 @@ export function SecretOpener({
               <button
                 className="btn"
                 onClick={() => {
-                  focusNextView.current = true;
+                  focusNextView.current = view;
                   state.retry?.();
                 }}
               >
@@ -518,7 +530,7 @@ export function SecretOpener({
           subject={subject}
           headingRef={focusTarget}
           onUnlocked={() => {
-            focusNextView.current = true;
+            focusNextView.current = view;
             return open(state.status);
           }}
         />
@@ -534,7 +546,7 @@ export function SecretOpener({
           <button
             className="btn"
             onClick={() => {
-              focusNextView.current = true;
+              focusNextView.current = view;
               loadStatus();
             }}
           >
@@ -765,7 +777,7 @@ export function SecretOpener({
                     type="button"
                     className="btn btn-primary"
                     onClick={() => {
-                      focusNextView.current = true;
+                      focusNextView.current = view;
                       void runDownload(fetched, payload, keys, attempts + 1);
                     }}
                   >
@@ -926,7 +938,9 @@ function EmailCodeFlow({ secretId, onVerified }: { secretId: string; onVerified:
     <details className="code-flow">
       <summary>{t("open.codeSummary")}</summary>
       {step === "email" ? (
-        <form className="stack" onSubmit={send}>
+        // Keyed: the two steps never share elements. Reusing the code field as the email field left
+        // Preact's removal of maxLength={6} behind as maxLength=0, and nothing could be typed.
+        <form key="email" className="stack" onSubmit={send}>
           <div className="field">
             <label className="field-label" htmlFor={emailId}>
               {t("open.yourEmail")}
@@ -951,7 +965,7 @@ function EmailCodeFlow({ secretId, onVerified }: { secretId: string; onVerified:
           {error != null && <ErrorNotice error={error} overrides={CODE_OVERRIDES} />}
         </form>
       ) : (
-        <form className="stack" onSubmit={verify}>
+        <form key="code" className="stack" onSubmit={verify}>
           <Notice tone="info" role="status">
             {tr("open.codeSent", { email: <span className="break-anywhere">{email.trim()}</span> })}
           </Notice>

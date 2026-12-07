@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { useParams } from "react-router";
+import { useParams } from "../lib/router";
 import { ApiError, api, isGatewayFailure, type PublicRequest } from "../api";
 import { SecretInput } from "../components/fields";
 import { ErrorNotice, ErrorSlot, Notice, PageHeader, ProgressBar, Spinner, StableLabel, NeedsCrypto } from "../components/ui";

@@ -2,7 +2,7 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { Link, MemoryRouter, Route, Routes } from "react-router";
+import { Link, MemoryRouter, Route, Routes } from "./router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, uploadFile } from "../api";
 import { UpdateNotice, useReloadOnNavigation } from "../components/UpdateNotice";

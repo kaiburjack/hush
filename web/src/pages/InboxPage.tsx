@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useParams } from "../lib/router";
 import { api, type RequestResponseInfo } from "../api";
 import { SecretOpener } from "../components/SecretOpener";
 import { RequestImport } from "../components/requests";

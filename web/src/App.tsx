@@ -1,4 +1,4 @@
-import { BrowserRouter, Route, Routes } from "react-router";
+import { BrowserRouter, Route, Routes } from "./lib/router";
 import { Layout } from "./components/Layout";
 import { ErrorBoundary, NotFoundPage } from "./components/ui";
 import { ConfigProvider, useConfig } from "./config";
