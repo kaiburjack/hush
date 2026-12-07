@@ -1121,7 +1121,7 @@ with the browser profile can read it), as in Yopass.
 |---|---|---|---|
 | localStorage | `hush:req:{id}` | Request private keys, manage token, label (§1.4) | Forget, Purge all, Clear collected, "Forget key" on the dashboard |
 | localStorage | `hush:request-terminal:v2` | `{ id: status }` of stored requests known to be final (`cancelled`, `expired`, `gone`) | With the request; an entry goes as soon as a non-final status is seen. The unversioned `hush:request-terminal` is dropped on load |
-| localStorage | `hush:receipt:{secretId}` | Receipt tokens of secrets created here (§4.8) | Forget, Clear finished |
+| localStorage | `hush:receipt:{id}` | Receipt tokens of secrets created here (§4.8) | Forget, Clear finished |
 | localStorage | `hush:lang`, `hush:theme` | UI language and theme | Never |
 | localStorage | `hush:generator` | Password generator options (`{v:1, kind, length, classes, words, separator, …}`, §4.13); never a generated value | Never (replaced on change) |
 | sessionStorage | `hush:frag:{path}` | The URL fragment of `/s/:id` (decryption key), `/receipt` (receipt token) and `/r/:id` (fingerprint and label key), so a reload works after the fragment is stripped from the address bar | See below |
@@ -1372,9 +1372,12 @@ Checked in `open` *before* anything is consumed. A refusal never burns.
 
 ### 4.8 Receipts in this browser
 
-The creator's browser keeps `localStorage["hush:receipt:{secretId}"] = {"v":1,"secretId","token",
-"createdAt","expiresAt","oneTime","hasFile"}` (same trust boundary as request keys). Page `/receipts` lists
-them with live status, plus Open tracking page, Forget, and "Clear finished" (burned/expired/revoked/gone).
+The creator's browser keeps `localStorage["hush:receipt:{id}"] = {"v":2,"id","token",
+"createdAt","expiresAt","oneTime","hasFile"}` (same trust boundary as request keys). `id` is a random
+handle, not the secret's ID: the receipts page needs only the token, so the browser keeps nothing that
+fetches (and so burns) a secret. Entries stored by earlier versions (`v1`, keyed by the secret's ID) are
+stored again that way on the first read. Page `/receipts` lists them with live status, plus Open tracking
+page, Forget, and "Clear finished" (burned/expired/revoked/gone).
 
 ### 4.9 Logout with `logout_redirect`
 

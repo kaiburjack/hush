@@ -1,9 +1,13 @@
 /**
  * Tracking (read receipt) tokens for secrets created in this browser (docs/DESIGN.md §4.8).
  *
- * localStorage["hush:receipt:{secretId}"]: same client-side trust boundary as request keys.
- * A token only lets its holder see the status of, or delete, that one secret.
+ * localStorage["hush:receipt:{id}"], `id` being this browser's random handle for the entry: the
+ * secret's ID is not kept (the token is all the receipts page needs), so storage holds nothing
+ * that fetches, or burns, a secret. Same client-side trust boundary as request keys. A token only
+ * lets its holder see the status of, or delete, that one secret.
  */
+import { b64uEncode } from "../crypto/encoding";
+
 const PREFIX = "hush:receipt:";
 export const RECEIPTS_CHANGED = "hush:receipts-changed";
 
@@ -24,8 +28,9 @@ export function receiptLapsed(rec: Pick<StoredReceipt, "expiresAt">, now = Date.
 }
 
 export interface StoredReceipt {
-  v: 1;
-  secretId: string;
+  v: 2;
+  /** This browser's handle for the entry (random; not the secret's ID). */
+  id: string;
   token: string;
   createdAt: string;
   expiresAt: string;
@@ -36,13 +41,29 @@ export interface StoredReceipt {
 const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const validDate = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
 
+/** A receipt to store: everything but its handle, which saveReceipt picks. */
+export type NewReceipt = Omit<StoredReceipt, "v" | "id">;
+
+/** A stored receipt (v2), or null. */
 export function parseStoredReceipt(value: unknown): StoredReceipt | null {
   if (typeof value !== "object" || value === null) return null;
   const o = value as Record<string, unknown>;
+  if (o.v !== 2 || typeof o.id !== "string" || !ID_RE.test(o.id)) return null;
+  const fields = parseFields(o);
+  return fields && { v: 2, id: o.id, ...fields };
+}
+
+/** A receipt stored by an earlier version (v1, keyed by its secret's ID): its fields and that key. */
+function parseLegacyReceipt(value: unknown): { key: string; fields: NewReceipt } | null {
+  if (typeof value !== "object" || value === null) return null;
+  const o = value as Record<string, unknown>;
+  if (o.v !== 1 || typeof o.secretId !== "string" || !ID_RE.test(o.secretId)) return null;
+  const fields = parseFields(o);
+  return fields && { key: PREFIX + o.secretId, fields };
+}
+
+function parseFields(o: Record<string, unknown>): NewReceipt | null {
   if (
-    o.v !== 1 ||
-    typeof o.secretId !== "string" ||
-    !ID_RE.test(o.secretId) ||
     typeof o.token !== "string" ||
     o.token.length < 16 ||
     o.token.length > 256 ||
@@ -53,15 +74,12 @@ export function parseStoredReceipt(value: unknown): StoredReceipt | null {
   ) {
     return null;
   }
-  return {
-    v: 1,
-    secretId: o.secretId,
-    token: o.token,
-    createdAt: o.createdAt,
-    expiresAt: o.expiresAt,
-    oneTime: o.oneTime,
-    hasFile: o.hasFile,
-  };
+  return { token: o.token, createdAt: o.createdAt, expiresAt: o.expiresAt, oneTime: o.oneTime, hasFile: o.hasFile };
+}
+
+/** A new random handle (128 bits, base64url). */
+function newId(): string {
+  return b64uEncode(crypto.getRandomValues(new Uint8Array(16)));
 }
 
 function notify() {
@@ -72,10 +90,11 @@ function notify() {
   }
 }
 
-/** Saves a receipt; returns false when storage is unavailable or full. */
-export function saveReceipt(rec: StoredReceipt): boolean {
+/** Saves a receipt under a new handle; returns false when storage is unavailable or full. */
+export function saveReceipt(fields: NewReceipt): boolean {
+  const rec: StoredReceipt = { v: 2, id: newId(), ...fields };
   try {
-    localStorage.setItem(PREFIX + rec.secretId, JSON.stringify(rec));
+    localStorage.setItem(PREFIX + rec.id, JSON.stringify(rec));
   } catch {
     return false;
   }
@@ -83,9 +102,10 @@ export function saveReceipt(rec: StoredReceipt): boolean {
   return true;
 }
 
-export function forgetReceipt(secretId: string) {
+/** Forgets the receipt with this handle (StoredReceipt.id). */
+export function forgetReceipt(id: string) {
   try {
-    localStorage.removeItem(PREFIX + secretId);
+    localStorage.removeItem(PREFIX + id);
   } catch {
     /* ignore */
   }
@@ -101,7 +121,7 @@ export function pruneReceipts(now = Date.now()): number {
   if (old.length === 0) return 0;
   for (const r of old) {
     try {
-      localStorage.removeItem(PREFIX + r.secretId);
+      localStorage.removeItem(PREFIX + r.id);
     } catch {
       /* ignore */
     }
@@ -110,16 +130,29 @@ export function pruneReceipts(now = Date.now()): number {
   return old.length;
 }
 
-/** All receipts stored in this browser, newest first. Corrupt entries are skipped. */
+/**
+ * All receipts stored in this browser, newest first. Corrupt entries are skipped; entries of an
+ * earlier version are stored again under a new handle, without their secret's ID.
+ */
 export function listReceipts(): StoredReceipt[] {
   const out: StoredReceipt[] = [];
   try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
+    const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
+    for (const k of keys) {
       if (!k?.startsWith(PREFIX)) continue;
       try {
-        const rec = parseStoredReceipt(JSON.parse(localStorage.getItem(k) ?? ""));
-        if (rec && PREFIX + rec.secretId === k) out.push(rec);
+        const value: unknown = JSON.parse(localStorage.getItem(k) ?? "");
+        const rec = parseStoredReceipt(value);
+        if (rec) {
+          if (PREFIX + rec.id === k) out.push(rec);
+          continue;
+        }
+        const legacy = parseLegacyReceipt(value);
+        if (legacy?.key !== k) continue;
+        const moved: StoredReceipt = { v: 2, id: newId(), ...legacy.fields };
+        localStorage.setItem(PREFIX + moved.id, JSON.stringify(moved));
+        localStorage.removeItem(k);
+        out.push(moved);
       } catch {
         /* skip */
       }

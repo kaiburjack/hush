@@ -26,8 +26,8 @@ function store(n: number, expiresAt: number, prefix = "LIVE"): StoredReceipt[] {
   return Array.from({ length: n }, (_, i) => {
     const id = `sec_${prefix}${String(i).padStart(4, "0")}`;
     const rec: StoredReceipt = {
-      v: 1,
-      secretId: id,
+      v: 2,
+      id,
       token: `token-${id}-0000000000`,
       createdAt: iso(expiresAt - DAY + i),
       expiresAt: iso(expiresAt),
@@ -91,7 +91,7 @@ describe("receipt store: lapsed and pruned entries", () => {
     expect(pruneReceipts(now)).toBe(3);
     window.removeEventListener("hush:receipts-changed", changed);
     expect(changed).toHaveBeenCalledTimes(1);
-    expect(listReceipts().map((r) => r.secretId).sort()).toEqual(["sec_LAPS0000", "sec_LIVE0000", "sec_LIVE0001"]);
+    expect(listReceipts().map((r) => r.id).sort()).toEqual(["sec_LAPS0000", "sec_LIVE0000", "sec_LIVE0001"]);
     expect(pruneReceipts(now)).toBe(0);
   });
 });
@@ -128,7 +128,7 @@ describe("ReceiptsPage status lookups", () => {
     expect(pills("gone")).toBe(3);
     expect(srv.count("GET /api/receipts")).toBe(2);
     expect(srv.calls.every((c) => !c.headers.get("X-Receipt-Token")?.includes("LAPS"))).toBe(true);
-    expect(listReceipts().some((r) => r.secretId.startsWith("sec_OLDD"))).toBe(false);
+    expect(listReceipts().some((r) => r.id.startsWith("sec_OLDD"))).toBe(false);
     // Lapsed entries count as finished, so they can be cleared.
     expect((screen.getByRole("button", { name: "Clear finished" }) as HTMLButtonElement).disabled).toBe(false);
   });

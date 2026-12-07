@@ -56,12 +56,13 @@ export const TERMINAL_KEY = "hush:request-terminal:v2";
 const LEGACY_TERMINAL_KEY = "hush:request-terminal";
 let terminalLoaded = false;
 
-function readTerminal(): Record<string, LocalStatus> {
+/** The remembered terminal statuses by request ID: a Map, so no ID is ever a property name. */
+function readTerminal(): Map<string, LocalStatus> {
   try {
     const v = JSON.parse(localStorage.getItem(TERMINAL_KEY) ?? "{}") as unknown;
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, LocalStatus>) : {};
+    return v && typeof v === "object" && !Array.isArray(v) ? new Map(Object.entries(v as Record<string, LocalStatus>)) : new Map();
   } catch {
-    return {};
+    return new Map();
   }
 }
 
@@ -74,7 +75,7 @@ function loadTerminal(): void {
   } catch {
     /* storage disabled */
   }
-  for (const [id, s] of Object.entries(readTerminal())) if (terminal(s) && !statuses.has(id)) statuses.set(id, s);
+  for (const [id, s] of readTerminal()) if (terminal(s) && !statuses.has(id)) statuses.set(id, s);
 }
 
 /**
@@ -84,10 +85,11 @@ function loadTerminal(): void {
 function rememberTerminal(id: string, s: LocalStatus): void {
   try {
     const known = readTerminal();
-    if (!terminal(s) && !(id in known)) return;
+    if (!terminal(s) && !known.has(id)) return;
     const stored = new Set(listRequests().map((r) => r.id));
-    const all: Record<string, LocalStatus> = { ...known, [id]: s };
-    const kept = Object.fromEntries(Object.entries(all).filter(([k, v]) => stored.has(k) && terminal(v)));
+    known.set(id, s);
+    // Object.fromEntries defines own properties ("__proto__" included): nothing reaches a prototype.
+    const kept = Object.fromEntries([...known].filter(([k, v]) => stored.has(k) && terminal(v)));
     localStorage.setItem(TERMINAL_KEY, JSON.stringify(kept));
   } catch {
     /* storage full or disabled: the status is looked up again next time */

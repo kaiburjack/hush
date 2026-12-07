@@ -858,8 +858,10 @@ function GatePanel({
             onClick={async () => {
               setSigningOut(true);
               // Back to this page with another account: its stored key must survive the sign-out.
+              // "/" (no identity provider page to visit): load this page again.
               const next = await signOut(cfg.auth.logoutUrl, window.location.pathname);
-              window.location.assign(next === "/" ? loc.pathname : next);
+              if (next === "/") window.location.reload();
+              else window.location.assign(next);
             }}
           >
             {t("open.signOutSwitch")}

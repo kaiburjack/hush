@@ -610,8 +610,9 @@ describe("parity: restricted, sign-in and notify on create (§4.4, §4.6)", () =
     expect(await screen.findByText(/Only/)).toBeTruthy();
     expect(sent).toMatchObject({ recipient: "bob@example.com", notify: true, notifyLabel: "staging db", receipt: true });
     expect(sent).not.toHaveProperty("requireAuth");
-    // Stored for /receipts (§4.8).
-    expect(listReceipts().map((r) => r.secretId)).toEqual([SID]);
+    // Stored for /receipts (§4.8): the token, not the secret's ID.
+    expect(listReceipts().map((r) => r.token)).toEqual([RTOKEN]);
+    expect(JSON.stringify({ ...localStorage })).not.toContain(SID);
   });
 
   it("revokes and refuses when the server didn't restrict the secret", async () => {
@@ -676,6 +677,30 @@ describe("parity: opening restricted and sign-in-only secrets (§4.5)", () => {
     expect(screen.getByRole("button", { name: "Sign out and use another account" })).toBeTruthy();
   });
 
+  for (const [redirect, how] of [
+    ["/", "loads this page again"],
+    ["https://idp.example/end?client_id=x", "follows the identity provider's sign-out page"],
+  ] as const) {
+    it(`sign out to switch accounts ${how}`, async () => {
+      srv.on(`GET /api/secrets/${SID}`, status({ restricted: true }));
+      srv.on(`POST /api/secrets/${SID}/open`, () => Response.json({ error: "not for you", code: "not_recipient" }, { status: 403 }));
+      srv.on("POST /auth/logout", { redirect });
+      mountApp(`/s/${SID}#${key()}`, signedIn());
+      await userEvent.click(await screen.findByRole("button", { name: "Reveal secret" }));
+      const assign = vi.fn();
+      const reload = vi.fn();
+      vi.stubGlobal("location", { ...window.location, assign, reload, pathname: `/s/${SID}`, hash: "", search: "" });
+      await userEvent.click(await screen.findByRole("button", { name: "Sign out and use another account" }));
+      if (redirect === "/") {
+        await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+        expect(assign).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith(redirect));
+        expect(reload).not.toHaveBeenCalled();
+      }
+    });
+  }
+
   it("opens with an emailed code", async () => {
     const k = generateLinkKey();
     const { envelope } = await sealEnvelope({ v: 1, type: "text", text: "s3cret" }, k);
@@ -734,6 +759,7 @@ describe("parity: shell, help, theme, receipts list (§4.2, §4.8, §4.10)", () 
     expect(screen.queryByRole("link", { name: "Help" })).toBeNull();
   });
 
+  // Stored by an earlier version (v1, keyed by the secret's ID): moved to v2 on the first read.
   it("lists stored receipts with live status, forgets, and clears finished ones", async () => {
     const base = { v: 1 as const, createdAt: new Date().toISOString(), expiresAt: future(), oneTime: true, hasFile: false };
     localStorage.setItem("hush:receipt:sec_LIVE0001", JSON.stringify({ ...base, secretId: "sec_LIVE0001", token: "token-live-000000001" }));
@@ -750,7 +776,9 @@ describe("parity: shell, help, theme, receipts list (§4.2, §4.8, §4.10)", () 
       "/receipt#token-live-000000001",
     ]);
     await userEvent.click(screen.getByRole("button", { name: "Clear finished" }));
-    expect(listReceipts().map((r) => r.secretId)).toEqual(["sec_LIVE0001"]);
+    expect(listReceipts().map((r) => r.token)).toEqual(["token-live-000000001"]);
+    expect(Object.keys(localStorage).filter((k) => k.startsWith("hush:receipt:"))).toEqual([`hush:receipt:${listReceipts()[0]!.id}`]);
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/sec_(LIVE|DONE)0001/);
     const live = screen.getByRole("listitem");
     await userEvent.click(within(live).getByRole("button", { name: "Forget" }));
     await userEvent.click(within(live).getByRole("button", { name: "Forget receipt" }));

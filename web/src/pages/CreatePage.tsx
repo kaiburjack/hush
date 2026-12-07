@@ -210,8 +210,6 @@ function CreatePageBody() {
     let receiptSaved = true;
     if (r.receiptToken) {
       receiptSaved = saveReceipt({
-        v: 1,
-        secretId: r.id,
         token: r.receiptToken,
         createdAt: new Date().toISOString(),
         expiresAt: r.expiresAt,

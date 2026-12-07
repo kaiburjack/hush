@@ -43,7 +43,7 @@ export function ReceiptsPage() {
     let active = true;
     const now = Date.now();
     // Finished ones are known; lapsed ones the server has deleted (shown as "gone" below).
-    const todo = recs.filter((r) => !FINISHED.includes(live[r.secretId] as Live) && !receiptLapsed(r, now));
+    const todo = recs.filter((r) => !FINISHED.includes(live[r.id] as Live) && !receiptLapsed(r, now));
     // A few lookups at a time: a long list must not trip the server's rate limit.
     void forEachLimited(
       todo,
@@ -51,12 +51,12 @@ export function ReceiptsPage() {
       async (r) => {
         try {
           const res = await api.receipt(r.token);
-          if (active) setLive((l) => ({ ...l, [r.secretId]: res.status }));
+          if (active) setLive((l) => ({ ...l, [r.id]: res.status }));
         } catch (e) {
           if (!active) return;
           const gone = e instanceof ApiError && e.code === "not_found";
           if (!gone) setCheckError(e);
-          setLive((l) => ({ ...l, [r.secretId]: gone ? "gone" : "unknown" }));
+          setLive((l) => ({ ...l, [r.id]: gone ? "gone" : "unknown" }));
         }
       },
       () => !active,
@@ -73,7 +73,7 @@ export function ReceiptsPage() {
   }, []);
 
   const now = Date.now();
-  const statusOf = (r: StoredReceipt): Live | undefined => live[r.secretId] ?? (receiptLapsed(r, now) ? "gone" : undefined);
+  const statusOf = (r: StoredReceipt): Live | undefined => live[r.id] ?? (receiptLapsed(r, now) ? "gone" : undefined);
   const finished = recs.filter((r) => FINISHED.includes(statusOf(r) as Live));
   const anyUnknown = recs.some((r) => statusOf(r) === "unknown");
 
@@ -91,7 +91,7 @@ export function ReceiptsPage() {
                 className="btn btn-small btn-quiet"
                 disabled={finished.length === 0}
                 onClick={() => {
-                  finished.forEach((r) => forgetReceipt(r.secretId));
+                  finished.forEach((r) => forgetReceipt(r.id));
                   setCleared(finished.length);
                 }}
               >
@@ -119,7 +119,7 @@ export function ReceiptsPage() {
               const active = s === "pending" || s === "viewed";
               const shared = (when: string) => (r.hasFile ? t("receipts.rowFile", { when }) : t("receipts.rowText", { when }));
               return (
-                <li key={r.secretId} className="row" aria-label={shared(formatDateTime(r.createdAt))}>
+                <li key={r.id} className="row" aria-label={shared(formatDateTime(r.createdAt))}>
                   <div className="row-main">
                     <span className="row-title">{shared(formatRelative(r.createdAt))}</span>
                     <span className="field-hint">
@@ -139,7 +139,7 @@ export function ReceiptsPage() {
                     <RowConfirm
                       label={t("receipts.forget")}
                       confirmLabel={t("receipts.forgetConfirm")}
-                      onConfirm={() => forgetReceipt(r.secretId)}
+                      onConfirm={() => forgetReceipt(r.id)}
                     />
                   </div>
                 </li>
