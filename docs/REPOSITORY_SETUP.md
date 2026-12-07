@@ -251,7 +251,7 @@ Merging the release PR triggers the Release workflow on `main`:
    (from 1.0), `latest`, `edge` and `sha-<short>`, signs the digest with
    cosign and attaches BuildKit SBOM/provenance plus a GitHub attestation.
    `sha-<short>` and the `org.opencontainers.image.revision` label name the
-   commit built (release-please's `sha`); `edge` only moves when that commit
+   commit built (release-please's `sha`, passed on as `revision`); `edge` only moves when that commit
    is the head of `main`.
 5. `chart` checks the chart package against `checksums.txt`, pushes it with
    the helm pinned in `tools/go.mod` to `oci://ghcr.io/hbtgmbh/charts`, signs
@@ -260,14 +260,17 @@ Merging the release PR triggers the Release workflow on `main`:
    chart digests).
 
 Every job builds the commit the release is tagged at (release-please's
-`sha` output), not the head of `main`.
+`sha` output, which the `release-please` job passes on as `revision`), not the
+head of `main`.
 
 If a job fails, fix the cause and use **Re-run failed jobs** on that run (the
 outputs of `release-please` are kept; GoReleaser replaces assets it already
 uploaded). If the fix needs a new commit, or the run is otherwise lost, run
 the Release workflow manually (*Actions → Release → Run workflow*, branch
-`main`) with **tag** `vX.Y.Z`: it checks that the input looks like a version
-and that the release is still a draft, then builds, signs and publishes that
+`main`) with **tag** `vX.Y.Z`: it checks that the input looks like a version,
+that the release is still a draft and that the tag's commit is on `main` (a
+tag can name any commit; only reviewed, tested ones are released), then
+builds, signs and publishes that
 tag's commit exactly like the original run (no `edge`/`sha-` image tags, so
 those keep pointing at `main`). It moves `latest`, `X.Y` and `X` to that
 release, so use it for the newest release only. Do not delete the tag:
