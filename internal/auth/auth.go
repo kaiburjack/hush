@@ -783,11 +783,11 @@ func (a *Auth) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if e := q.Get("error"); e != "" {
 		// Never reflect IdP-supplied text: anyone can craft this URL.
-		e = events.Clip(e, maxProviderErrorBytes)
+		e = events.Clip(events.SingleLine(e), maxProviderErrorBytes)
 		// Debug only: anyone can craft this URL. The login_denied audit event
 		// below is rate-limited per client.
 		a.logger().DebugContext(r.Context(), "oidc: identity provider returned an error", "provider_error", e,
-			"description", events.Clip(q.Get("error_description"), events.MaxFieldBytes))
+			"description", events.Clip(events.SingleLine(q.Get("error_description")), events.MaxFieldBytes))
 		a.fail(w, r, http.StatusUnauthorized, "The identity provider reported an error. Please try again or contact your administrator.",
 			map[string]any{"reason": "provider_error", "error": e})
 		return

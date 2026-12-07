@@ -130,3 +130,17 @@ func TestClip(t *testing.T) {
 		t.Fatal("Clip")
 	}
 }
+
+func TestSingleLine(t *testing.T) {
+	t.Parallel()
+
+	for in, want := range map[string]string{
+		"access_denied":       "access_denied",
+		"a\r\nb\nc\rd":        "a  b c d",
+		"x\x1b[31my\x00z w é": "x [31my z w é",
+	} {
+		if got := SingleLine(in); got != want {
+			t.Errorf("SingleLine(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

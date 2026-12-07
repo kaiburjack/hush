@@ -171,16 +171,18 @@ webhooks:
 	if err := l.resolveSecretFiles(&c2); err == nil || !strings.Contains(err.Error(), "smtp.password and smtp.password_file") {
 		t.Fatalf("both set: %v", err)
 	}
-	// Missing / unreadable file: the path is named, content never shown.
+	// Missing / unreadable file: the setting is named; neither the path
+	// (it could hint at a secret's name) nor the content is shown.
 	c3 := Default()
 	c3.Auth.SessionKeyFile = filepath.Join(dir, "nope")
-	if err := l.resolveSecretFiles(&c3); err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "nope")) {
+	if err := l.resolveSecretFiles(&c3); err == nil || err.Error() != "auth.session_key_file: cannot read the file: no such file or directory" {
 		t.Fatalf("missing: %v", err)
 	}
 	unreadable := writeSecret(t, dir, "locked", "top-secret-content", 0o000)
 	c4 := Default()
 	c4.Database.PasswordFile = unreadable
-	if err := l.resolveSecretFiles(&c4); os.Geteuid() != 0 && (err == nil || strings.Contains(err.Error(), "top-secret-content") || !strings.Contains(err.Error(), unreadable)) {
+	if err := l.resolveSecretFiles(&c4); os.Geteuid() != 0 && (err == nil || strings.Contains(err.Error(), "top-secret-content") || strings.Contains(err.Error(), dir) ||
+		!strings.Contains(err.Error(), "database.password_file: cannot read the file")) {
 		t.Fatalf("unreadable: %v", err)
 	}
 	c5 := Default()

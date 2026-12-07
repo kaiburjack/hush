@@ -173,6 +173,10 @@ func (r secretRec) encodeRecord() []byte {
 	if err != nil {
 		panic(err) // a plain struct
 	}
+	if len(meta) > maxSecretMeta {
+		// decodeRecord would refuse it; the request limits keep every field small.
+		panic("secret record metadata exceeds maxSecretMeta")
+	}
 	out := make([]byte, 0, binary.MaxVarintLen64+len(meta)+len(r.Ciphertext))
 	out = binary.AppendUvarint(out, uint64(len(meta)))
 	out = append(out, meta...)

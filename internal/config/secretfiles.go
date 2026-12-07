@@ -22,26 +22,27 @@ func warnSecretFile(path string, mode os.FileMode) {
 const dockerSecretsDir = "/run/secrets/"
 
 // readSecretFile reads a *_file secret: the whole file minus one trailing
-// newline. Errors name the key and path, never the content.
+// newline. Errors name the setting (key), never the file's path or content:
+// the setting says where to look.
 func (l loader) readSecretFile(key, path string) (string, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: *_file paths are set by the operator in the config, not by request input
 	if err != nil {
-		return "", fmt.Errorf("%s: cannot read %s: %w", key, path, errors.Unwrap(err))
+		return "", fmt.Errorf("%s: cannot read the file: %w", key, errors.Unwrap(err))
 	}
 	defer func() { _ = f.Close() }() // read-only: Close cannot lose data
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		return "", fmt.Errorf("%s: %s is not a regular file", key, path)
+		return "", fmt.Errorf("%s: not a regular file", key)
 	}
 	if st.Size() > 64<<10 {
-		return "", fmt.Errorf("%s: %s is larger than 64 KiB", key, path)
+		return "", fmt.Errorf("%s: the file is larger than 64 KiB", key)
 	}
 	if st.Mode().Perm()&0o077 != 0 && !underDir(path, l.dockerDir) {
 		l.warn(path, st.Mode())
 	}
 	b := make([]byte, st.Size())
 	if _, err := f.ReadAt(b, 0); err != nil && st.Size() > 0 {
-		return "", fmt.Errorf("%s: cannot read %s", key, path)
+		return "", fmt.Errorf("%s: cannot read the file", key)
 	}
 	v := string(b)
 	if strings.HasSuffix(v, "\r\n") {

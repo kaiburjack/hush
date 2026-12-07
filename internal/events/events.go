@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -90,6 +91,21 @@ func Fingerprint(id string) string {
 // MaxFieldBytes bounds attacker-controlled strings (User-Agent, request
 // path, IdP error) in events so one request can't write huge audit lines.
 const MaxFieldBytes = 256
+
+// SingleLine replaces line breaks and other control characters in s with
+// spaces, so attacker-supplied text (an identity provider's error) is one
+// line in any log format. The handlers escape them too; this doesn't rely
+// on that.
+func SingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+}
 
 // Clip shortens s to at most n bytes on a rune boundary, adding "…" when cut.
 func Clip(s string, n int) string {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -463,7 +464,10 @@ func (s *Server) prerenderReplacer(p *prerendered, user *auth.User, path string)
 		p.tokens["loginUrl"], htmlEscape(s.apiURL("/auth/login")),
 	}
 	if path != "" {
-		repl = append(repl, p.tokens["next"], encodeURIComponent(path))
+		// encodeURIComponent leaves only A-Z a-z 0-9 - _ . ! ~ * ' ( ) and
+		// %XX, safe in the double-quoted href it goes into; escaping its '
+		// too keeps it safe in any attribute.
+		repl = append(repl, p.tokens["next"], html.EscapeString(encodeURIComponent(path)))
 	}
 	if user != nil {
 		repl = append(repl, p.tokens["email"], htmlEscape(user.Email))

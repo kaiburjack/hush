@@ -182,17 +182,17 @@ func (s *Server) creator(w http.ResponseWriter, r *http.Request) (auth.User, boo
 // ---- create ----
 
 type createSecretReq struct {
-	Ciphertext        string `json:"ciphertext"`
-	ExpiresIn         int64  `json:"expiresIn"`
-	OneTime           bool   `json:"oneTime"`
-	PasswordProtected bool   `json:"passwordProtected"`
-	HasFile           bool   `json:"hasFile"`
-	FileSize          int64  `json:"fileSize"`
-	Receipt           *bool  `json:"receipt"`
-	RequireAuth       bool   `json:"requireAuth"`
-	Recipient         string `json:"recipient"`
-	Notify            bool   `json:"notify"`
-	NotifyLabel       string `json:"notifyLabel"`
+	Ciphertext  string `json:"ciphertext"`
+	ExpiresIn   int64  `json:"expiresIn"`
+	OneTime     bool   `json:"oneTime"`
+	Protected   bool   `json:"passwordProtected"` // has a password; the server never sees it
+	HasFile     bool   `json:"hasFile"`
+	FileSize    int64  `json:"fileSize"`
+	Receipt     *bool  `json:"receipt"`
+	RequireAuth bool   `json:"requireAuth"`
+	Recipient   string `json:"recipient"`
+	Notify      bool   `json:"notify"`
+	NotifyLabel string `json:"notifyLabel"`
 }
 
 type createSecretResp struct {
@@ -255,7 +255,7 @@ func (s *Server) createSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, status, code, msg := s.newSecret(r, newSecretParams{
 		ciphertext: req.Ciphertext, ttl: time.Duration(req.ExpiresIn) * time.Second, oneTime: req.OneTime,
-		password: req.PasswordProtected, hasFile: req.HasFile, fileSize: req.FileSize, createdBy: createdBy, ownerID: user.ID,
+		protected: req.Protected, hasFile: req.HasFile, fileSize: req.FileSize, createdBy: createdBy, ownerID: user.ID,
 		receipt: wantReceipt || x.Notify, track: true, extras: x, senderEmail: user.Email, maxBytes: maxBytes,
 	})
 	if status != 0 {
@@ -269,7 +269,7 @@ type newSecretParams struct {
 	ciphertext string
 	ttl        time.Duration
 	oneTime    bool
-	password   bool
+	protected  bool // has a password (the server never sees it)
 	hasFile    bool
 	fileSize   int64
 	createdBy  string
@@ -289,7 +289,7 @@ type newSecretParams struct {
 // HTTP status with an error code and message.
 func (s *Server) newSecret(r *http.Request, p newSecretParams) (*createSecretResp, int, string, string) {
 	ct, err := hushcrypto.DecodeB64Strict(p.ciphertext)
-	if err != nil || !validEnvelope(ct, p.password) {
+	if err != nil || !validEnvelope(ct, p.protected) {
 		return nil, http.StatusBadRequest, "bad_request", "ciphertext is not a valid envelope"
 	}
 	if int64(len(ct)) > p.maxBytes {
@@ -325,7 +325,7 @@ func (s *Server) newSecret(r *http.Request, p newSecretParams) (*createSecretRes
 	now := time.Now().UTC()
 	expiresAt := now.Add(p.ttl)
 	recExpiry := expiresAt
-	rec := secretRec{Ciphertext: ct, OneTime: p.oneTime, Password: p.password, CreatedAt: now,
+	rec := secretRec{Ciphertext: ct, OneTime: p.oneTime, Password: p.protected, CreatedAt: now,
 		OwnerID: p.ownerID, RequestID: p.requestID, RequireAuth: p.extras.RequireAuth}
 	if w := s.cfg.Limits.UploadWindow.D(); p.hasFile && w > 0 && now.Add(w).Before(expiresAt) {
 		// The file must arrive within limits.upload_window, or the sweeper
@@ -414,7 +414,7 @@ func (s *Server) newSecret(r *http.Request, p newSecretParams) (*createSecretRes
 			return nil, st, code, msg
 		}
 	}
-	details := map[string]any{"oneTime": p.oneTime, "hasFile": p.hasFile, "passwordProtected": p.password,
+	details := map[string]any{"oneTime": p.oneTime, "hasFile": p.hasFile, "passwordProtected": p.protected,
 		"expiresAt": expiresAt, "fileSize": p.fileSize}
 	if rec.Restricted {
 		details["restricted"] = true
