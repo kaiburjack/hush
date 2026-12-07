@@ -3,7 +3,7 @@
  * Main flows run end to end, and every screen is checked for horizontal overflow, 44 px tap
  * targets, 16 px inputs (no iOS zoom), the viewport meta tag and safe-area padding.
  */
-import { OPEN, PARITY, createSecret, expect, openFresh, test, testBytes, uniqueEmail } from "./fixtures";
+import { OPEN, PARITY, createSecret, expect, openFresh, test, testBytes, uniqueEmail, allowClipboard } from "./fixtures";
 import { checkScreen } from "./screen-checks";
 
 const LONG_EMAIL = "a.very.long.recipient.address.that.never.wraps.on.its.own@subdomain.example.com";
@@ -42,7 +42,7 @@ test.describe("mobile", () => {
   });
 
   test("text: create, copy by touch, open and reveal", async ({ page, browser }) => {
-    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await allowClipboard(page.context());
     await page.goto(OPEN + "/");
     const secret = page.getByLabel("Secret", { exact: true });
     await expect(secret).toHaveAttribute("autocomplete", "off");

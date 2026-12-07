@@ -663,9 +663,11 @@ func (a *Auth) fail(w http.ResponseWriter, r *http.Request, status int, msg stri
 	a.emit(r, events.Event{Type: events.AuthLoginDenied, Details: details})
 	a.setCookie(w, r, a.loginCookie(r), "", -1)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox")
+	// The empty data: icon keeps Firefox from requesting /favicon.ico, which this CSP would block
+	// (and report as a violation): Firefox applies the page's img-src to its favicon load.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; sandbox")
 	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Sign-in failed</title>
+	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Sign-in failed</title><link rel="icon" href="data:,">
 <body style="font-family:system-ui;max-width:32rem;margin:4rem auto;padding:0 1rem">
 <h1>Sign-in failed</h1><p>%s</p><p><a href="%s">Back</a></p>`, htmlEscape(msg), htmlEscape(a.homeURL()))
 }

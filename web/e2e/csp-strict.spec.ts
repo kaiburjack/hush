@@ -6,7 +6,7 @@
  * event or policy warning.
  */
 import type { BrowserContext, Page } from "@playwright/test";
-import { BRANDED, OPEN, createSecret, expect, openFresh, test, testBytes, VIOLATION_PREFIX } from "./fixtures";
+import { BRANDED, OPEN, createSecret, expect, openFresh, test, testBytes, VIOLATION_PREFIX, allowClipboard } from "./fixtures";
 
 export const STRICT_CSP = [
   "default-src 'self'",
@@ -97,12 +97,13 @@ test.describe("strict CSP, Trusted Types, COEP and Permissions-Policy", () => {
     expect(tt).toBe("TypeError");
     await page.evaluate(() => document.body.setAttribute("style", "outline: 1px solid red"));
     expect(await page.evaluate(() => getComputedStyle(document.body).outlineStyle)).toBe("none");
-    // Both the fixture's violation reports and Chrome's own console lines must arrive...
+    // Both the fixture's violation reports and the browser's own console lines (Chrome's or
+    // Firefox's wording) must arrive...
     const expected = [
       (e: string) => e.includes(VIOLATION_PREFIX) && e.includes("require-trusted-types-for"),
       (e: string) => e.includes(VIOLATION_PREFIX) && e.includes("style-src-attr"),
-      (e: string) => !e.includes(VIOLATION_PREFIX) && /requires 'TrustedHTML' assignment/.test(e),
-      (e: string) => !e.includes(VIOLATION_PREFIX) && /inline style.*Content Security Policy/i.test(e),
+      (e: string) => !e.includes(VIOLATION_PREFIX) && /requires 'TrustedHTML' assignment|blocked assigning to an injection sink/.test(e),
+      (e: string) => !e.includes(VIOLATION_PREFIX) && /inline style.*(Content Security Policy|violates the following directive)/i.test(e),
     ];
     await expect.poll(() => expected.map((m) => consoleErrors.some(m))).toEqual([true, true, true, true]);
     // ...and only those deliberate ones are dropped: anything else still fails the test.
@@ -113,7 +114,7 @@ test.describe("strict CSP, Trusted Types, COEP and Permissions-Policy", () => {
 
   test("text secret: create, open, reveal, copy", async ({ context, browser }) => {
     const page = await strictPage(context);
-    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await allowClipboard(context);
     const s = await createSecret(page, OPEN, { text: "strict text secret", password: "pw" });
     await page.getByRole("button", { name: "Copy link" }).click();
     await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();

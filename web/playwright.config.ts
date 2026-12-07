@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 /**
- * End-to-end suite: drives the real UI in Google Chrome against real `hush`
+ * End-to-end suite: drives the real UI in Google Chrome (and Firefox) against real `hush`
  * server processes (one per configuration under e2e/configs/).
  *
  *   npm run test:e2e        # builds frontend + server, then runs everything
@@ -47,6 +47,7 @@ const server = (name: string, port: number, scheme = "http") => ({
 
 /** Main flows that also run on phones and tablets (DESIGN: mobile is a core path). */
 const MOBILE_SPECS = /(mobile|layout-shift|layout-shift-slow|network|prefetch|i18n|recovery|split-ui-mobile|reveal-hide|version-skew|generator|nav)\.spec\.ts$/;
+const FUNCTIONAL_IGNORE = [/perf\.spec\.ts$/, /(^|[/-])mobile\.spec\.ts$/];
 const touch = { isMobile: true, hasTouch: true, deviceScaleFactor: 2, userAgent: devices["Pixel 7"].userAgent };
 
 export default defineConfig({
@@ -63,7 +64,6 @@ export default defineConfig({
   timeout: 45_000,
   expect: { timeout: 10_000 },
   use: {
-    channel: "chrome", // the locally installed Google Chrome; no browser download needed
     // English UI regardless of the machine's locale; German flows set locale "de-DE" themselves.
     locale: "en-US",
     headless: true,
@@ -73,7 +73,20 @@ export default defineConfig({
   },
   projects: [
     // "teardown" (not "dependencies") so that --repeat-each still repeats the functional suite.
-    { name: "functional", testIgnore: [/perf\.spec\.ts$/, /(^|[/-])mobile\.spec\.ts$/], teardown: "perf" },
+    // Chrome: the locally installed Google Chrome (channel "chrome"); no browser download needed.
+    { name: "functional", testIgnore: FUNCTIONAL_IGNORE, use: { channel: "chrome" }, teardown: "perf" },
+    // The same suite in Firefox (Playwright's build: `npx playwright install firefox`). Desktop
+    // only: Playwright has no mobile emulation for Firefox.
+    {
+      name: "firefox",
+      testIgnore: FUNCTIONAL_IGNORE,
+      use: {
+        browserName: "firefox",
+        // Clipboard reads in tests (fixtures.ts allowClipboard): Firefox's testing preferences, as
+        // Playwright can't grant clipboard permissions there.
+        launchOptions: { firefoxUserPrefs: { "dom.events.asyncClipboard.readText": true, "dom.events.testing.asyncClipboard": true } },
+      },
+    },
     {
       name: "phone-320",
       testMatch: MOBILE_SPECS,
@@ -91,7 +104,7 @@ export default defineConfig({
     },
     // Timing-sensitive: runs after the functional suite, one test at a time, so other tests
     // don't compete for CPU. `npm run test:perf` runs it on its own.
-    { name: "perf", testMatch: /perf\.spec\.ts$/, fullyParallel: false, timeout: 180_000 },
+    { name: "perf", testMatch: /perf\.spec\.ts$/, use: { channel: "chrome" }, fullyParallel: false, timeout: 180_000 },
   ],
   webServer: [
     {

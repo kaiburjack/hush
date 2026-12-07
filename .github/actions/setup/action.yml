@@ -1,7 +1,7 @@
 name: Setup
 description: >-
   Go (the Dockerfile's golang version, see the pins action) with a module and build cache, and/or Node (major
-  from .nvmrc) with `npm ci` in web/. Caches are restored always and saved
+  from .nvmrc) with `npm ci` in web/, optionally Playwright's Firefox. Caches are restored always and saved
   only when `save-cache` is 'true'.
 inputs:
   go-cache:
@@ -15,6 +15,9 @@ inputs:
     default: "false"
   node:
     description: "'true' for Node and `npm ci --ignore-scripts` in web/"
+    default: "false"
+  firefox:
+    description: "'true' for Playwright's Firefox build (and its system libraries), cached per Playwright version"
     default: "false"
   save-cache:
     description: "'true' to save the caches at the end of the job"
@@ -84,3 +87,19 @@ runs:
       shell: bash
       working-directory: web
       run: npm ci --ignore-scripts --no-audit --no-fund
+    # Playwright's Firefox build (~90 MB): the browser files are cached per lockfile (which pins
+    # Playwright, and so the build); the system libraries come from apt each time.
+    - if: inputs.firefox == 'true' && inputs.save-cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-firefox-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - if: inputs.firefox == 'true' && inputs.save-cache != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-firefox-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - if: inputs.firefox == 'true'
+      shell: bash
+      working-directory: web
+      run: npx --no-install playwright install --with-deps firefox

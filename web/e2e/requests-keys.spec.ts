@@ -144,7 +144,12 @@ test.describe("request notes", () => {
     await page.locator("#email").fill(uniqueEmail("ctl-note"));
     await page.getByRole("button", { name: "Sign in" }).click();
     await page.getByLabel("What do you need?").fill("ctl");
-    await page.getByLabel(/^Note/).fill("bell\u0007");
+    // Set directly, as a script or extension could: Firefox's editor drops control characters from
+    // typed and pasted text (fill() too), but the check must hold in every browser.
+    await page.getByLabel(/^Note/).evaluate((el: HTMLTextAreaElement) => {
+      el.value = "bell\u0007";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
     await expect(page.getByRole("alert")).toContainText("control characters");
     await expect(page.getByRole("button", { name: "Create request link" })).toBeDisabled();
     await page.getByLabel(/^Note/).fill("line one\nline two\ttab");

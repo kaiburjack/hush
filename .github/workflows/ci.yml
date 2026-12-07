@@ -265,6 +265,41 @@ jobs:
         working-directory: web
         run: npx --no-install vitest run
 
+  e2e-firefox:
+    name: E2E (Playwright, Firefox)
+    needs: changes
+    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go-cache: shared
+          node: "true"
+          firefox: "true"
+          save-cache: ${{ env.SAVE_CACHE }}
+      # The desktop functional suite in Playwright's Firefox build (Playwright has no mobile
+      # emulation for Firefox; the phone and tablet projects run in Chrome).
+      - name: Build and run the e2e suite in Firefox
+        working-directory: web
+        env:
+          PLAYWRIGHT_HTML_OPEN: never
+        run: npm run test:e2e -- --project=firefox --no-deps --reporter=github,html
+      - name: Upload Playwright report and traces
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report-firefox
+          path: |
+            web/playwright-report/
+            web/test-results/
+          retention-days: 14
+
   e2e:
     name: E2E (Playwright, Chrome)
     needs: changes
@@ -569,7 +604,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: ${{ always() }}
-    needs: [changes, go, go-lint, release-snapshot, web, e2e, docker, compose, chart, deps]
+    needs: [changes, go, go-lint, release-snapshot, web, e2e, e2e-firefox, docker, compose, chart, deps]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

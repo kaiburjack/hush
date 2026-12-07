@@ -3,13 +3,17 @@
  */
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
-import { BRANDED, OPEN, SMALL, SSO, createSecret, expect, login, test, uniqueEmail } from "./fixtures";
+import { BRANDED, OPEN, SMALL, SSO, createSecret, expect, login, test, uniqueEmail, allowClipboard } from "./fixtures";
 
 const validEnvelope = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 async function axe(page: Page, label: string) {
   // Let entrance animations (e.g. the reveal fade-in) finish so contrast is measured at rest.
   await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== "running"));
+  // Chrome only: Playwright's Firefox build crashes (content process, signal 11) in several axe
+  // rules on these pages (label, aria-allowed-attr, nested-interactive, …), with the React build
+  // too. Firefox still gets the structural checks.
+  if (page.context().browser()?.browserType().name() === "firefox") return;
   const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
   const summary = results.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
   expect(summary, `axe violations on ${label}`).toEqual([]);
@@ -135,7 +139,8 @@ test.describe("expiry choices", () => {
     await page.goto(OPEN + "/");
     const cfg = await (await page.request.get(OPEN + "/api/config")).json();
     const select = page.getByLabel("Delete after", { exact: true });
-    const options = await select.locator("option").allTextContents();
+    // Read in the page: Playwright's Firefox build crashes on this label-scoped locator's texts.
+    const options = await select.evaluate((s: HTMLSelectElement) => [...s.options].map((o) => o.text));
     expect(options).toEqual(["1 hour", "1 day", "1 week", "Custom…"]);
     await expect(select).toHaveValue(String(cfg.limits.defaultExpiry));
 
@@ -214,7 +219,8 @@ test.describe("expiry choices", () => {
 
 test.describe("keyboard-only use", () => {
   test("create, copy and open a secret without a mouse", async ({ browser }) => {
-    const ctx = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
+    const ctx = await browser.newContext();
+    await allowClipboard(ctx);
     const page = await ctx.newPage();
     await page.goto(OPEN + "/");
     // Skip link or first focusable, then reach the textarea by tabbing.

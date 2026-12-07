@@ -1,4 +1,4 @@
-import { OPEN, createSecret, expect, openFresh, test } from "./fixtures";
+import { OPEN, createSecret, expect, openFresh, test, allowClipboard } from "./fixtures";
 
 test.describe("text secrets (anonymous instance)", () => {
   test("one-time secret: reveal once, then it's gone", async ({ page }) => {
@@ -81,7 +81,7 @@ test.describe("text secrets (anonymous instance)", () => {
   });
 
   test("hide/show masks the revealed secret, copy puts it on the clipboard", async ({ page, context }) => {
-    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: OPEN });
+    await allowClipboard(context, OPEN);
     const s = await createSecret(page, OPEN, { text: "mask me" });
     await openFresh(page, s.link);
     await page.getByRole("button", { name: "Reveal secret" }).click();
@@ -100,7 +100,7 @@ test.describe("text secrets (anonymous instance)", () => {
   });
 
   test("create page copy button copies the link", async ({ page, context }) => {
-    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: OPEN });
+    await allowClipboard(context, OPEN);
     const s = await createSecret(page, OPEN, { text: "copy link" });
     await page.getByRole("button", { name: "Copy link" }).click();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(s.link);

@@ -178,9 +178,10 @@ func (m *MockProvider) authorizeForm(w http.ResponseWriter, r *http.Request) {
 		hidden += `<input type="hidden" name="` + k + `" value="` + html.EscapeString(q.Get(k)) + `">`
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action "+m.formAction()+"; frame-ancestors 'none'")
+	// The empty data: icon keeps Firefox from requesting /favicon.ico, which this CSP would block.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action "+m.formAction()+"; frame-ancestors 'none'")
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Mock identity provider</title>
+<title>Mock identity provider</title><link rel="icon" href="data:,">
 <style>body{font-family:system-ui,sans-serif;background:#f4f4f5;display:grid;place-items:center;min-height:100vh;margin:0}
 form{background:#fff;padding:2rem;border-radius:12px;box-shadow:0 1px 3px #0002;width:min(22rem,90vw)}
 label{display:block;margin:.75rem 0 .25rem;font-size:.9rem}input[type=email],input[type=text]{width:100%%;padding:.55rem;box-sizing:border-box;border:1px solid #ccc;border-radius:6px}

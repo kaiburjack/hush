@@ -43,7 +43,8 @@ jobs:
         with:
           go-cache: shared
           node: "true"
-      # In the runner's preinstalled Google Chrome: no browser download.
+          firefox: "true"
+      # In the runner's preinstalled Google Chrome, and Playwright's Firefox (the "firefox" project).
       - name: Build and run the full e2e suite
         working-directory: web
         env:

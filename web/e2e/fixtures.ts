@@ -76,6 +76,9 @@ async function instrument(context: BrowserContext, errors: string[]) {
     if (/from origin 'http:\/\/127\.0\.0\.1:18409' has been blocked by CORS policy/.test(text)) return;
     // split-ui's unlisted UI origin is meant to be refused by the API's CORS policy.
     if (/from origin 'http:\/\/localhost:18413' has been blocked by CORS policy/.test(text)) return;
+    // Firefox words both "Cross-Origin Request Blocked: …" and names only the API's URL: matched
+    // by the refused page's origin instead.
+    if (/Cross-Origin Request Blocked:/.test(text) && /^(http:\/\/127\.0\.0\.1:18409|http:\/\/localhost:18413)\//.test(m.page()?.url() ?? "")) return;
     if (m.type() === "error") errors.push(`console: ${text}`);
     else if (m.type() === "warning" && POLICY_MESSAGE.test(text) && !platformFeatureWarning(text)) errors.push(`console warning: ${text}`);
   });
@@ -109,6 +112,15 @@ export const test = base.extend<{ consoleErrors: string[] }>({
   ],
 });
 export { expect };
+
+/**
+ * Lets pages in `context` read and write the clipboard. Chrome needs the permissions; Playwright
+ * can't grant them in Firefox, where the "firefox" project's testing preferences allow it instead.
+ */
+export async function allowClipboard(context: BrowserContext, origin?: string) {
+  if (context.browser()?.browserType().name() !== "chromium") return;
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], origin ? { origin } : undefined);
+}
 
 let counter = 0;
 /** A unique email per call so parallel tests never share a dashboard. */

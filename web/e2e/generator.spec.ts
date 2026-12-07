@@ -8,7 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import type { Browser, Page, Route } from "@playwright/test";
-import { ASSET_ORIGIN, ASSETS, OPEN, SPLIT_UI, expect, openFresh, test, VIOLATION_PREFIX } from "./fixtures";
+import { ASSET_ORIGIN, ASSETS, OPEN, SPLIT_UI, expect, openFresh, test, VIOLATION_PREFIX, allowClipboard } from "./fixtures";
 import { CLS_BUDGET, layoutShifts, recordLayoutShifts, resetLayoutShifts } from "./layout-shift";
 import { patchConfig } from "./route-helpers";
 import { checkScreen, isTouch } from "./screen-checks";
@@ -40,7 +40,7 @@ async function chooseKind(page: Page, kind: "Characters" | "Passphrase") {
 
 test.describe("password generator", () => {
   test("secret: generate, copy, create the link and open it", async ({ page, browser }) => {
-    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await allowClipboard(page.context());
     await page.goto(OPEN + "/");
     await expect(page.getByText("New passwords ≈ 129 bits")).toBeVisible();
     await expect(page.getByRole("button", { name: "Copy secret" })).toHaveCount(0);
