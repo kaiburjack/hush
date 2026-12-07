@@ -114,6 +114,10 @@ describe("1: a held one-time secret is never lost to the app's own update reload
       </ConfigProvider>,
     );
     expect(await screen.findByRole("button", { name: "Reload" })).toBeTruthy();
+    // findBy resolves as soon as the button is in the DOM; the notice subscribes to the watcher in
+    // an effect, which a slow machine may not have run yet. Without it, the hold below would go
+    // unnoticed until later.
+    await settle();
 
     const key = generateLinkKey();
     const fetched = { envelope: new Uint8Array(40), oneTime: true, fileSize: 0, downloadUrl: null, downloadToken: null } as never;
@@ -366,6 +370,7 @@ describe("6: the inbox reads its stored keys again when they change", () => {
     expect(await screen.findByRole("heading", { name: "Inbox key missing" })).toBeTruthy();
     // Another tab stores it: only a storage event tells this one.
     localStorage.setItem(`hush:req:${RID}`, JSON.stringify(rec));
+    await settle(); // the page's storage listener is attached in an effect
     act(() => void window.dispatchEvent(new StorageEvent("storage", { key: `hush:req:${RID}` })));
     expect(await screen.findByRole("heading", { name: "No reply yet" })).toBeTruthy();
   });
@@ -381,6 +386,7 @@ describe("6: the inbox reads its stored keys again when they change", () => {
     srv.on("POST /api/secrets/resp_secret1/open", { ...(await opened("x", linkKey)), ciphertext: b64uEncode(envelope) });
     mount(`/inbox/${RID}`);
     expect(await screen.findByText(/can't decrypt the reply/)).toBeTruthy();
+    await settle(); // the page subscribes to stored requests in an effect
     act(() => void saveRequest(rec)); // the good copy, imported in this tab
     await userEvent.click(await screen.findByRole("button", { name: "Reveal reply" }));
     expect((await screen.findByLabelText("Secret content")).textContent).toBe("the answer");
