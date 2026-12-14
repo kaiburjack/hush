@@ -370,7 +370,7 @@ valkey:
     repository: cgr.dev/chainguard/valkey
     # -- Tag and digest (`tag@sha256:...`, the form Dependabot updates).
     # Chainguard's free tier only publishes `latest`; the digest pins it.
-    tag: latest@sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d
+    tag: latest@sha256:419e85f4a6851c016228f127613658533f2e2be2b82a79fc88a2666cf4ede453
     # -- Pull policy
     pullPolicy: IfNotPresent
   auth:
