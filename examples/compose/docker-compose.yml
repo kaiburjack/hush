@@ -79,7 +79,7 @@ services:
 
   valkey:
     <<: *hardening
-    image: cgr.dev/chainguard/valkey:latest@sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d
+    image: cgr.dev/chainguard/valkey:latest@sha256:419e85f4a6851c016228f127613658533f2e2be2b82a79fc88a2666cf4ede453
     user: "65532:65532"
     # noeviction + maxmemory: never drop Hush's records silently; refuse writes
     # instead when full. maxmemory is half of mem_limit (256m): an AOF rewrite
