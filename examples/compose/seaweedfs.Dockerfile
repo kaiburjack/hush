@@ -2,7 +2,7 @@
 # official image (pinned by multi-arch digest), CA certificates and an empty
 # data directory. No shell, no package manager. Runs as an unprivileged UID.
 
-FROM docker.io/chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d AS upstream
+FROM docker.io/chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f AS upstream
 # Fail the build if the upstream binary ever stops being static. Then stage
 # the runtime file system with its final owners, modes and mtimes, copied as
 # one layer (COPY --chmod is not applied to directories by every builder):
