@@ -79,7 +79,7 @@ services:
 
   valkey:
     <<: *hardening
-    image: cgr.dev/chainguard/valkey:latest@sha256:6df80f03c21e37631956212dcb8ce82a52a0e8c0f133bcb96364cbc9e692707d
+    image: cgr.dev/chainguard/valkey:latest@sha256:d05e184b402a93b8f6415ec68e2154568334fa70c03e866e3172c6d5a6856798
     user: "65532:65532"
     # noeviction + maxmemory: never drop Hush's records silently; refuse writes
     # instead when full. maxmemory is half of mem_limit (256m): an AOF rewrite
@@ -181,7 +181,7 @@ services:
 
   # One-shot: creates the bucket with the "bootstrap" identity, then exits.
   s3-bootstrap:
-    image: docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+    image: docker.io/curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
