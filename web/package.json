@@ -15,7 +15,7 @@
     "test:perf": "playwright test --project=perf --no-deps --workers=1"
   },
   "dependencies": {
-    "@noble/post-quantum": "^0.7.1",
+    "@noble/post-quantum": "^0.8.0",
     "preact": "^11.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
